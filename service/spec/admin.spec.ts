@@ -186,6 +186,7 @@ test("a quote only applies to its eligible services, package and expiry", async 
 });
 
 const labelPath = "/v1/admin/orders/order%3Aabc";
+const pendingLabelAttempt = async () => (await call("GET", labelPath)).json.order.labelAttemptId as string;
 const carrierShipments = () => pbCalls.filter(c => c.path === "/shippingservices/v1/shipments");
 const labelEvents = async () => (await call("GET", "/v1/labels", { scope: "ship:orders" })).json;
 const saveOrigin = (postalCode: string, city = "Shiptown", region = "NY") => call("POST", "/v1/admin/settings/ship-from", {
@@ -217,6 +218,18 @@ test("changing the ship-from address invalidates a receipt, including after reve
   expect((await buy(fresh)).status).toBe(201);
   expect(carrierShipments().map(c => c.body.fromAddress.postalCode)).toEqual(["10001"]);
   expect(await labelEvents()).toHaveLength(1);
+});
+
+test("a quote cannot buy after an older Worker changes the ship-from without rotating its revision", async () => {
+  const { prices, buy } = await quotedPackage();
+  const { quoteId } = (await prices()).json;
+  await runInDurableObject(shipStore(), async (_, state) => {
+    state.storage.sql.exec("UPDATE store_meta SET value = json_set(value, '$.postalCode', '78701') WHERE key = 'ship_from'");
+  });
+  expect(await buy(quoteId)).toMatchObject({ status: 409, json: { error: { code: "QUOTE_CHANGED" } } });
+  expect(carrierShipments()).toEqual([]);
+  expect((await buy((await prices()).json.quoteId)).status).toBe(201);
+  expect(carrierShipments()[0]?.body.fromAddress.postalCode).toBe("78701");
 });
 
 test("an in-flight rates response cannot issue a receipt for a changed ship-from address", async () => {
@@ -261,13 +274,18 @@ test("reviewed postage requires a receipt and reports recovering the original pa
   expect((await buy({ quoteId })).status).toBe(502);
   const replacement = { ...form, weightOz: 42 };
   const rates = await call("POST", `${labelPath}/prices`, { body: replacement });
-  const recovered = await buy({ ...replacement, quoteId: rates.json.quoteId, buyAgain: true });
+  const labelAttemptId = await pendingLabelAttempt();
+  expect(await buy({ ...replacement, quoteId: rates.json.quoteId, buyAgain: true }))
+    .toMatchObject({ status: 409, json: { error: { code: "LABEL_ATTEMPT_CHANGED" } } });
+  const recovered = await buy({ ...replacement, quoteId: rates.json.quoteId, buyAgain: true, labelAttemptId });
   expect(recovered).toMatchObject({ status: 200, json: { disposition: "recovered", label: { version: 1, weightOz: 28, service: "PM" } } });
   expect(carrierShipments().map(c => c.method)).toEqual(["POST", "GET"]);
   expect(await labelEvents()).toMatchObject([{ version: 1, tracking: "SANDBOX-RECOVERED-TRACKING" }]);
   expect((await call("POST", `/v1/admin/labels/${recovered.json.label.labelId}/cancel`)).status).toBe(200);
   shipmentAnswer = undefined;
-  const created = await buy({ ...replacement, quoteId: rates.json.quoteId });
+  expect(await buy({ ...replacement, quoteId: rates.json.quoteId })).toMatchObject({ status: 409, json: { error: { code: "QUOTE_CHANGED" } } });
+  const freshRates = await call("POST", `${labelPath}/prices`, { body: replacement });
+  const created = await buy({ ...replacement, quoteId: freshRates.json.quoteId });
   expect(created).toMatchObject({ status: 201, json: { disposition: "created", label: { version: 1, weightOz: 42 } } });
   expect(created.json.label.labelId).not.toBe(recovered.json.label.labelId);
   const calls = carrierShipments().length;
@@ -276,9 +294,67 @@ test("reviewed postage requires a receipt and reports recovering the original pa
   expect(carrierShipments()).toHaveLength(calls);
 });
 
+test("stale check and reviewed replacement cannot act on a later attempt on the same order version", async () => {
+  const { prices, form } = await quotedPackage();
+  const buy = (extra: Record<string, unknown>) => call("POST", `${labelPath}/labels/reviewed`, {
+    body: { ...form, service: "PM", by: "staff@example.test", ...extra },
+  });
+  const check = (labelAttemptId: string) => call("POST", `${labelPath}/labels/check`, { body: { version: 1, labelAttemptId } });
+  const currentAttempt = async () => (await call("GET", labelPath)).json.order.labelAttemptId;
+  const getRates = async () => (await prices()).json.quoteId;
+  const lookupResult = (suffix: string) => Response.json({
+    shipmentId: `SANDBOX-${suffix}`, parcelTrackingNumber: `SANDBOX-TRACKING-${suffix}`,
+    rates: [{ totalCarrierCharge: 9.35 }],
+    documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: LABEL_URL }],
+  });
+  const start = async () => {
+    shipmentAnswer = () => new Response(null, { status: 504 });
+    expect((await buy({ quoteId: await getRates() })).status).toBe(502);
+    return currentAttempt();
+  };
+  const first = await start();
+  const firstReview = { quoteId: await getRates(), labelAttemptId: first, buyAgain: true };
+  shipmentAnswer = method => method === "GET" ? lookupResult("A") : undefined;
+  const recovered = await check(first);
+  expect(recovered).toMatchObject({ status: 200, json: { label: { tracking: "SANDBOX-TRACKING-A" } } });
+  expect((await call("POST", `/v1/admin/labels/${recovered.json.label.labelId}/cancel`)).status).toBe(200);
+
+  const none = await buy(firstReview);
+  expect(none).toMatchObject({ status: 409, json: { error: { code: "LABEL_ATTEMPT_CHANGED" } } });
+  const second = await start();
+  expect(first).toMatch(/^[0-9a-f-]{36}$/);
+  expect(second).toMatch(/^[0-9a-f-]{36}$/);
+  expect(second).not.toBe(first);
+  shipmentAnswer = method => method === "GET" ? lookupResult("B") : undefined;
+  const calls = carrierShipments().length;
+  expect(await check(first)).toMatchObject({ status: 409, json: { error: { code: "LABEL_ATTEMPT_CHANGED" } } });
+  expect(await buy(firstReview)).toMatchObject({ status: 409, json: { error: { code: "LABEL_ATTEMPT_CHANGED" } } });
+  expect(carrierShipments()).toHaveLength(calls);
+  expect(await check(second)).toMatchObject({ status: 200, json: { label: { tracking: "SANDBOX-TRACKING-B" } } });
+  expect(carrierShipments().map(call => call.method)).toEqual(["POST", "GET", "POST", "GET"]);
+});
+
+test("a reviewed replacement can buy only with the current attempt and a quote issued for it", async () => {
+  const { prices, form } = await quotedPackage();
+  const buy = (extra: Record<string, unknown>) => call("POST", `${labelPath}/labels/reviewed`, {
+    body: { ...form, service: "PM", by: "staff@example.test", ...extra },
+  });
+  const { quoteId: original } = (await prices()).json;
+  shipmentAnswer = () => new Response(null, { status: 504 });
+  expect((await buy({ quoteId: original })).status).toBe(502);
+  const labelAttemptId = await pendingLabelAttempt();
+  shipmentAnswer = method => method === "GET" ? new Response(null, { status: 404 }) : undefined;
+  expect(await buy({ quoteId: original, buyAgain: true, labelAttemptId }))
+    .toMatchObject({ status: 409, json: { error: { code: "QUOTE_CHANGED" } } });
+  const { quoteId } = (await prices()).json;
+  expect(await buy({ quoteId, buyAgain: true, labelAttemptId })).toMatchObject({ status: 201, json: { disposition: "created" } });
+  expect(carrierShipments().map(call => call.method)).toEqual(["POST", "GET", "GET", "POST"]);
+});
+
 test("check-only recovery never starts postage and can record a prior purchase without its quote or box", async () => {
   const { prices, buy } = await quotedPackage();
-  const check = (scope?: string, version = 1) => call("POST", `${labelPath}/labels/check`, { body: { version }, scope });
+  let labelAttemptId: string | undefined;
+  const check = (scope?: string, version = 1) => call("POST", `${labelPath}/labels/check`, { body: { version, labelAttemptId }, scope });
   expect((await check("ship:orders")).status).toBe(403);
   expect(await check()).toMatchObject({ status: 409, json: { error: { code: "LABEL_ATTEMPT_CHANGED" } } });
   expect(carrierShipments()).toEqual([]);
@@ -289,6 +365,7 @@ test("check-only recovery never starts postage and can record a prior purchase w
     state.storage.sql.exec("UPDATE label_quotes SET expires_at = 0");
     state.storage.sql.exec("DELETE FROM boxes");
   });
+  labelAttemptId = await pendingLabelAttempt();
   const rates = pbCalls.filter(call => call.path.endsWith("/rates")).length;
   expect((await check(undefined, 2)).json.error.code).toBe("ORDER_CHANGED");
   expect((await check()).json.error.code).toBe("CHECK_PITNEY_BOWES");
@@ -308,12 +385,14 @@ test("check-only recovery never starts postage and can record a prior purchase w
 test.each(["processing", "completed"])("reopening a %s order can recover an earlier revision without buying again", async status => {
   const { prices, buy } = await quotedPackage();
   const show = () => call("GET", labelPath);
-  const check = (version: number) => call("POST", `${labelPath}/labels/check`, { body: { version } });
+  let labelAttemptId: string;
+  const check = (version: number) => call("POST", `${labelPath}/labels/check`, { body: { version, labelAttemptId } });
   expect((await show()).json.order).not.toHaveProperty("labelCheckRequired");
   const { quoteId } = (await prices()).json;
   shipmentAnswer = method => new Response(null, { status: method === "POST" ? 504 : 404 });
   expect((await buy(quoteId)).status).toBe(502);
-  expect((await show()).json.order).toMatchObject({ labelCheckRequired: true, label: null });
+  labelAttemptId = await pendingLabelAttempt();
+  expect((await show()).json.order).toMatchObject({ labelCheckRequired: true, labelAttemptId, label: null });
   await sendOrder({ version: 2, status, ...(status === "completed" ? { completed: { at: "2026-10-19T23:59:00.000Z", carrier: null, tracking: null } } : {}) });
   expect((await show()).json.order).toMatchObject({ version: 2, status, labelCheckRequired: true, label: null });
   expect(await check(1)).toMatchObject({ status: 409, json: { error: { code: "ORDER_CHANGED" } } });
@@ -349,7 +428,8 @@ test("rechecking a cancelled recovery never returns a different historical label
   });
   expect((await buy(quote.json.quoteId, false, form)).status).toBe(502);
   await sendOrder({ version: 3 });
-  const check = () => call("POST", `${labelPath}/labels/check`, { body: { version: 3 } });
+  const labelAttemptId = await pendingLabelAttempt();
+  const check = () => call("POST", `${labelPath}/labels/check`, { body: { version: 3, labelAttemptId } });
   const recovered = await check();
   expect(recovered).toMatchObject({ status: 200, json: { label: { version: 2, tracking: "SANDBOX-RECOVERED-TRACKING" } } });
   expect((await call("POST", `/v1/admin/labels/${recovered.json.label.labelId}/cancel`)).status).toBe(200);
@@ -449,9 +529,10 @@ test("a quote on another account cannot replace an unresolved purchase", async (
   const buy = (quoteId: string, buyAgain = false) => call("POST", `${labelPath}/labels`, {
     body: { ...form, service: "PM", quoteId, buyAgain, by: "staff@example.test" },
   });
-  const check = () => call("POST", `${labelPath}/labels/check`, { body: { version: 1 } });
   shipmentAnswer = () => new Response(null, { status: 504 });
   expect((await buy(await price())).status).toBe(502);
+  const labelAttemptId = await pendingLabelAttempt();
+  const check = () => call("POST", `${labelPath}/labels/check`, { body: { version: 1, labelAttemptId } });
   shipmentAnswer = method => method === "GET" ? new Response(null, { status: 404 }) : undefined;
   expect(carrierShipments()[0]?.body.shipmentOptions).toContainEqual({ name: "SHIPPER_ID", value: "fixture-original-account" });
   await fixturePostageAccount("fixture-other-account");
@@ -484,7 +565,8 @@ test("a legacy unresolved purchase permits recovery but not replacement", async 
     state.storage.sql.exec(`INSERT INTO purchases (transaction_id, order_id, version, test, service, box, weight_oz, state, created_by, created_at)
       VALUES ('shp-legacy', 'order:abc', 1, 1, 'PM', '{}', 28, 'unknown', 'synthetic', 0)`);
   });
-  const check = () => call("POST", `${labelPath}/labels/check`, { body: { version: 1 } });
+  const labelAttemptId = await pendingLabelAttempt();
+  const check = () => call("POST", `${labelPath}/labels/check`, { body: { version: 1, labelAttemptId } });
   shipmentAnswer = method => method === "GET" ? new Response(null, { status: 404 }) : undefined;
   const checked = await check();
   const tried = await call("POST", `${labelPath}/labels`, { body: { ...form, service: "PM", quoteId, buyAgain: true, by: "staff@example.test" } });
@@ -494,7 +576,7 @@ test("a legacy unresolved purchase permits recovery but not replacement", async 
     expect(state.storage.sql.exec("SELECT transaction_id, state FROM purchases").one()).toEqual({ transaction_id: "shp-legacy", state: "unknown" });
   });
   await sendOrder({ version: 2, status: "completed", completed: { at: "2026-10-19T23:59:00.000Z", carrier: null, tracking: null } });
-  const checkCompleted = () => call("POST", `${labelPath}/labels/check`, { body: { version: 2 } });
+  const checkCompleted = () => call("POST", `${labelPath}/labels/check`, { body: { version: 2, labelAttemptId } });
   expect(await checkCompleted()).toMatchObject({ status: 409, json: { error: { code: "LABEL_ACCOUNT_UNVERIFIED" } } });
   shipmentAnswer = method => method === "GET" ? Response.json({
     shipmentId: "SANDBOX-LEGACY", parcelTrackingNumber: "SANDBOX-LEGACY-TRACKING", rates: [{ totalCarrierCharge: 9.35 }],

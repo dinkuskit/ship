@@ -6,7 +6,7 @@ import {
 } from "./pages.js";
 import { settingsAdmin } from "./settings.js";
 import { cancelConnect, connectedTo, connectionState, finishSetup, startConnect, type ConnectView } from "./connect.js";
-import { adminPageFrom, adminUserFrom, quoteIdFrom, ship, ShipError, type Label, type LabelRequest, type Prices, type Ship, type ShipOrder } from "./ship.js";
+import { adminPageFrom, adminUserFrom, labelAttemptIdFrom, quoteIdFrom, ship, ShipError, type Label, type LabelRequest, type Prices, type Ship, type ShipOrder } from "./ship.js";
 
 /** EmDash's Editor role; Administrators are above it. Lower roles never see Shipping. */
 const EDITOR = 40;
@@ -51,7 +51,8 @@ function labelDraft(values: Record<string, unknown>): NonNullable<OrderView["typ
   const weightOz = Math.round(weight * 10) / 10;
   const kind = text(values.kind);
   return { boxId: text(values.boxId), weightOz: Number.isFinite(weightOz) ? weightOz : undefined,
-    service: text(values.service), kind, replace: values.replace === true, sandboxService: text(values.sandboxService) };
+    service: text(values.service), kind, replace: values.replace === true, sandboxService: text(values.sandboxService),
+    labelAttemptId: labelAttemptIdFrom(values.labelAttemptId) };
 }
 
 function fields(value: unknown): Record<string, unknown> | null {
@@ -80,7 +81,8 @@ function labelRequest(version: number, typed: NonNullable<OrderView["typed"]>, b
   if (weightOz === undefined || weightOz < 0.1 || weightOz > MAX_WEIGHT_OZ) throw new ShipError("INPUT", `Enter the package weight in ounces, from 0.1 to ${MAX_WEIGHT_OZ} (70 lb).`);
   if (service !== undefined && !Object.hasOwn(SERVICES, service)) throw new ShipError("INPUT", "Pick a USPS service.");
   return { version, boxId, weightOz, by, ...(service ? { service: service as LabelRequest["service"] } : {}),
-    ...(kind === "practice" ? { kind: "practice" as const } : {}), ...(buyAgain ? { buyAgain: true as const } : {}) };
+    ...(kind === "practice" ? { kind: "practice" as const } : {}),
+    ...(buyAgain ? { buyAgain: true as const, labelAttemptId: typed.labelAttemptId } : {}) };
 }
 
 /** The order as Ship has it right now, with a fresh five-minute print link when it has a live label. */
@@ -109,14 +111,14 @@ async function refused(hosted: Ship, orderId: string, error: ShipError, typed: O
   if (error.code === "NOT_FOUND") return problemPage(hosted.siteId, "Order not at Ship", error.message);
   try {
     const recheck = error.code === "LABEL_ACCOUNT_CHANGED" || error.code === "LABEL_ACCOUNT_UNVERIFIED" || error.code === "LABEL_ATTEMPT_CHANGED";
-    const draft = error.code === "CHECK_PITNEY_BOWES" ? { ...typed, replace: true }
-      : recheck && typed?.replace ? { ...typed, replace: false } : typed;
     const current = await hosted.order(orderId);
-    if (typed?.replace && current.order.labelCheckRequired &&
-        ["NETWORK", "PITNEY_BOWES_UNAVAILABLE", "PITNEY_BOWES_REFUSED", "LABEL_IN_PROGRESS", "QUOTE_UNAVAILABLE"].includes(error.code)) {
-      return await showOrder(hosted, current, { failure: error.message, checkLabel: "available", typed: { ...typed, replace: false }, historyFrom });
-    }
-    return await showOrder(hosted, current, { failure: error.message, typed: draft, labelInputError, historyFrom });
+    const completed = current.order.status === "completed";
+    const checkOnly = typed?.replace && (recheck || completed ||
+      ["NETWORK", "PITNEY_BOWES_UNAVAILABLE", "PITNEY_BOWES_REFUSED", "LABEL_IN_PROGRESS", "QUOTE_UNAVAILABLE"].includes(error.code));
+    const draft = checkOnly ? { ...typed, replace: false, labelAttemptId: undefined } : typed;
+    const failure = completed && typed?.replace && error.code === "ORDER_CHANGED"
+      ? "Commerce completed this order. You can still check the original purchase." : error.message;
+    return await showOrder(hosted, current, { failure, typed: draft, labelInputError, historyFrom });
   } catch (again) {
     return problemPage(hosted.siteId, "Ship could not be used", again instanceof ShipError ? again.message : error.message);
   }
@@ -188,8 +190,10 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
       const found = target(input.action_id);
       if (!found) return { blocks: [] };
       const typed = labelDraft(fields(input.value) ?? {});
+      const attempt = typed.labelAttemptId;
+      if (!attempt) return await openOrder(hosted, found.orderId, { failure: "The last label purchase changed. Check it from the current order.", historyFrom });
       try {
-        const label = await hosted.checkLabel(found.orderId, found.version);
+        const label = await hosted.checkLabel(found.orderId, found.version, attempt);
         return await openOrder(hosted, found.orderId, { historyFrom }, current => ({ type: "success", message: foundLabelMessage(label, current.version) }));
       } catch (error) {
         if (!(error instanceof ShipError) || error.code === "RECONNECT") throw error;
@@ -197,7 +201,7 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
         if (current.order.version !== found.version || error.code === "LABEL_ATTEMPT_CHANGED" || error.code === "ALREADY_LABELED") {
           return await showOrder(hosted, current, { failure: current.order.version !== found.version ? "The order changed in Commerce. Review the current details." : error.message, historyFrom });
         }
-        if (error.code === "CHECK_PITNEY_BOWES") {
+        if (error.code === "CHECK_PITNEY_BOWES" && current.order.status === "processing" && current.order.labelAttemptId === attempt) {
           return await showOrder(hosted, current, { failure: error.message, typed: { ...typed, replace: true }, historyFrom });
         }
         return await showOrder(hosted, current, {
@@ -242,12 +246,12 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
       const openedForPractice = options.includes("practice");
       if (quote) {
         typed.replace = options.includes("replace");
+        typed.labelAttemptId = options.map(labelAttemptIdFrom).find(Boolean);
         const preferred = options.find(option => Object.hasOwn(SERVICES, option));
-        // Keep the sandbox choice even if we must redisplay an invalid practice draft.
+        // The preferred rate is for sandbox pricing, even if the form now offers only practice labels.
         if (openedForPractice) typed.kind = "practice";
-        const switchedToPractice = typed.kind === "practice" && !openedForPractice;
-        typed.service = switchedToPractice ? undefined : preferred;
-        if (switchedToPractice) typed.sandboxService = preferred;
+        typed.service = typed.kind === "practice" ? undefined : preferred;
+        if (typed.kind === "practice") typed.sandboxService = preferred;
       }
       const approveReplacement = buy && typed.replace === true && typed.kind !== "practice"
         && input.type === "form_submit" && input.values.buyAgain === true;
@@ -266,6 +270,9 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
       try {
         const current = await hosted.order(found.orderId);
         const { order, settings } = current;
+        if (typed.replace && (!typed.labelAttemptId || typed.labelAttemptId !== order.labelAttemptId)) {
+          return await showOrder(hosted, current, { failure: "The last label purchase changed. Check it from the current order.", historyFrom });
+        }
         if (order.label || order.status !== "processing" || order.addressProblem || order.labelCheckRequired && !typed.replace) {
           return await showOrder(hosted, current, { historyFrom });
         }
@@ -280,7 +287,8 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
         if (order.version !== found.version || !box) return stale();
         if (quote) {
           if (practice) {
-            return orderPage({ order, settings, siteId: hosted.siteId, ...review, typed: { ...typed, kind: "practice" } });
+            return orderPage({ order, settings, siteId: hosted.siteId, ...review,
+              typed: { ...typed, kind: "practice", sandboxService: typed.sandboxService ?? typed.service, service: undefined } });
           }
           const { prices, quoteId } = await hosted.prices(found.orderId, request);
           const issued = quoteIdFrom(quoteId);
@@ -311,7 +319,7 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
           const current = await hosted.order(found.orderId);
           return await showOrder(hosted, current, {
             failure: "Pitney Bowes did not confirm the purchase. Check whether it made the label before buying another.",
-            checkLabel: current.order.labelCheckRequired || current.order.version === found.version ? "available" : "hosted", typed, historyFrom,
+            checkLabel: current.order.labelAttemptId ? "available" : "hosted", typed: { ...typed, replace: false }, historyFrom,
           });
         }
         if (error instanceof ShipError) return await refused(hosted, found.orderId, error, typed, historyFrom);

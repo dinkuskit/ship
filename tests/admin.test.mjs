@@ -535,6 +535,8 @@ const controls = page => page.blocks.flatMap(block => block.type === "actions" ?
 const button = (page, name) => controls(page).find(element => element.type === "button" && element.label === name);
 const formOn = page => page.blocks.find(block => block.type === "form");
 const QUOTE = "b18cea54-82ae-4782-a1d1-f6ea459aa7f1";
+const ATTEMPT = "0ccccc27-c280-4e9f-9594-8f26b2faa721";
+const pendingLabel = { labelCheckRequired: true, labelAttemptId: ATTEMPT };
 const reviewed = prices => ({ prices, quoteId: QUOTE });
 const servicePicker = page => formOn(page).fields.find(field => field.action_id === "service");
 const press = (h, element, value = element.value) => h.page({ type: "block_action", action_id: element.action_id, value });
@@ -583,12 +585,13 @@ test("opening an order shows the form with the items plus box weight, then price
 test("Shipments offers a check-only action after an ambiguous purchase, with an older Worker fallback", async () => {
   for (const available of [true, false]) {
     const sent = [];
-    let saved = null;
+    let saved = null, lostAnswer = false;
     const h = host({ ship: {
-      "GET /v1/admin/orders/order%3Aabc": () => Response.json({ order: order({ label: saved }), settings }),
+      "GET /v1/admin/orders/order%3Aabc": () => Response.json({ order: order({ label: saved, ...(lostAnswer && !saved ? pendingLabel : {}) }), settings }),
       "POST /v1/admin/orders/order%3Aabc/prices": () => { sent.push("price"); return Response.json(reviewed({ PM: 935 })); },
       "POST /v1/admin/orders/order%3Aabc/labels/reviewed": () => {
         sent.push("buy");
+        lostAnswer = true;
         return Response.json({ error: { code: "PITNEY_BOWES_NO_ANSWER", message: "Pitney Bowes did not confirm the purchase." } }, { status: 502 });
       },
       "POST /v1/admin/orders/order%3Aabc/labels/check": body => {
@@ -606,7 +609,7 @@ test("Shipments offers a check-only action after an ambiguous purchase, with an 
     assert.equal(check?.action_id, "history-order::check-label:1:order%3Aabc");
     assert.equal(formOn(lost), undefined);
     const checked = await press(h, check);
-    assert.deepEqual(sent, ["price", "buy", ["check", { version: 1 }]]);
+    assert.deepEqual(sent, ["price", "buy", ["check", { version: 1, labelAttemptId: ATTEMPT }]]);
     assert.equal(formOn(checked), undefined);
     assert(button(checked, "Back to Label history"));
     if (available) assert.match(checked.toast?.message, /Label found/);
@@ -625,7 +628,7 @@ test("Shipments reopens an unconfirmed purchase on the current revision, without
     const h = host({ ship: {
       "GET /v1/admin/orders/order%3Aabc": () => Response.json({
         order: order({ version: 2, status, label: status === "completed" ? saved ?? null : null,
-          labels: saved ? [saved] : [], ...(!saved ? { labelCheckRequired: true } : {}) }), settings,
+          labels: saved ? [saved] : [], ...(!saved ? pendingLabel : {}) }), settings,
       }),
       "POST /v1/admin/orders/order%3Aabc/labels/check": body => {
         sent.push(body);
@@ -639,7 +642,7 @@ test("Shipments reopens an unconfirmed purchase on the current revision, without
     const check = button(opened, "Check last label");
     assert.equal(check?.action_id, "check-label:2:order%3Aabc");
     const checked = await press(h, check);
-    assert.deepEqual(sent, [{ version: 2 }]);
+    assert.deepEqual(sent, [{ version: 2, labelAttemptId: ATTEMPT }]);
     assert.match(checked.toast?.message, /earlier order revision.*label history/);
     assert.equal(button(checked, "Check last label"), undefined);
     assert.match(text(checked), /SANDBOX-TRACKING-A/);
@@ -653,7 +656,7 @@ for (const version of [1, 2]) {
     const writes = [];
     const h = host({ ship: {
       "GET /v1/admin/orders/order%3Aabc": () => Response.json({ order: order({ version,
-        labels: buying ? [saved] : [], labelCheckRequired: !buying }), settings }),
+        labels: buying ? [saved] : [], ...(!buying ? pendingLabel : {}) }), settings }),
       "POST /v1/admin/orders/order%3Aabc/labels/check": () => Response.json({ error: {
         code: "CHECK_PITNEY_BOWES", message: "Review fresh prices before approving another purchase.",
       } }, { status: 409 }),
@@ -667,7 +670,7 @@ for (const version of [1, 2]) {
     const recovery = await press(h, button(await open(h), "Check last label"));
     const priced = await submit(h, recovery, { boxId: "box_small", weightOz: "30", kind: "sandbox" });
     const response = await submit(h, await pick(h, priced, "PM"), { buyAgain: true });
-    assert.deepEqual(writes.map(({ version, buyAgain, weightOz, service }) => [version, buyAgain, weightOz, service]), [[version, true, 30, "PM"]]);
+    assert.deepEqual(writes.map(({ version, buyAgain, labelAttemptId, weightOz, service }) => [version, buyAgain, labelAttemptId, weightOz, service]), [[version, true, ATTEMPT, 30, "PM"]]);
     assert.match(response.toast?.message, /No new label bought\. USPS Ground Advantage · .* · 9 oz/);
     if (version === 2) assert.match(response.toast?.message, /Label found for an earlier order revision.*label history/);
     assert.match(text(response), /SANDBOX-TRACKING-A/);
@@ -689,7 +692,7 @@ test("a missing reviewed endpoint never retries against the legacy buy route", a
 for (const code of ["LABEL_ACCOUNT_CHANGED", "LABEL_ACCOUNT_UNVERIFIED", "LABEL_ATTEMPT_CHANGED", "PITNEY_BOWES_UNAVAILABLE"]) {
   test(`a replacement refused with ${code} returns to check-only controls`, async () => {
     const h = host({ ship: {
-      "GET /v1/admin/orders/order%3Aabc": { order: order({ labelCheckRequired: true }), settings },
+      "GET /v1/admin/orders/order%3Aabc": { order: order(pendingLabel), settings },
       "POST /v1/admin/orders/order%3Aabc/labels/check": () => Response.json({ error: {
         code: "CHECK_PITNEY_BOWES", message: "Review fresh prices before approving another purchase.",
       } }, { status: 409 }),
@@ -706,6 +709,35 @@ for (const code of ["LABEL_ACCOUNT_CHANGED", "LABEL_ACCOUNT_UNVERIFIED", "LABEL_
     assert.equal(formOn(response), undefined);
   });
 }
+
+test("completed during replacement lookup restores check-only controls for the current order version", async () => {
+  let completed = false;
+  const checks = [];
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => Response.json({
+      order: order({ ...pendingLabel, ...(completed ? { version: 2, status: "completed" } : {}) }), settings,
+    }),
+    "POST /v1/admin/orders/order%3Aabc/labels/check": body => {
+      checks.push(body);
+      return Response.json({ error: { code: "CHECK_PITNEY_BOWES", message: "Review fresh prices." } }, { status: 409 });
+    },
+    "POST /v1/admin/orders/order%3Aabc/prices": reviewed({ PM: 935 }),
+    "POST /v1/admin/orders/order%3Aabc/labels/reviewed": () => {
+      completed = true;
+      return Response.json({ error: { code: "ORDER_CHANGED", message: "The order changed in Commerce." } }, { status: 409 });
+    },
+  } });
+  const recovery = await press(h, button(await open(h), "Check last label"));
+  const priced = await submit(h, recovery, { boxId: "box_small", weightOz: "30", kind: "sandbox" });
+  const refreshed = await submit(h, await pick(h, priced, "PM"), { buyAgain: true });
+  assert.match(text(refreshed), /Ship will not buy another label/);
+  assert.doesNotMatch(text(refreshed), /No label bought/);
+  assert.equal(formOn(refreshed), undefined);
+  const check = button(refreshed, "Check last label");
+  assert.equal(check?.action_id, "check-label:2:order%3Aabc");
+  await press(h, check);
+  assert.deepEqual(checks, [{ version: 1, labelAttemptId: ATTEMPT }, { version: 2, labelAttemptId: ATTEMPT }]);
+});
 
 test("Shipments falls back to a quoted service when Ground Advantage is unavailable", async () => {
   const h = host({ ship: {
@@ -827,6 +859,26 @@ test("a quoted TEST order keeps independent sandbox and practice service choices
   assert.equal(h.calls.filter(call => call.url.endsWith("/prices")).length, 1);
 });
 
+test("temporary practice-only mode preserves the reviewed sandbox service", async () => {
+  let testSandbox = true;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => Response.json({ order: order(), settings: { ...settings, testSandbox } }),
+    "POST /v1/admin/orders/order%3Aabc/prices": reviewed({ GA: 510, PM: 950 }),
+  } });
+  const draft = { boxId: "box_small", weightOz: "30" };
+  const priced = await submit(h, await open(h), { ...draft, kind: "sandbox" });
+  testSandbox = false;
+  const practiceOnly = await pick(h, priced, "PM", "prices");
+  assert.equal(formOn(practiceOnly).submit.label, "Choose a service");
+  const practice = await submit(h, practiceOnly, draft);
+  assert.equal(servicePicker(practice).initial_value, "GA");
+  testSandbox = true;
+  const practiceReview = await pick(h, practice, "EM");
+  const back = await press(h, button(practiceReview, "Back to sandbox pricing"));
+  const repriced = await submit(h, back, { ...draft, kind: "sandbox" });
+  assert.equal(servicePicker(repriced).initial_value, "PM");
+});
+
 test("no USPS rates keeps the package editable without offering to buy, then a retry can find a rate", async () => {
   const tall = { ...box, boxId: "box_tall", name: "Tall", heightIn: 8 };
   const h = host({ ship: {
@@ -939,15 +991,17 @@ test("replacement uses fresh rates and sends approval only from the final review
     const sent = [];
     let attempts = 0;
     const h = host({ ship: {
-      "GET /v1/admin/orders/order%3Aabc": { order: order({ test: isTest }), settings: { ...settings, boxes: [box, tall] } },
+      "GET /v1/admin/orders/order%3Aabc": () => Response.json({ order: order({ test: isTest, ...(attempts === 1 ? pendingLabel : {}) }), settings: { ...settings, boxes: [box, tall] } }),
+      "POST /v1/admin/orders/order%3Aabc/labels/check": () => Response.json({ error: { code: "CHECK_PITNEY_BOWES", message: "Pitney Bowes has no record of the last label." } }, { status: 409 }),
       "POST /v1/admin/orders/order%3Aabc/labels/reviewed": body => { sent.push(["labels", body]); return attempts++ === 0
-        ? Response.json({ error: { code: "CHECK_PITNEY_BOWES", message: "Pitney Bowes has no record of the last label." } }, { status: 409 })
+        ? Response.json({ error: { code: "PITNEY_BOWES_NO_ANSWER", message: "Pitney Bowes did not confirm the last label." } }, { status: 502 })
         : Response.json({ label: label({ test: isTest, service: body.service }), disposition: "created" }, { status: 201 }); },
       "POST /v1/admin/orders/order%3Aabc/prices": body => { sent.push(["prices", body]); return Response.json(reviewed(body.boxId === "box_tall" ? { EM: 1210 } : { PM: 950 })); },
     } });
     const buy = isTest ? "Create TEST label" : "Buy label";
     const first = await submit(h, await open(h), { boxId: "box_small", weightOz: "31" });
-    const recovery = await press(h, button(await pick(h, first, "PM"), buy));
+    const unknown = await press(h, button(await pick(h, first, "PM"), buy));
+    const recovery = await press(h, button(unknown, "Check last label"));
     assert.match(text(recovery), /Pitney Bowes has no record/);
     assert.equal(formOn(recovery).submit.label, "See prices");
     assert.equal(formOn(recovery).fields.some(field => field.action_id === "service" || field.action_id === "buyAgain"), false);
@@ -972,7 +1026,7 @@ test("replacement uses fresh rates and sends approval only from the final review
       ["prices", "box_tall", 37.5, undefined], ["prices", "box_tall", 38, undefined],
     ]);
     const bought = await submit(h, unchecked, { buyAgain: true });
-    assert.deepEqual(sent.at(-1), ["labels", { version: 1, boxId: "box_tall", weightOz: 38, service: "EM", buyAgain: true, quoteId: QUOTE, by: "staff@example.test" }]);
+    assert.deepEqual(sent.at(-1), ["labels", { version: 1, boxId: "box_tall", weightOz: 38, service: "EM", buyAgain: true, labelAttemptId: ATTEMPT, quoteId: QUOTE, by: "staff@example.test" }]);
     assert.match(bought.toast.message, /Label bought/);
   }
 });

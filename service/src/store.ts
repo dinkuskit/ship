@@ -63,7 +63,7 @@ export interface PostageAccount {
 
 /** A Pitney Bowes purchase Ship sent and has not finished recording. */
 export type PurchaseState = "pending" | "unknown";
-type Purchase = { transaction_id: string; order_id: string; version: number; test: number; service: string; box: string; weight_oz: number; state: PurchaseState; created_by: string; created_at: number; shipper_id: string | null; carrier_origin: string | null };
+type Purchase = { transaction_id: string; attempt_id: string | null; order_id: string; version: number; test: number; service: string; box: string; weight_oz: number; state: PurchaseState; created_by: string; created_at: number; shipper_id: string | null; carrier_origin: string | null };
 
 /** Explicit legal state transitions for labels and in-flight Pitney Bowes purchases. */
 export const LABEL_STATE_TRANSITIONS: Readonly<Record<Label["status"], readonly Label["status"][]>> = {
@@ -112,7 +112,7 @@ const EMAILS_PER_ALARM = 25;
 const TRACKING_RETRY_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000, 12 * 3_600_000];
 /** Waiting "open this order" handoffs kept per store, one per admin; the oldest make room. */
 const ADMIN_OPEN_MAX = 50;
-export interface OrderSummary { order: ShipOrder; labels: Label[]; address: LabelAddress; labelCheckRequired?: true }
+export interface OrderSummary { order: ShipOrder; labels: Label[]; address: LabelAddress; labelAttemptId?: string }
 
 type Fields = Record<string, unknown>;
 
@@ -161,7 +161,7 @@ function historyCursor(value: string): { createdAt: string; labelId: string } {
 const LABEL_COLUMNS = { price_cents: "INTEGER", shipment_id: "TEXT", pdf_url: "TEXT", refund: "TEXT", delivery_state: "TEXT", delivery_at: "TEXT", delivery_note: "TEXT" } as const;
 
 /** Older attempts keep null provenance; never assign them the currently connected account. */
-const PURCHASE_COLUMNS = { test: "INTEGER NOT NULL DEFAULT 0", shipper_id: "TEXT", carrier_origin: "TEXT" } as const;
+const PURCHASE_COLUMNS = { test: "INTEGER NOT NULL DEFAULT 0", shipper_id: "TEXT", carrier_origin: "TEXT", attempt_id: "TEXT" } as const;
 
 function addColumns(sql: SqlStorage, table: "labels" | "purchases" | "label_quotes", columns: Record<string, string>): void {
   const present = new Set(sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().map(row => row.name));
@@ -247,8 +247,8 @@ export class StoreShipping extends DurableObject<Env> {
       quote_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL,
       box_id TEXT NOT NULL, dimensions TEXT NOT NULL, weight_oz REAL NOT NULL, services TEXT NOT NULL,
       shipper_id TEXT NOT NULL, test INTEGER NOT NULL, expires_at INTEGER NOT NULL)`);
-    // Receipts written before origin binding have NULL and cannot authorize postage.
-    addColumns(this.sql, "label_quotes", { origin_revision: "TEXT" });
+    // Older receipts have no ship-from snapshot and cannot authorize new postage.
+    addColumns(this.sql, "label_quotes", { origin_revision: "TEXT", origin_address: "TEXT", label_attempt_id: "TEXT" });
     this.sql.exec("CREATE INDEX IF NOT EXISTS label_quotes_expiry ON label_quotes (expires_at)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS labels_by_order ON labels (order_id, created_at)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS shipped_emails (
@@ -558,8 +558,8 @@ export class StoreShipping extends DurableObject<Env> {
     if (!order) return null;
     this.admitStoredOrder(order);
     const labels = this.labelsFor(orderId);
-    const labelCheckRequired = !labels.some(label => label.version === order.version && label.status === "bought") && this.openPurchase(orderId);
-    return { order, labels, address: labelAddress(order.shipTo), ...(labelCheckRequired ? { labelCheckRequired: true } : {}) };
+    const labelAttemptId = this.openPurchase(orderId)?.attempt_id;
+    return { order, labels, address: labelAddress(order.shipTo), ...(labelAttemptId ? { labelAttemptId } : {}) };
   }
 
   /** Checks a label form against the order's latest version and the store's settings. */
@@ -611,7 +611,17 @@ export class StoreShipping extends DurableObject<Env> {
   }
 
   private openPurchase(orderId: string): Purchase | undefined {
-    return this.sql.exec<Purchase>("SELECT * FROM purchases WHERE order_id = ? ORDER BY created_at LIMIT 1", orderId).toArray()[0];
+    const purchase = this.sql.exec<Purchase>("SELECT * FROM purchases WHERE order_id = ? ORDER BY created_at LIMIT 1", orderId).toArray()[0];
+    if (purchase && !purchase.attempt_id) {
+      // Rows from older Workers still need a stable reference, distinct from the carrier transaction.
+      purchase.attempt_id = crypto.randomUUID();
+      this.sql.exec("UPDATE purchases SET attempt_id = ? WHERE transaction_id = ?", purchase.attempt_id, purchase.transaction_id);
+    }
+    return purchase;
+  }
+
+  private labelAttemptChanged(): never {
+    refuse("LABEL_ATTEMPT_CHANGED", "The last label purchase changed. Open the order again to check the current label options.", 409);
   }
 
   private beginLabelLookup(earlier: Purchase): void {
@@ -652,8 +662,9 @@ export class StoreShipping extends DurableObject<Env> {
         if (summary.labels.some(label => label.version === order.version && label.status === "bought")) {
           refuse("ALREADY_LABELED", "This order already has a label. No purchase is waiting to be checked.", 409);
         }
-        refuse("LABEL_ATTEMPT_CHANGED", "No label purchase is waiting to be checked. Open the order to see its current label options.", 409);
+        this.labelAttemptChanged();
       }
+      if (input.fields.labelAttemptId !== earlier.attempt_id) this.labelAttemptChanged();
       const test = order.test;
       if (test && !testUsesSandbox(this.env)) refuse("TEST_ORDER", "Sandbox postage is unavailable, so Ship cannot check that TEST label now.", 409);
       const config = this.postageConfig(test);
@@ -680,10 +691,11 @@ export class StoreShipping extends DurableObject<Env> {
   }
 
   /** Compare the reviewed package and eligible service at the point of purchase, not on a separate HTTP read. */
-  private checkQuote(request: Awaited<ReturnType<StoreShipping["labelRequest"]>>, id: unknown): void {
-    const { box, order, weightOz, service, originRevision } = request;
+  private checkQuote(request: Awaited<ReturnType<StoreShipping["labelRequest"]>>, id: unknown, attemptId?: string | null): void {
+    const { box, order, weightOz, service, originRevision, from } = request;
     const stale = () => refuse("QUOTE_CHANGED", "The reviewed rates no longer apply. Check prices again before buying a label.", 409);
-    if (typeof id !== "string" || !id || originRevision !== this.shipFromRevision()) return stale();
+    const address = JSON.stringify(from);
+    if (typeof id !== "string" || !id || originRevision !== this.shipFromRevision() || address !== this.meta("ship_from")) return stale();
     const currentBox = this.sql.exec<QuoteBox>("SELECT length_in, width_in, height_in FROM boxes WHERE box_id = ?", box.boxId).toArray()[0];
     const dimensions = quoteDimensions(box);
     if (!currentBox || `${currentBox.length_in}:${currentBox.width_in}:${currentBox.height_in}` !== dimensions) return stale();
@@ -692,8 +704,10 @@ export class StoreShipping extends DurableObject<Env> {
     if (!latest || latest.status !== "processing" || latest.test !== order.test || JSON.stringify(latest.shipTo) !== JSON.stringify(order.shipTo)) return stale();
     const reviewed = this.sql.exec<{ services: string }>(`SELECT services FROM label_quotes
       WHERE quote_id = ? AND order_id = ? AND version = ? AND box_id = ? AND dimensions = ? AND weight_oz = ?
-      AND shipper_id = ? AND test = ? AND origin_revision = ? AND expires_at > ?`, id, order.orderId, order.version, box.boxId,
-      dimensions, weightOz, this.postageConfig(order.test).shipperId, order.test ? 1 : 0, originRevision, Date.now()).toArray()[0];
+      AND shipper_id = ? AND test = ? AND origin_revision = ? AND origin_address = ? AND expires_at > ?
+      AND (? = 0 OR label_attempt_id IS ?)`, id, order.orderId, order.version, box.boxId, dimensions, weightOz,
+      this.postageConfig(order.test).shipperId, order.test ? 1 : 0, originRevision, address, Date.now(),
+      attemptId === undefined ? 0 : 1, attemptId ?? null).toArray()[0];
     if (!reviewed?.services.split(",").includes(service)) return stale();
   }
 
@@ -703,6 +717,7 @@ export class StoreShipping extends DurableObject<Env> {
       const request = await this.labelRequest(input.orderId, input.fields, false);
       if (request.order.test && !testUsesSandbox(this.env)) refuse("TEST_ORDER", "Practice labels for TEST orders are free.", 409);
       const config = this.postageConfig(request.order.test);
+      const attemptId = input.review ? this.openPurchase(input.orderId)?.attempt_id ?? null : null;
       const codes = Object.keys(SERVICES) as ServiceCode[];
       const prices = await Promise.allSettled(codes.map(code => quote(config, request.shipment(code))));
       const unreachable = prices.find(result => result.status === "rejected" && !(result.reason instanceof PitneyError && result.reason.kind === "refused"));
@@ -714,15 +729,17 @@ export class StoreShipping extends DurableObject<Env> {
       });
       const result: LabelQuote = { prices: quotes };
       if (input.review) {
-        if (request.originRevision !== this.shipFromRevision()) {
+        const address = JSON.stringify(request.from);
+        if (request.originRevision !== this.shipFromRevision() || address !== this.meta("ship_from")) {
           refuse("QUOTE_CHANGED", "The ship-from address changed. Check prices again before buying a label.", 409);
         }
+        if (attemptId !== (this.openPurchase(input.orderId)?.attempt_id ?? null)) this.labelAttemptChanged();
         const now = Date.now(), quoteId = crypto.randomUUID();
         this.sql.exec("DELETE FROM label_quotes WHERE expires_at <= ?", now);
-        this.sql.exec(`INSERT INTO label_quotes (quote_id, order_id, version, box_id, dimensions, weight_oz, services, shipper_id, test, origin_revision, expires_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, quoteId, request.order.orderId, request.order.version, request.box.boxId,
+        this.sql.exec(`INSERT INTO label_quotes (quote_id, order_id, version, box_id, dimensions, weight_oz, services, shipper_id, test, origin_revision, origin_address, label_attempt_id, expires_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, quoteId, request.order.orderId, request.order.version, request.box.boxId,
           quoteDimensions(request.box), request.weightOz, codes.filter(code => quotes[code] != null).join(","),
-          config.shipperId, request.order.test ? 1 : 0, request.originRevision, now + QUOTE_LIFETIME_MS);
+          config.shipperId, request.order.test ? 1 : 0, request.originRevision, address, attemptId, now + QUOTE_LIFETIME_MS);
         result.quoteId = quoteId;
       }
       return ok(result);
@@ -740,7 +757,7 @@ export class StoreShipping extends DurableObject<Env> {
    * own PB postage account. Either way the label is queued for Commerce, which
    * then marks the order Completed.
    */
-  async buyLabel(input: { orderId: string; fields: Fields; uid: string }): Promise<Outcome> {
+  async buyLabel(input: { orderId: string; fields: Fields; uid: string; reviewed?: boolean }): Promise<Outcome> {
     try {
       const request = await this.labelRequest(input.orderId, input.fields, true);
       const practiceRequested = input.fields.kind === "practice";
@@ -782,13 +799,19 @@ export class StoreShipping extends DurableObject<Env> {
    * Ship looks the label up before buying again, and never buys a second label
    * for that order without the owner saying so.
    */
-  private async postageLabel(request: Awaited<ReturnType<StoreShipping["labelRequest"]>>, input: { orderId: string; fields: Fields; uid: string }): Promise<Outcome> {
+  private async postageLabel(request: Awaited<ReturnType<StoreShipping["labelRequest"]>>, input: { orderId: string; fields: Fields; uid: string; reviewed?: boolean }): Promise<Outcome> {
     const { order } = request;
     // Never buys postage for a TEST order outside Pitney Bowes's sandbox.
     if (order.test && !testUsesSandbox(this.env)) refuse("TEST_ORDER", "TEST orders get practice labels while Ship is not on the Pitney Bowes sandbox.", 409);
     const config = this.postageConfig(order.test);
     const earlier = this.openPurchase(order.orderId);
     const quoteId = input.fields.quoteId;
+    if (input.reviewed) {
+      // An old approval (or a fresh-buy form with no approval) cannot act on a new attempt.
+      const approved = input.fields.buyAgain === "yes";
+      if (approved ? !earlier || input.fields.labelAttemptId !== earlier.attempt_id
+        : earlier || input.fields.labelAttemptId !== undefined) this.labelAttemptChanged();
+    }
     if (earlier) {
       this.requireLookupAccount(earlier, config, order.test);
       this.beginLabelLookup(earlier);
@@ -800,7 +823,7 @@ export class StoreShipping extends DurableObject<Env> {
         if (!current) refuse("NOT_FOUND", "Ship has not received this order.", 404);
         this.requireLabelVersion(current, order.version);
         this.requireReplacementAccount(earlier, current.test);
-        if (quoteId !== undefined) this.checkQuote(request, quoteId);
+        if (quoteId !== undefined) this.checkQuote(request, quoteId, input.reviewed ? earlier.attempt_id : undefined);
         if (input.fields.buyAgain !== "yes") {
           refuse("CHECK_PITNEY_BOWES", "Pitney Bowes did not answer the last time Ship bought a label for this order, and it has no record of that label. Tick \"Buy a new label\" to buy one now.", 409);
         }
@@ -810,18 +833,18 @@ export class StoreShipping extends DurableObject<Env> {
         this.purchaseLookups.delete(earlier.transaction_id);
       }
     } else if (quoteId !== undefined) {
-      this.checkQuote(request, quoteId);
+      this.checkQuote(request, quoteId, input.reviewed ? null : undefined);
     }
     // Nothing above may have changed while Ship waited on Pitney Bowes.
     this.refuseIfLabeled(order.orderId, order.version);
     if (this.openPurchase(order.orderId)) refuse("LABEL_IN_PROGRESS", "Ship is buying a label for this order right now. Reload the page in a moment.", 409);
     const purchase: Purchase = {
-      transaction_id: newTransactionId(), order_id: order.orderId, version: order.version, test: order.test ? 1 : 0, service: request.service,
+      transaction_id: newTransactionId(), attempt_id: crypto.randomUUID(), order_id: order.orderId, version: order.version, test: order.test ? 1 : 0, service: request.service,
       box: JSON.stringify(request.box), weight_oz: request.weightOz, state: "pending", created_by: input.uid, created_at: Date.now(),
       shipper_id: config.shipperId, carrier_origin: config.origin,
     };
-    this.sql.exec(`INSERT INTO purchases (transaction_id, order_id, version, test, service, box, weight_oz, state, created_by, created_at, shipper_id, carrier_origin)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, purchase.transaction_id, purchase.order_id, purchase.version, purchase.test, purchase.service,
+    this.sql.exec(`INSERT INTO purchases (transaction_id, attempt_id, order_id, version, test, service, box, weight_oz, state, created_by, created_at, shipper_id, carrier_origin)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, purchase.transaction_id, purchase.attempt_id, purchase.order_id, purchase.version, purchase.test, purchase.service,
       purchase.box, purchase.weight_oz, purchase.state, purchase.created_by, purchase.created_at, purchase.shipper_id, purchase.carrier_origin);
     this.purchaseWrites.add(purchase.transaction_id);
     try {

@@ -20,7 +20,7 @@ export interface OrderView {
   /** The merchant chose a service and is ready to confirm the purchase. */
   confirmLabel?: boolean;
   /** What the owner typed, kept across a refusal or a quote. */
-  typed?: { boxId?: string; weightOz?: number; service?: string; kind?: string; replace?: boolean; sandboxService?: string };
+  typed?: { boxId?: string; weightOz?: number; service?: string; kind?: string; replace?: boolean; sandboxService?: string; labelAttemptId?: string };
   /** Keep this order in check-only recovery until Ship can resolve the ambiguous purchase. */
   checkLabel?: "available" | "hosted";
   /** Why the last press was refused, shown as it came from Ship. */
@@ -281,6 +281,7 @@ function labelReview(view: OrderView, box: Box, packed: number, practice: boolea
   const service = options.find(option => option.value === typed.service)?.value ?? options[0]!.value;
   const id = `${order.version}:${encodeURIComponent(order.orderId)}`;
   const draft = { boxId: box.boxId, weightOz: packed, service, dimensions: boxDimensions(box), replace: typed.replace,
+    labelAttemptId: typed.labelAttemptId,
     ...(practice ? { kind: "practice", sandboxService: typed.sandboxService } : { quoteId: view.quoteId }) };
   const action = (verb: string) => orderAction(`${verb}:${id}`, view.historyFrom);
   const packageLine = section(`${box.name}: ${box.lengthIn} × ${box.widthIn} × ${box.heightIn} in · Package ${weight(packed)}`);
@@ -331,7 +332,7 @@ function labelForm(view: OrderView): Block[] {
     const review = labelReview(view, box, packed, practice);
     if (review) return review;
   }
-  const preferred = services.find(option => option.value === (practice && !practiceOnly ? typed.sandboxService : typed.service))?.value;
+  const preferred = services.find(option => option.value === (practice ? typed.sandboxService : typed.service))?.value;
   const form: FormField[] = [
     { type: "select", action_id: "boxId", label: "Box", options: settings.boxes.map(boxOption), initial_value: box.boxId },
     // A text field: the browser's number field rejects most tenths of an ounce as "not a valid value".
@@ -341,7 +342,7 @@ function labelForm(view: OrderView): Block[] {
     form.push({ type: "select", action_id: "kind", label: "Label kind", initial_value: practice ? "practice" : "sandbox",
       options: [{ label: "Pitney Bowes sandbox (no charge)", value: "sandbox" }, { label: "Practice label (no postage)", value: "practice" }] });
   }
-  const detail = [preferred, typed.replace ? "replace" : undefined, practiceOnly ? "practice" : undefined].filter(Boolean).join(",");
+  const detail = [preferred, typed.replace ? "replace" : undefined, practiceOnly ? "practice" : undefined, typed.labelAttemptId].filter(Boolean).join(",");
   return [
     ...(view.labelInputError && view.failure ? [banner("error", "Check label details", view.failure)] : []),
     ...(view.reviewVersion !== undefined && !currentReview ? [section("The order or package changed. Check these details before continuing.")] : []),
@@ -363,7 +364,14 @@ export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
   const pages = shipPages(siteId), label = order.label;
   const quantity = order.lines.reduce((sum, line) => sum + line.quantity, 0);
   const missing = order.lines.filter(line => line.weightOz === null).length;
-  const check = view.checkLabel ?? (order.labelCheckRequired && !view.typed?.replace ? "available" : undefined);
+  const replacing = view.typed?.replace && order.status === "processing" && !!order.labelAttemptId && view.typed.labelAttemptId === order.labelAttemptId;
+  if (view.typed?.replace && !replacing) {
+    // An open rate or approval screen cannot follow a different attempt.
+    view = { ...view, prices: undefined, quoteId: undefined, confirmLabel: false,
+      failure: view.failure ?? "The last label purchase changed. Check it from the current order.",
+      typed: { ...view.typed, replace: false, labelAttemptId: undefined } };
+  }
+  const check = view.checkLabel ?? (order.labelCheckRequired && !replacing ? order.labelAttemptId ? "available" : "hosted" : undefined);
   const next = check ? "Label status unknown" : label ? status(order) : order.status === "completed" ? "Completed in Commerce"
     : order.addressProblem ? "Fix address" : "ready to ship · No label yet";
   const back = view.historyFrom === undefined
@@ -378,7 +386,8 @@ export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
     blocks.push(banner("default", "Label purchase unconfirmed", view.failure ?? "Check whether Pitney Bowes bought the label."),
       context("Checking the last label does not buy postage."),
       { type: "actions", elements: [check === "hosted" ? link("Open in Ship", pages.order(order.orderId), "primary")
-        : { type: "button", label: "Check last label", style: "primary", action_id: orderAction(`check-label:${order.version}:${encodeURIComponent(order.orderId)}`, view.historyFrom), value: view.typed }] });
+        : { type: "button", label: "Check last label", style: "primary", action_id: orderAction(`check-label:${order.version}:${encodeURIComponent(order.orderId)}`, view.historyFrom),
+          value: { ...view.typed, labelAttemptId: order.labelAttemptId } }] });
   } else if (view.failure && !(view.labelInputError && canEnterLabel)) {
     blocks.push(banner("error", label ? "Not done" : "No label bought", view.failure));
   }

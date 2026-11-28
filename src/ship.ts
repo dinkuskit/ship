@@ -50,6 +50,7 @@ export interface ShipOrder {
   label: Label | null;
   labels: Label[];
   labelCheckRequired?: true;
+  labelAttemptId?: string;
 }
 /** One row of the Shipping list: short on purpose, the items and labels come with the one order. */
 export interface ShipOrderRow {
@@ -82,9 +83,10 @@ export type SettingsForm = "ship-from" | "reply-to" | "boxes" | "postage";
 export type HistoryLabel = Label & { number: number | null };
 /** Fifty labels, newest first; `next` asks for the fifty after them. */
 export interface LabelHistory { labels: HistoryLabel[]; next: string | null }
-export interface LabelRequest { version: number; boxId: string; weightOz: number; service?: ServiceCode; kind?: "practice"; buyAgain?: true; by?: string; quoteId?: string; reviewedDimensions?: string }
+export interface LabelRequest { version: number; boxId: string; weightOz: number; service?: ServiceCode; kind?: "practice"; buyAgain?: true; labelAttemptId?: string; by?: string; quoteId?: string; reviewedDimensions?: string }
 export interface LabelQuote { prices: Prices; quoteId?: string }
 export const quoteIdFrom = (value: unknown) => typeof value === "string" && /^[0-9a-f-]{36}$/.test(value) ? value : undefined;
+export const labelAttemptIdFrom = (value: unknown) => typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value) ? value : undefined;
 
 /** A refusal with a message the page can show as it is. */
 export class ShipError extends Error {
@@ -172,7 +174,7 @@ export interface Ship {
   order(orderId: string): Promise<{ order: ShipOrder; settings: ShipSettings }>;
   prices(orderId: string, request: LabelRequest): Promise<LabelQuote>;
   buy(orderId: string, request: LabelRequest): Promise<LabelPurchase>;
-  checkLabel(orderId: string, version: number): Promise<Label>;
+  checkLabel(orderId: string, version: number, labelAttemptId: string): Promise<Label>;
   cancel(labelId: string): Promise<{ labelId: string; refund: string | null }>;
   printLink(labelId: string): Promise<{ url: string; expiresAt: string }>;
   settings(): Promise<ShipSettingsPage>;
@@ -294,7 +296,7 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
         throw error;
       }
     },
-    checkLabel: async (id, version) => ((await call("POST", `/v1/admin/orders/${segment(id)}/labels/check`, { version })) as { label: Label }).label,
+    checkLabel: async (id, version, labelAttemptId) => ((await call("POST", `/v1/admin/orders/${segment(id)}/labels/check`, { version, labelAttemptId })) as { label: Label }).label,
     cancel: id => call("POST", `/v1/admin/labels/${segment(id)}/cancel`) as Promise<{ labelId: string; refund: string | null }>,
     printLink: id => call("POST", `/v1/admin/labels/${segment(id)}/print-link`) as Promise<{ url: string; expiresAt: string }>,
     settings: async () => ((await call("GET", "/v1/admin/settings")) as { settings: ShipSettingsPage }).settings,
