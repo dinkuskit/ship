@@ -811,8 +811,17 @@ export class StoreShipping extends DurableObject<Env> {
       `SELECT w.label_id, w.attempts, w.expires_at, l.pdf_url, l.status, l.created_at, l.pdf_expires_at, length(l.pdf) AS pdf_len
          FROM label_pdf_work w LEFT JOIN labels l ON l.label_id = w.label_id
         WHERE w.next_at <= ? ORDER BY w.next_at LIMIT ?`, Date.now(), PDFS_PER_ALARM).toArray();
-    for (const row of due) {
-      const done = () => this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", row.label_id);
+    for (const snapshot of due) {
+      const done = () => this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", snapshot.label_id);
+      // Re-read the queued row and label state right before this download: while an
+      // earlier label's download waited on the network, this one may have been
+      // cancelled (which deletes its queue row), printed, or expired. A stale
+      // snapshot must never issue the GET.
+      const row = this.sql.exec<{ label_id: string; attempts: number; expires_at: number; pdf_url: string | null; status: string | null; created_at: string | null; pdf_expires_at: number | null; pdf_len: number | null }>(
+        `SELECT w.label_id, w.attempts, w.expires_at, l.pdf_url, l.status, l.created_at, l.pdf_expires_at, length(l.pdf) AS pdf_len
+           FROM label_pdf_work w LEFT JOIN labels l ON l.label_id = w.label_id
+          WHERE w.label_id = ?`, snapshot.label_id).toArray()[0];
+      if (!row) continue;
       // A cancelled label, one Ship already has the PDF of, or one that is gone needs no download.
       if (!row.pdf_url || row.status !== "bought" || (row.pdf_len ?? 0) > 0) { done(); continue; }
       const labelExpiry = pdfExpiryMs(row.created_at, row.pdf_expires_at);
