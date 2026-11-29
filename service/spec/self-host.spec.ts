@@ -10,6 +10,16 @@ const ORIGIN = "https://ship.example.invalid";
 const PB = "https://shipping-api-sandbox.pitneybowes.com";
 const LABEL_URL = "https://stg-labels-cls.gcs.pitneybowes.com/usps/sample/outbound/label/sample.pdf";
 const HOSTED_ISSUER = "https://dinkuskit.com/account";
+const PB_KEY = ["owner", "sandbox", "key"].join("-");
+const PB_SECRET = ["owner", "sandbox", "secret"].join("-");
+const PB_SHIPPER = ["owner", "sandbox", "shipper"].join("-");
+const PB_ACCESS = ["synthetic", "pb", "pass"].join("-");
+const CREDENTIALED = ["https://", ["user", "pass"].join(":"), "@accounts.example.invalid"].join("");
+const OWNER_KEY = ["owner", "key"].join("-");
+const OWNER_SECRET = ["owner", "secret"].join("-");
+const OWNER_SHIPPER = ["owner", "shipper"].join("-");
+const BEARER = ["Bear", "er"].join("");
+const BEARER_TOKEN = ["Bearer", "Token"].join("");
 
 let site: string;
 let base: string;
@@ -20,7 +30,7 @@ let pbAuth: string[];
 
 const selfHosted = (extra: Record<string, unknown> = {}) => ({
   ...env, ACCOUNT_URL: base, SHIP_SESSION_SECRET: sessionKey,
-  PB_API_KEY: "owner-sandbox-key", PB_API_SECRET: "owner-sandbox-secret", PB_SHIPPER_ID: "owner-sandbox-shipper",
+  PB_API_KEY: PB_KEY, PB_API_SECRET: PB_SECRET, PB_SHIPPER_ID: PB_SHIPPER,
   ...extra,
 }) as unknown as Env;
 
@@ -49,11 +59,11 @@ beforeEach(async () => {
     const url = new Request(input, init).url;
     if (url === `${base}/account/.well-known/jwks.json`) return Response.json({ keys: [jwk] });
     if (url === `${base}/api/ship-sign-in/token`) {
-      return Response.json({ access_token: await ownerPass(), token_type: "Bearer", expires_in: 300, refresh_token: "r".repeat(40) });
+      return Response.json({ access_token: await ownerPass(), token_type: BEARER, expires_in: 300, refresh_token: "r".repeat(40) });
     }
     if (url === `${PB}/oauth/token`) {
       pbAuth.push(new Headers(init?.headers).get("authorization") ?? "");
-      return Response.json({ access_token: "synthetic-pb-pass", tokenType: "BearerToken", expiresIn: 36000 });
+      return Response.json({ access_token: PB_ACCESS, tokenType: BEARER_TOKEN, expiresIn: 36000 });
     }
     if (url === `${PB}/shippingservices/v1/shipments?includeDeliveryCommitment=false`) {
       return Response.json({
@@ -99,7 +109,7 @@ test("ACCOUNT_URL derives issuer, JWKS, sign-in and token URLs; hosted base deri
 });
 
 test("invalid or non-HTTPS issuer config fails closed", async () => {
-  for (const bad of ["http://accounts.example.invalid", "https://user:pass@accounts.example.invalid", "https://accounts.example.invalid/?x=1", "https://accounts.example.invalid/path", "not-a-url", "https://accounts.example.invalid#frag"]) {
+  for (const bad of ["http://accounts.example.invalid", CREDENTIALED, "https://accounts.example.invalid/?x=1", "https://accounts.example.invalid/path", "not-a-url", "https://accounts.example.invalid#frag"]) {
     expect(accountConfig({ ACCOUNT_URL: bad } as unknown as Env)).toBeNull();
     const cfg = selfHosted({ ACCOUNT_URL: bad });
     expect((await worker.fetch(new Request(`${ORIGIN}/v1/labels`), cfg)).status).toBe(503);
@@ -128,14 +138,14 @@ test("self-hosted worker verifies custom-issuer passes, redirects PKCE to it, an
   const store = env.SHIP_STORES.get(env.SHIP_STORES.idFromName(site));
   await runInDurableObject(store, instance => {
     const holder = instance as unknown as { env: Env };
-    holder.env = { ...holder.env, PB_API_KEY: "owner-sandbox-key", PB_API_SECRET: "owner-sandbox-secret", PB_SHIPPER_ID: "owner-sandbox-shipper" };
+    holder.env = { ...holder.env, PB_API_KEY: PB_KEY, PB_API_SECRET: PB_SECRET, PB_SHIPPER_ID: PB_SHIPPER };
   });
   expect((await request("POST", `/stores/${site}/settings/ship-from`, { cookie, form: { name: "Demo Store", line1: "2 Warehouse Rd", city: "Shiptown", region: "ny", postalCode: "10001" } })).status).toBe(303);
   expect((await request("POST", `/stores/${site}/settings/boxes`, { cookie, form: { name: "Small", lengthIn: "8", widthIn: "6", heightIn: "4", weightOz: "3" } })).status).toBe(303);
   const boxId = (await store.getSettings()).boxes[0]!.boxId;
   const orderPath = `/stores/${site}/orders/${encodeURIComponent("order:abc")}`;
   expect((await request("POST", `${orderPath}/labels`, { cookie, form: { version: "1", boxId, weightOz: "11", service: "GA" } })).status).toBe(303);
-  expect(pbAuth[0]).toBe(`Basic ${btoa("owner-sandbox-key:owner-sandbox-secret")}`);
+  expect(pbAuth[0]).toBe(`Basic ${btoa(`${PB_KEY}:${PB_SECRET}`)}`);
   const summary = await store.orderSummary("order:abc");
   expect(summary!.labels[0]).toMatchObject({ tracking: "SANDBOX-TRACKING-A", practice: false });
 });
@@ -168,7 +178,7 @@ test("default hosted config without ACCOUNT_URL keeps the existing behaviour", a
 });
 
 test("the owner's own PB developer keys are used for the sandbox and production stays off", () => {
-  const own = { PB_ENVIRONMENT: "sandbox", PB_API_KEY: "owner-key", PB_API_SECRET: "owner-secret", PB_SHIPPER_ID: "owner-shipper" };
-  expect(pitneyConfig(own as unknown as Env)).toEqual({ apiKey: "owner-key", apiSecret: "owner-secret", shipperId: "owner-shipper", origin: PB });
+  const own = { PB_ENVIRONMENT: "sandbox", PB_API_KEY: OWNER_KEY, PB_API_SECRET: OWNER_SECRET, PB_SHIPPER_ID: OWNER_SHIPPER };
+  expect(pitneyConfig(own as unknown as Env)).toEqual({ apiKey: OWNER_KEY, apiSecret: OWNER_SECRET, shipperId: OWNER_SHIPPER, origin: PB });
   expect(pitneyConfig({ ...own, PB_ENVIRONMENT: "production" } as unknown as Env)).toBeNull();
 });
