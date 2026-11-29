@@ -438,7 +438,7 @@ test("a lost cancel reply (503) holds the label as cancel_pending, suppresses it
   ]);
 });
 
-test("a retry after a lost cancel reply that Pitney Bowes definitely refuses makes the label bought again and its tracking reaches Commerce once", async () => {
+test("a cancel_pending check that Pitney Bowes refuses without showing the label is still live stays pending and keeps tracking suppressed", async () => {
   await sendOrder();
   const boxId = await setUp();
   const form = { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" };
@@ -449,11 +449,62 @@ test("a retry after a lost cancel reply that Pitney Bowes definitely refuses mak
   expect((await call("POST", `/v1/admin/labels/${bought.json.label.labelId}/cancel`)).json.error.code).toBe("CANCEL_UNCERTAIN");
   expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
 
-  // Checking again: Pitney Bowes definitely refuses, so the label was never cancelled.
+  // "Can no longer be voided" does not show the shipment is still live, so the lost cancel may have succeeded.
   pbCancel = () => Response.json({ errors: [{ message: "This label can no longer be voided." }] }, { status: 422 });
   const refused = await call("POST", `/v1/admin/labels/${bought.json.label.labelId}/cancel`);
-  expect(refused.status).toBe(422);
-  expect(refused.json.error.code).toBe("PITNEY_BOWES_REFUSED");
+  expect(refused.status).toBe(503);
+  expect(refused.json.error.code).toBe("CANCEL_UNCERTAIN");
+  expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "cancel_pending" });
+  expect((await call("GET", "/v1/admin/orders")).json.orders[0].labelStatus).toBe("cancel_pending");
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
+});
+
+test("HTTP 401 and HTTP 403 on a cancel_pending check keep the label pending and its tracking suppressed", async () => {
+  await sendOrder();
+  const boxId = await setUp();
+  const form = { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" };
+  const bought = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form });
+  expect(bought.status).toBe(201);
+
+  // A first cancel answered 401 was not accepted, so a bought label stays bought.
+  pbCancel = () => Response.json({ errors: [{ errorCode: "1000032", message: "Authentication error occurred." }] }, { status: 401 });
+  const first = await call("POST", `/v1/admin/labels/${bought.json.label.labelId}/cancel`);
+  expect(first.status).toBe(422);
+  expect(first.json.error.code).toBe("PITNEY_BOWES_REFUSED");
+  expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "bought" });
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([expect.objectContaining({ tracking: "SANDBOX-TRACKING-A" })]);
+
+  pbCancel = () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 });
+  expect((await call("POST", `/v1/admin/labels/${bought.json.label.labelId}/cancel`)).json.error.code).toBe("CANCEL_UNCERTAIN");
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
+
+  for (const httpStatus of [401, 403]) {
+    pbCancel = () => Response.json({ errors: [{ errorCode: "1000033", message: "Unauthorized API Access for given credentials." }] }, { status: httpStatus });
+    const checked = await call("POST", `/v1/admin/labels/${bought.json.label.labelId}/cancel`);
+    expect(checked.status, String(httpStatus)).toBe(503);
+    expect(checked.json.error.code).toBe("CANCEL_UNCERTAIN");
+    expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "cancel_pending" });
+    expect((await call("GET", "/v1/admin/orders")).json.orders[0].labelStatus).toBe("cancel_pending");
+    expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
+  }
+});
+
+test("a cancel_pending check that shows the void window has passed makes the label bought again and releases its tracking once", async () => {
+  await sendOrder();
+  const boxId = await setUp();
+  const form = { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" };
+  const bought = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form });
+  expect(bought.status).toBe(201);
+
+  pbCancel = () => { throw new TypeError("fetch failed"); };
+  expect((await call("POST", `/v1/admin/labels/${bought.json.label.labelId}/cancel`)).json.error.code).toBe("CANCEL_UNCERTAIN");
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
+
+  pbCancel = () => Response.json({ errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }, { status: 400 });
+  const proved = await call("POST", `/v1/admin/labels/${bought.json.label.labelId}/cancel`);
+  expect(proved.status).toBe(422);
+  expect(proved.json.error.code).toBe("PITNEY_BOWES_REFUSED");
+  expect(proved.json.error.message).toContain("time limit has passed");
   expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "bought" });
   expect((await call("GET", "/v1/admin/orders")).json.orders[0].labelStatus).toBe("bought");
   expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([expect.objectContaining({ tracking: "SANDBOX-TRACKING-A" })]);
@@ -486,6 +537,51 @@ test("a retry that finds the label already cancelled at Pitney Bowes completes t
   await runInDurableObject(shipStore(), async (_, state) => {
     expect(state.storage.sql.exec<{ acked_at: string | null }>("SELECT acked_at FROM label_events").toArray()).toEqual([{ acked_at: acked }]);
   });
+});
+
+test("labels stored before this check keep their standing: bought and cancelled rows stay put, and a stored cancel_pending row survives an HTTP 401 check", async () => {
+  await sendOrder();
+  await sendOrder({ orderId: "order:def", number: 1002 });
+  const box = JSON.stringify({ boxId: "box_old", name: "Small", lengthIn: 8, widthIn: 6, heightIn: 4, weightOz: 3 });
+  const at = "2026-10-01T00:00:00.000Z";
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const sql = state.storage.sql;
+    // Rows as Ship stored them before cancel_pending existed: status text bought or cancelled, no extra column.
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id, pdf_url)
+      VALUES ('label_legacy_bought', 'order:def', 1, 1, 'PM', ?, 28, 'USPS', 'LEGACY-BOUGHT', x'', 'bought', 'staff@example.test', ?, 935, 'SANDBOX-SHIPMENT-LEGACY', ?)`, box, at, "https://stg-labels-cls.gcs.pitneybowes.com/usps/sample/outbound/label/sample.pdf");
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_legacy_bought', 'order:def', 1, 'USPS', 'LEGACY-BOUGHT', ?)", at);
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at, price_cents, shipment_id, pdf_url)
+      VALUES ('label_legacy_cancelled', 'order:abc', 1, 1, 'PM', ?, 28, 'USPS', 'LEGACY-CANCELLED', x'', 'cancelled', 'staff@example.test', ?, ?, 935, 'SANDBOX-SHIPMENT-OLD', ?)`, box, at, at, "https://stg-labels-cls.gcs.pitneybowes.com/usps/sample/outbound/label/sample.pdf");
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at) VALUES ('lbl_legacy_cancelled', 'order:abc', 1, 'USPS', 'LEGACY-CANCELLED', ?, ?)", at, at);
+    // A cancel_pending row from the first cut of this change: the same labels table, status text only.
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id, pdf_url)
+      VALUES ('label_pending', 'order:abc', 1, 1, 'GA', ?, 28, 'USPS', 'PENDING-HELD', x'', 'cancel_pending', 'staff@example.test', ?, 510, 'SANDBOX-SHIPMENT-PENDING', ?)`, box, at, "https://stg-labels-cls.gcs.pitneybowes.com/usps/sample/outbound/label/sample.pdf");
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_pending', 'order:abc', 1, 'USPS', 'PENDING-HELD', ?)", at);
+  });
+
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([
+    expect.objectContaining({ eventId: "lbl_legacy_bought", orderId: "order:def", tracking: "LEGACY-BOUGHT" }),
+  ]);
+  expect((await call("POST", "/v1/admin/labels/label_legacy_cancelled/cancel")).json.error.code).toBe("NOT_FOUND");
+
+  pbCancel = () => Response.json({}, { status: 401 });
+  const checked = await call("POST", "/v1/admin/labels/label_pending/cancel");
+  expect(checked.status).toBe(503);
+  expect(checked.json.error.code).toBe("CANCEL_UNCERTAIN");
+  const abc = (await shipStore().orderSummary("order:abc"))!.labels;
+  expect(abc.find(label => label.labelId === "label_pending")).toMatchObject({ status: "cancel_pending", tracking: "PENDING-HELD" });
+  expect(abc.find(label => label.labelId === "label_legacy_cancelled")).toMatchObject({ status: "cancelled", tracking: "LEGACY-CANCELLED" });
+  expect((await shipStore().orderSummary("order:def"))!.labels[0]).toMatchObject({ status: "bought", tracking: "LEGACY-BOUGHT" });
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([
+    expect.objectContaining({ tracking: "LEGACY-BOUGHT" }),
+  ]);
+
+  // The stored bought row still cancels, and the pending event stays held back.
+  pbCancel = null;
+  expect((await call("POST", "/v1/admin/labels/label_legacy_bought/cancel")).status).toBe(200);
+  expect((await shipStore().orderSummary("order:def"))!.labels[0]).toMatchObject({ status: "cancelled" });
+  expect((await shipStore().orderSummary("order:abc"))!.labels.find(label => label.labelId === "label_pending")).toMatchObject({ status: "cancel_pending" });
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
 });
 
 test("label events stored before this change keep working: cancelling retires only the cancelled label's own pending event", async () => {

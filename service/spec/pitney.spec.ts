@@ -30,7 +30,7 @@ test("malformed label documents and rates preserve purchase and lookup error kin
   await expect(buy(config, shipment, "transaction-3")).rejects.toMatchObject({ kind: "unknown", detail: "it gave no price" });
 });
 
-test("voidLabel: a definite refusal is refused, a lost or 5xx reply after the cancel was sent is unknown, and an already-cancelled label counts as cancelled", async () => {
+test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth reply is not, and an already-cancelled label counts as cancelled", async () => {
   const config = { apiKey: "synthetic-key", apiSecret: "synthetic-value", shipperId: "synthetic-shipper", origin: PB_SANDBOX_ORIGIN };
   let answer: () => Response | Promise<Response> = () => Response.json({ carrier: "USPS", status: "INITIATED" });
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
@@ -43,9 +43,21 @@ test("voidLabel: a definite refusal is refused, a lost or 5xx reply after the ca
   // Confirmed cancel.
   await expect(voidLabel(config, "shipment-1")).resolves.toBe("INITIATED");
 
-  // Definite refusal: Pitney Bowes answered and said no, so the label stays valid.
+  // A 4xx that does not show the shipment is still live. "Can no longer be voided" is not that proof.
   answer = () => Response.json({ errors: [{ message: "This label can no longer be voided." }] }, { status: 422 });
-  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused" });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+
+  // HTTP 401 and 403 do not describe the shipment, even when the body carries a still-live code.
+  for (const status of [401, 403]) {
+    answer = () => Response.json({ errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }, { status });
+    await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+  }
+
+  // Pitney Bowes found the shipment and the void window has passed: the label is still live.
+  answer = () => Response.json({ errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }, { status: 400 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
+  answer = () => Response.json({ errors: [{ message: "Cancelshipment time limit has passed." }] }, { status: 400 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
 
   // The cancel was sent but no confirmed answer came back: Pitney Bowes may have voided it.
   for (const lost of [
@@ -56,10 +68,13 @@ test("voidLabel: a definite refusal is refused, a lost or 5xx reply after the ca
     () => { throw new TypeError("fetch failed"); },
   ]) {
     answer = lost;
-    await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "unknown" });
+    await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "unknown", provesLabelValid: false });
   }
 
   // A retry that finds the label already cancelled/voided is a confirmed cancel, not a refusal.
   answer = () => Response.json({ errors: [{ message: "Shipment has already been cancelled." }] }, { status: 400 });
+  await expect(voidLabel(config, "shipment-1")).resolves.toBe("INITIATED");
+  // The documented code counts even when the words do not say cancelled.
+  answer = () => Response.json({ errors: [{ errorCode: "1070003", errorDescription: "Refund for transaction already posted!" }] }, { status: 400 });
   await expect(voidLabel(config, "shipment-1")).resolves.toBe("INITIATED");
 });

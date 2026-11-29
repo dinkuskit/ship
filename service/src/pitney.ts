@@ -49,7 +49,17 @@ export interface SignupPrefill {
  */
 export class PitneyError extends Error {
   /** For an "unknown" purchase, plain words on why PB's answer was not a label, for the owner's page. */
-  constructor(readonly kind: "refused" | "not_started" | "unknown", message: string, readonly detail: string | null = null) {
+  constructor(
+    readonly kind: "refused" | "not_started" | "unknown",
+    message: string,
+    readonly detail: string | null = null,
+    /**
+     * True only for a cancel refusal where Pitney Bowes showed this shipment is still
+     * a live label (the void window has passed). Auth failures and other refusals
+     * leave this false: they do not show whether an earlier cancel went through.
+     */
+    readonly provesLabelValid = false,
+  ) {
     super(message);
     this.name = "PitneyError";
   }
@@ -283,23 +293,63 @@ export async function findPurchase(config: PbConfig, transactionId: string): Pro
   return label;
 }
 
-/** PB's words name a label that is already cancelled or voided: a retry after a lost reply. */
+/** PB cancel-shipment codes that name a shipment already cancelled or voided. */
+const ALREADY_CANCELLED_CODES = new Set(["1070003", "1070026", "1090011"]);
+/**
+ * PB's code for a shipment it found and would not void because the void window
+ * has passed: the label is still live. A later check does not get this code once
+ * a cancel has gone through; that answer is "already initiated".
+ */
+const STILL_VALID_CODE = "1070001";
+
+function pitneyErrors(body: unknown): Record<string, unknown>[] {
+  const errors = (body as { errors?: unknown } | undefined)?.errors;
+  if (!Array.isArray(errors)) return [];
+  return errors.flatMap(error => (typeof error === "object" && error !== null ? [error as Record<string, unknown>] : []));
+}
+
+function pitneyCode(record: Record<string, unknown>): string | null {
+  const code = record.errorCode;
+  if (typeof code === "string" && /^[0-9]{7}$/.test(code)) return code;
+  if (typeof code === "number" && Number.isInteger(code) && code >= 1_000_000 && code <= 9_999_999) return String(code);
+  return null;
+}
+
+function pitneyWords(record: Record<string, unknown>): string[] {
+  return [record.message, record.errorDescription, record.additionalInfo].filter((value): value is string => typeof value === "string");
+}
+
+/** PB's words or error code name a label that is already cancelled or voided: a retry after a lost reply. */
 function alreadyCancelled(body: unknown): boolean {
-  const errors = (body as { errors?: unknown })?.errors;
-  const words = (Array.isArray(errors) ? errors : []).flatMap(error => {
-    const record = error as Record<string, unknown> | null;
-    return [record?.message, record?.errorDescription, record?.additionalInfo].filter((value): value is string => typeof value === "string");
+  return pitneyErrors(body).some(record => {
+    const code = pitneyCode(record);
+    if (code !== null && ALREADY_CANCELLED_CODES.has(code)) return true;
+    return pitneyWords(record).some(text => /already/i.test(text) && /cancel|void/i.test(text));
   });
-  return words.some(text => /already/i.test(text) && /cancel|void/i.test(text));
+}
+
+/**
+ * PB found this shipment and showed it is still a live label: the void window
+ * has passed. A generic refusal ("can no longer be voided", a missing shipment,
+ * an auth error) does not show that.
+ */
+function labelStillValid(body: unknown): boolean {
+  return pitneyErrors(body).some(record => {
+    if (pitneyCode(record) === STILL_VALID_CODE) return true;
+    return pitneyWords(record).some(text => /time limit has passed/i.test(text));
+  });
 }
 
 /**
  * Voids an unused label; USPS refunds it to the store's postage account, which can take up to
- * 14 days. A 4xx is PB refusing (besides 408 and 429, and "already cancelled", which is the
- * cancel an earlier lost reply had in fact done). Anything else after the cancel was sent —
- * a 5xx, a timeout, a garbled answer — is `unknown`: PB may have voided the label, so Ship
- * must never call it uncancelled. Signing in to PB is the only step before the cancel is
- * sent, so failing there stays `not_started`.
+ * 14 days. After the DELETE is sent:
+ * - a confirmed cancel, or an answer that the shipment is already cancelled, is cancelled;
+ * - an answer that shows the label is still live (`provesLabelValid`) is `refused`;
+ * - HTTP 401 and 403, and a 4xx that does not show the label is still live, are `refused`
+ *   with `provesLabelValid` false: they do not show what an earlier lost cancel did;
+ * - a 5xx, a 408, a 429, a timeout or a garbled answer is `unknown`: PB may have voided
+ *   the label, so Ship must never call it uncancelled.
+ * Signing in to PB is the only step before the cancel is sent, so failing there stays `not_started`.
  */
 export async function voidLabel(config: PbConfig, shipmentId: string): Promise<string> {
   let response: Response;
@@ -310,9 +360,14 @@ export async function voidLabel(config: PbConfig, shipmentId: string): Promise<s
     throw new PitneyError("unknown", "Ship asked Pitney Bowes to cancel this label but got no answer, so Ship does not know yet whether it is cancelled.");
   }
   const answer = await readJson(response) as Record<string, unknown> | undefined;
+  // An auth failure on the DELETE does not describe the shipment, even if the body
+  // happens to carry a cancel code. It neither voids the label nor shows it is live.
+  if (response.status === 401 || response.status === 403) {
+    throw new PitneyError("refused", refusalText(answer));
+  }
   if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
     if (alreadyCancelled(answer)) return "INITIATED";
-    throw new PitneyError("refused", refusalText(answer));
+    throw new PitneyError("refused", refusalText(answer), null, labelStillValid(answer));
   }
   const status = answer?.status;
   if (response.ok && (status === "CANCELLED" || status === "CANCELED" || status === "VOIDED")) return "INITIATED";

@@ -68,8 +68,8 @@ type Purchase = { transaction_id: string; order_id: string; version: number; tes
 
 /** Explicit legal state transitions for labels and in-flight Pitney Bowes purchases. */
 export const LABEL_STATE_TRANSITIONS: Readonly<Record<Label["status"], readonly Label["status"][]>> = {
-  // A cancel Pitney Bowes does not confirm leaves the label `cancel_pending`; checking it
-  // again resolves to `cancelled`, or back to `bought` when PB definitely refuses.
+  // A cancel Pitney Bowes does not confirm leaves the label `cancel_pending`. Checking it
+  // again resolves to `cancelled`, or back to `bought` only when PB shows the label is still live.
   bought: ["cancelled", "cancel_pending"],
   cancel_pending: ["cancelled", "bought"],
   cancelled: [],
@@ -780,8 +780,10 @@ export class StoreShipping extends DurableObject<Env> {
    * A cancel Pitney Bowes does not confirm (ship#119) leaves the label `cancel_pending`
    * instead of `bought`: it may already be voided, so `listLabels` holds its tracking back
    * from Commerce until pressing Cancel again ("Check cancellation") asks Pitney Bowes
-   * once more — a confirmed or already-cancelled answer finishes the cancel, and a
-   * definite refusal makes the label `bought` again, its waiting event still queued.
+   * once more. A confirmed or already-cancelled answer finishes the cancel. The label
+   * returns to `bought`, and its waiting event goes to Commerce, only when Pitney Bowes
+   * shows the shipment is still live (the void window has passed). HTTP 401, HTTP 403,
+   * and a refusal that does not show that leave `cancel_pending` in place.
    * A cancel that was never sent (Pitney Bowes could not be signed in to, or is not
    * connected) changes nothing, as before.
    */
@@ -818,8 +820,11 @@ export class StoreShipping extends DurableObject<Env> {
             refuse("CANCEL_UNCERTAIN", CANCEL_UNCERTAIN, 503);
           }
           if (error instanceof PitneyError && error.kind === "refused" && row.status === "cancel_pending") {
-            // Pitney Bowes definitely refuses, so the earlier lost cancel never happened:
-            // the label is valid again and its waiting event goes to Commerce as before.
+            if (!error.provesLabelValid) {
+              // This check did not show the label is still live, so the earlier lost
+              // cancel may have succeeded. Keep the tracking held back from Commerce.
+              refuse("CANCEL_UNCERTAIN", CANCEL_UNCERTAIN, 503);
+            }
             assertLabelStateTransition(row.status, "bought");
             this.sql.exec("UPDATE labels SET status = 'bought' WHERE label_id = ? AND status = 'cancel_pending'", labelId);
           }
@@ -1101,7 +1106,8 @@ export class StoreShipping extends DurableObject<Env> {
    * Labels Commerce has not acknowledged, oldest first. A label whose cancellation Pitney
    * Bowes has not confirmed (`cancel_pending`, ship#119) may already be voided, so its
    * event is held back — not retired — until checking the cancellation resolves it: a
-   * confirmed cancel retires it, and a definite refusal lets it go to Commerce again.
+   * confirmed cancel retires it, and proof the label is still live lets it go to
+   * Commerce again. A check that shows neither leaves the event held back.
    * Events with no such label (older rows included) are delivered as before.
    */
   async listLabels(admission: Record<string, unknown> = {}): Promise<Outcome> {
