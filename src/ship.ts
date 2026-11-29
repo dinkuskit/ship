@@ -260,7 +260,12 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
     } catch {
       if (pass === current) pass = fresh();
       const used = pass ?? (pass = fresh());
-      return { used, value: await used };
+      try {
+        return { used, value: await used };
+      } catch (error) {
+        if (pass === used) pass = undefined;
+        throw error;
+      }
     }
   }
   async function credential(): Promise<{ used: Promise<Credential>; value: Credential }> {
@@ -295,15 +300,11 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
     } catch {
       throw new ShipError("NETWORK", "Ship could not be reached. Try again in a moment, or open Ship's own page.");
     }
-    // The status counts however the body reads: a 401 drops the kept pass and retries on a fresh one.
+    // The status counts however the body reads: a 401 retries on a fresh pass. The fresh trade
+    // overwrites the kept pass in the KV; the old entry is never deleted here, since reading it
+    // back and deleting it could race the fresh write and remove the replacement instead.
     if (response.status === 401 && reused && !retried) {
       if (pass === used) pass = fresh();
-      // Only drop the cache entry still holding the pass that got the 401; another request may have
-      // refreshed it since, and that newer pass is never dropped by this older one.
-      try {
-        const stored = await ctx.kv?.get<Partial<KeptPass> | null>(cacheKey);
-        if (stored?.token === token) await ctx.kv?.delete(cacheKey).catch(() => undefined);
-      } catch { /* the KV is a convenience: a retry never fails because the cache could not be read */ }
       return call(method, path, body, true);
     }
     const answer = await readJson(response);

@@ -525,13 +525,63 @@ test("a key set outage does not lose the replacement refresh token", async () =>
   expect(sent[1]!.refresh_token).toBe(`refresh-2-${"r".repeat(40)}`);
 });
 
-test("keeping a replacement token through an outage never extends the grace window", async () => {
+test("a session recovered through an outage still cannot act once access is revoked or the pass names another principal", async () => {
+  const goodJwksUrl = jwksUrl;
+  const goodClaims = ownerClaims;
+  await sendOrder();
   const cookie = await signedIn();
+  const boxId = await setUp(cookie);
+  const goodAnswer = tokenAnswer;
+  const sent: Record<string, string>[] = [];
+  tokenAnswer = async body => (sent.push(body), goodAnswer(body));
+  // The verifier outage preserves the rotated replacement token, and recovery uses it.
   await age(6 * 60);
   jwksUrl = `${issuer}/jwks-down`;
   expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(200);
-  await age(15 * 60);
-  expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(303);
+  expect(sent[0]!.refresh_token).toBe(`refresh-1-${"r".repeat(40)}`);
+  jwksUrl = goodJwksUrl;
+  await age(6 * 60);
+  expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(200);
+  expect(sent[1]!.refresh_token).toBe(`refresh-2-${"r".repeat(40)}`);
+  // With authority intact, a final effect is permitted: this settings save lands.
+  const saved = await request("POST", `/stores/${site}/settings/reply-to`, { cookie, form: { replyTo: "help@example.test" } });
+  expect(saved.status).toBe(303);
+  expect(saved.headers.get("location")).toBe(`/stores/${encodeURIComponent(site)}/settings`);
+  expect((await shipStore().getSettings()).replyTo).toBe("help@example.test");
+  const orderPath = `/stores/${site}/orders/${encodeURIComponent("order:abc")}`;
+  const shipments = () => pbCalls.filter(call => call.method === "POST" && call.url.pathname === "/shippingservices/v1/shipments").length;
+  // Every final effect under broken authority is turned away to sign-in, with nothing changed.
+  const expectNoEffect = async (sessionCookie: string) => {
+    const labelsBefore = (await labels()).length;
+    const shipmentsBefore = shipments();
+    const settingsTry = await request("POST", `/stores/${site}/settings/reply-to`, { cookie: sessionCookie, form: { replyTo: "attacker@example.test" } });
+    const buyTry = await request("POST", `${orderPath}/labels`, { cookie: sessionCookie, form: { version: "1", boxId, weightOz: "28", service: "PM" } });
+    for (const turnedAway of [settingsTry, buyTry]) {
+      expect(turnedAway.status).toBe(303);
+      expect(turnedAway.headers.get("location")).toMatch(new RegExp(`^${issuer.replaceAll(".", "\\.")}/ship-sign-in\\?`));
+    }
+    expect((await shipStore().getSettings()).replyTo).toBe("help@example.test");
+    expect((await labels()).length).toBe(labelsBefore);
+    expect(shipments()).toBe(shipmentsBefore);
+  };
+  // Revoked at the token route: neither the settings save nor the label purchase happens.
+  await age(6 * 60);
+  tokenAnswer = async () => Response.json({ error: "invalid_grant" }, { status: 400 });
+  await expectNoEffect(cookie);
+  // A pass for another person: a fresh session loses its final effects the same way.
+  tokenAnswer = async body => (sent.push(body), goodAnswer(body));
+  ownerClaims = goodClaims;
+  const secondCookie = await signedIn();
+  await age(6 * 60);
+  ownerClaims = { ...goodClaims, uid: "user-2" };
+  await expectNoEffect(secondCookie);
+  // A pass for another store: same refusal, same lack of side effects.
+  ownerClaims = goodClaims;
+  const thirdCookie = await signedIn();
+  await age(6 * 60);
+  ownerClaims = { ...goodClaims, site_id: "site-other" };
+  await expectNoEffect(thirdCookie);
+  ownerClaims = goodClaims;
 });
 
 test("a pass DinkusKit.com did not sign ends the session at the next check", async () => {

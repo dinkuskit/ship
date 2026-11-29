@@ -1206,3 +1206,68 @@ test("two page loads at once share one pass trade while the cache is empty", asy
   assert.match(text(two), /#1001/);
   assert.equal(passTries, 1, "concurrent cache misses trade the key once");
 });
+
+test("a failed deadline refresh does not stick: the very next call trades again and succeeds", async () => {
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    let passTries = 0;
+    const h = host({
+      passes: () => {
+        passTries += 1;
+        // Trade 1 (the cancel) succeeds, trade 2 (the deadline refresh) fails, trade 3 recovers.
+        if (passTries === 2) throw new Error("offline");
+        return Response.json({ access_token: pass({ sub: `trade-${passTries}` }), token_type: "Bearer", expires_in: 300 });
+      },
+      ship: {
+        "POST /v1/admin/labels/label_1/cancel": () => {
+          now += 61_000;  // the kept pass crosses the reuse deadline during the first call
+          return Response.json({ labelId: "label_1", refund: "INITIATED" });
+        },
+        "GET /v1/admin/orders/order%3Aabc": { order: order({ label: label(), labels: [label()] }), settings },
+        "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+      },
+    });
+    // The cancel succeeds, reading the order back hits the failed deadline refresh, and the
+    // refusal path's immediate retry (the very next call on this page) must trade cleanly.
+    const cancelled = text(await h.page({ type: "block_action", action_id: "cancel:order%3Aabc", value: "label_1" }));
+    assert.match(cancelled, /#1001/, "the order page is read on a fresh trade, not blocked by the rejected deadline refresh");
+    assert.equal(passTries, 3, "cancel trade, failed deadline refresh, then a clean retry trade");
+    const orderCall = h.calls.findLast(call => call.url.endsWith("/v1/admin/orders/order%3Aabc"));
+    assert.ok(orderCall);
+    assert.equal(h.kv.get(PASS_KEY).token, orderCall.authorization.slice("Bearer ".length), "the recovered pass is the one kept and used");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("401 recovery never deletes the replacement pass the fresh trade just wrote", async () => {
+  const stale = pass({ sub: "old" });
+  const kv = new Map([[PASS_KEY, keptPass(stale)]]);
+  const deletes = [];
+  let fresh = 0;
+  const h = host({
+    kv,
+    passes: () => Response.json({ access_token: pass({ sub: `fresh-${++fresh}` }), token_type: "Bearer", expires_in: 300 }),
+    ship: { "GET /v1/admin/orders": () => h.calls.at(-1).authorization === `Bearer ${stale}`
+      ? Response.json({ error: { code: "UNAUTHORIZED", message: "Pass refused" } }, { status: 401 })
+      : Response.json({ orders: [row()], settings }) },
+  });
+  // A slow KV read snapshots the old pass but answers only after the fresh trade has written
+  // its replacement: a read-then-delete in 401 recovery would remove that replacement.
+  h.ctx.kv.get = async name => {
+    const snapshot = kv.has(name) ? kv.get(name) : null;
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    return snapshot;
+  };
+  h.ctx.kv.delete = async name => { deletes.push(kv.get(name)?.token); return kv.delete(name); };
+  assert.match(text(await h.page(load)), /#1001/);
+  const kept = kv.get(PASS_KEY)?.token;
+  assert.ok(kept, "the replacement pass is still kept after 401 recovery");
+  assert.notEqual(kept, stale, "the kept pass is the fresh replacement, not the refused one");
+  assert.deepEqual(deletes, [], "401 recovery never deletes the cache entry");
+  const retry = h.calls.findLast(call => call.url.endsWith("/v1/admin/orders"));
+  assert.equal(retry.authorization, `Bearer ${kept}`, "the retry used the replacement pass that stayed kept");
+});
