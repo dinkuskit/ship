@@ -855,11 +855,26 @@ export class StoreShipping extends DurableObject<Env> {
     return orderId;
   }
 
-  /** The label's PDF; "not_ready" when Pitney Bowes's copy could not be downloaded yet. */
-  async labelPdf(labelId: string): Promise<ArrayBuffer | Uint8Array | "not_ready" | null> {
+  /** The label's current standing, or null for one this store does not have. */
+  async labelStatus(labelId: string): Promise<Label["status"] | null> {
     await this.admitLabel(labelId);
-    const row = this.sql.exec<{ pdf: ArrayBuffer; pdf_url: string | null }>("SELECT pdf, pdf_url FROM labels WHERE label_id = ?", labelId).toArray()[0];
+    const row = this.sql.exec<{ status: Label["status"] }>("SELECT status FROM labels WHERE label_id = ?", labelId).toArray()[0];
+    return row?.status ?? null;
+  }
+
+  /**
+   * The label's PDF; "not_ready" when Pitney Bowes's copy could not be downloaded yet.
+   * "cancel_pending" (ship#119) and "cancelled": the label may already be voided or
+   * has been voided, so its PDF is never handed out, even to a print link issued
+   * before the cancel started; the caller tells the merchant to Check cancellation
+   * or that the label is cancelled instead of serving the stored PDF.
+   */
+  async labelPdf(labelId: string): Promise<ArrayBuffer | Uint8Array | "not_ready" | "cancel_pending" | "cancelled" | null> {
+    await this.admitLabel(labelId);
+    const row = this.sql.exec<{ pdf: ArrayBuffer; pdf_url: string | null; status: Label["status"] }>("SELECT pdf, pdf_url, status FROM labels WHERE label_id = ?", labelId).toArray()[0];
     if (!row) return null;
+    if (row.status === "cancel_pending") return "cancel_pending";
+    if (row.status === "cancelled") return "cancelled";
     if (row.pdf.byteLength > 0) return row.pdf;
     if (!row.pdf_url) return "not_ready";
     try {

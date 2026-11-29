@@ -61,7 +61,7 @@ const ROUTES: PageRoute[] = [
   },
   {
     method: "GET", pattern: new RegExp(`^/stores/${SEGMENT}/labels/${SEGMENT}\\.pdf$`),
-    handle: async ({ store, params }) => labelPdf(store, params[0]!),
+    handle: async ({ site, store, params }) => labelPdf(store, params[0]!, site),
   },
   {
     method: "POST", pattern: new RegExp(`^/stores/${SEGMENT}/labels/${SEGMENT}/cancel$`),
@@ -110,9 +110,19 @@ const ROUTES: PageRoute[] = [
 ];
 
 /** The label's PDF, for printing; the owner's page and the plugin's print link both end here. */
-async function labelPdf(store: Store, labelId: string): Promise<Response> {
+async function labelPdf(store: Store, labelId: string, site?: string): Promise<Response> {
   const pdf = await store.labelPdf(labelId);
   if (!pdf) return messagePage("Label not found", "This store has no such label.", undefined, 404);
+  if (pdf === "cancel_pending") {
+    const orderId = await store.labelOrder(labelId);
+    const back = site && orderId ? { href: `${storePath(site)}/orders/${encodeURIComponent(orderId)}`, text: "Back to the order" } : undefined;
+    return messagePage("Cancellation not confirmed", "Ship cannot print this label yet because its cancellation is unconfirmed. The label may already be voided. Press Check cancellation on the order to ask Pitney Bowes again before printing.", back, 503);
+  }
+  if (pdf === "cancelled") {
+    const orderId = await store.labelOrder(labelId);
+    const back = site && orderId ? { href: `${storePath(site)}/orders/${encodeURIComponent(orderId)}`, text: "Back to the order" } : undefined;
+    return messagePage("Label cancelled", "This label was cancelled and cannot be printed. Buy a new label on the order if you need one.", back, 409);
+  }
   if (pdf === "not_ready") return messagePage("Label PDF not ready", "The label is bought, but Ship could not download its PDF from Pitney Bowes yet. Try again in a minute.", undefined, 503);
   return new Response(pdf, { headers: {
     "content-type": "application/pdf", "content-disposition": `inline; filename="label-${labelId.replace(/[^A-Za-z0-9_-]/g, "")}.pdf"`,
@@ -131,7 +141,7 @@ export async function handlePrint(request: Request, env: Env): Promise<Response>
   try {
     const link = await openPrintLink(env, url.pathname.slice("/print/".length));
     if (!link) return messagePage("Print link expired", "This print link has expired or is not one Ship made. Press Print label in your store admin for a new one.", undefined, 410);
-    return await labelPdf(env.SHIP_STORES.get(env.SHIP_STORES.idFromName(link.site)), link.labelId);
+    return await labelPdf(env.SHIP_STORES.get(env.SHIP_STORES.idFromName(link.site)), link.labelId, link.site);
   } catch (error) {
     if (error instanceof ServiceError) return messagePage("Something went wrong", error.message, undefined, error.status);
     console.error("ship print error", error);
