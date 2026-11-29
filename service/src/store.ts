@@ -195,6 +195,52 @@ export function addPurchaseColumns(sql: SqlStorage): void {
 }
 
 /**
+ * The store schema this revision of Ship initializes and upgrades storage to.
+ * Every statement is additive and idempotent, so storage created by an earlier
+ * revision (v0.3.1) gains the new columns and tables without touching the rows,
+ * settings and labels it already holds. The store's constructor runs this once
+ * at boot; a test can run it again against older storage to prove the upgrade.
+ */
+export function initializeStoreSchema(sql: SqlStorage): void {
+  sql.exec(`CREATE TABLE IF NOT EXISTS orders (
+    order_id TEXT PRIMARY KEY, version INTEGER NOT NULL, record TEXT NOT NULL,
+    first_received_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS label_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, order_id TEXT NOT NULL,
+    version INTEGER NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
+    created_at TEXT NOT NULL, acked_at TEXT)`);
+  sql.exec("CREATE INDEX IF NOT EXISTS label_events_waiting ON label_events (acked_at, seq)");
+  sql.exec("CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  sql.exec(`CREATE TABLE IF NOT EXISTS boxes (
+    box_id TEXT PRIMARY KEY, name TEXT NOT NULL, length_in REAL NOT NULL, width_in REAL NOT NULL,
+    height_in REAL NOT NULL, weight_oz REAL NOT NULL, created_at TEXT NOT NULL)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS labels (
+    label_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL, test INTEGER NOT NULL,
+    service TEXT NOT NULL, box TEXT NOT NULL, weight_oz REAL NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
+    pdf BLOB NOT NULL, status TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, cancelled_at TEXT)`);
+  addLabelColumns(sql);
+  sql.exec(`CREATE TABLE IF NOT EXISTS purchases (
+    transaction_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL, service TEXT NOT NULL, box TEXT NOT NULL,
+    weight_oz REAL NOT NULL, state TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL)`);
+  addPurchaseColumns(sql);
+  sql.exec("CREATE INDEX IF NOT EXISTS labels_by_order ON labels (order_id, created_at)");
+  sql.exec(`CREATE TABLE IF NOT EXISTS shipped_emails (
+    order_id TEXT NOT NULL, completed_at TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    next_at INTEGER NOT NULL, created_at INTEGER NOT NULL, sent_at INTEGER, PRIMARY KEY (order_id, completed_at))`);
+  sql.exec("CREATE INDEX IF NOT EXISTS shipped_emails_due ON shipped_emails (state, next_at)");
+  sql.exec(`CREATE TABLE IF NOT EXISTS tracking_work (
+    label_id TEXT PRIMARY KEY, tracking TEXT NOT NULL, action TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    next_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS label_pdf_work (
+    label_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
+    next_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
+  sql.exec("CREATE INDEX IF NOT EXISTS label_pdf_work_due ON label_pdf_work (next_at)");
+  sql.exec(`CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY, uid TEXT NOT NULL, email TEXT NOT NULL, refresh_token TEXT NOT NULL,
+    checked_at INTEGER NOT NULL, refreshing_until INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`);
+}
+
+/**
  * TEST orders get free Pitney Bowes sandbox labels only while Ship runs on PB's
  * sandbox, checked here by name so a live setup can never buy postage for one.
  */
@@ -236,42 +282,7 @@ export class StoreShipping extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS orders (
-      order_id TEXT PRIMARY KEY, version INTEGER NOT NULL, record TEXT NOT NULL,
-      first_received_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS label_events (
-      seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, order_id TEXT NOT NULL,
-      version INTEGER NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
-      created_at TEXT NOT NULL, acked_at TEXT)`);
-    this.sql.exec("CREATE INDEX IF NOT EXISTS label_events_waiting ON label_events (acked_at, seq)");
-    this.sql.exec("CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS boxes (
-      box_id TEXT PRIMARY KEY, name TEXT NOT NULL, length_in REAL NOT NULL, width_in REAL NOT NULL,
-      height_in REAL NOT NULL, weight_oz REAL NOT NULL, created_at TEXT NOT NULL)`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS labels (
-      label_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL, test INTEGER NOT NULL,
-      service TEXT NOT NULL, box TEXT NOT NULL, weight_oz REAL NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
-      pdf BLOB NOT NULL, status TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, cancelled_at TEXT)`);
-    addLabelColumns(this.sql);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS purchases (
-      transaction_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL, service TEXT NOT NULL, box TEXT NOT NULL,
-      weight_oz REAL NOT NULL, state TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL)`);
-    addPurchaseColumns(this.sql);
-    this.sql.exec("CREATE INDEX IF NOT EXISTS labels_by_order ON labels (order_id, created_at)");
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS shipped_emails (
-      order_id TEXT NOT NULL, completed_at TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-      next_at INTEGER NOT NULL, created_at INTEGER NOT NULL, sent_at INTEGER, PRIMARY KEY (order_id, completed_at))`);
-    this.sql.exec("CREATE INDEX IF NOT EXISTS shipped_emails_due ON shipped_emails (state, next_at)");
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS tracking_work (
-      label_id TEXT PRIMARY KEY, tracking TEXT NOT NULL, action TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-      next_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS label_pdf_work (
-      label_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
-      next_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
-    this.sql.exec("CREATE INDEX IF NOT EXISTS label_pdf_work_due ON label_pdf_work (next_at)");
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS sessions (
-      session_id TEXT PRIMARY KEY, uid TEXT NOT NULL, email TEXT NOT NULL, refresh_token TEXT NOT NULL,
-      checked_at INTEGER NOT NULL, refreshing_until INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`);
+    initializeStoreSchema(this.sql);
   }
 
   private checkIsolation(): void {
