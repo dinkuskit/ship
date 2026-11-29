@@ -110,6 +110,7 @@ async function labelPdf(store: Store, labelId: string): Promise<Response> {
   const pdf = await store.labelPdf(labelId);
   if (!pdf) return messagePage("Label not found", "This store has no such label.", undefined, 404);
   if (pdf === "not_ready") return messagePage("Label PDF not ready", "The label is bought, but Ship could not download its PDF from Pitney Bowes yet. Try again in a minute.", undefined, 503);
+  if (pdf === "expired") return messagePage("Label PDF link expired", "The label is bought, but Pitney Bowes's PDF link for it has expired and Ship could not download a copy in time, so Ship can no longer print this label.", undefined, 410);
   return new Response(pdf, { headers: {
     "content-type": "application/pdf", "content-disposition": `inline; filename="label-${labelId.replace(/[^A-Za-z0-9_-]/g, "")}.pdf"`,
     "cache-control": "private, no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",

@@ -106,6 +106,11 @@ const EMAIL_MAX_AGE_MS = 3 * 24 * 3_600_000;
 const EMAILS_PER_ALARM = 25;
 /** Waits between tries when the tracking index cannot be reached; the last one repeats until it can. */
 const TRACKING_RETRY_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000, 12 * 3_600_000];
+/** How long Pitney Bowes keeps a bought label's original PDF link (provider-pdf-qualification). */
+export const LABEL_PDF_WINDOW_MS = 24 * 3_600_000;
+/** Waits between background tries at that original link; after the last one Ship gives up, still inside its 24 hours. */
+const PDF_RETRY_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000, 6 * 3_600_000, 12 * 3_600_000];
+const PDFS_PER_ALARM = 25;
 /** Waiting "open this order" handoffs kept per store, one per admin; the oldest make room. */
 const ADMIN_OPEN_MAX = 50;
 export interface OrderSummary { order: ShipOrder; labels: Label[]; address: LabelAddress }
@@ -154,7 +159,22 @@ function historyCursor(value: string): { createdAt: string; labelId: string } {
 }
 
 /** Columns labels gained with Pitney Bowes postage; a store made before then gets them added once. */
-const LABEL_COLUMNS = { price_cents: "INTEGER", shipment_id: "TEXT", pdf_url: "TEXT", refund: "TEXT", delivery_state: "TEXT", delivery_at: "TEXT", delivery_note: "TEXT" } as const;
+const LABEL_COLUMNS = { price_cents: "INTEGER", shipment_id: "TEXT", pdf_url: "TEXT", pdf_expires_at: "INTEGER", refund: "TEXT", delivery_state: "TEXT", delivery_at: "TEXT", delivery_note: "TEXT" } as const;
+
+/**
+ * When a label's original Pitney Bowes PDF link stops working: the deadline kept
+ * at purchase (the original request's start plus 24 hours), or for a label kept
+ * before Ship stored one, its creation time plus 24 hours. The earlier of the two
+ * wins, and no anchor at all means Ship must not guess a fresh deadline.
+ */
+function pdfExpiryMs(createdAt: string | null, pdfExpiresAt: number | null): number | null {
+  const fromCreation = createdAt ? Date.parse(createdAt) : NaN;
+  const candidates = [
+    ...(typeof pdfExpiresAt === "number" && Number.isFinite(pdfExpiresAt) ? [pdfExpiresAt] : []),
+    ...(Number.isFinite(fromCreation) ? [fromCreation + LABEL_PDF_WINDOW_MS] : []),
+  ];
+  return candidates.length ? Math.min(...candidates) : null;
+}
 
 /** Columns purchases gained when TEST orders got Pitney Bowes sandbox labels. */
 const PURCHASE_COLUMNS = { test: "INTEGER NOT NULL DEFAULT 0" } as const;
@@ -245,6 +265,10 @@ export class StoreShipping extends DurableObject<Env> {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS tracking_work (
       label_id TEXT PRIMARY KEY, tracking TEXT NOT NULL, action TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
       next_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS label_pdf_work (
+      label_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
+      next_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
+    this.sql.exec("CREATE INDEX IF NOT EXISTS label_pdf_work_due ON label_pdf_work (next_at)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS sessions (
       session_id TEXT PRIMARY KEY, uid TEXT NOT NULL, email TEXT NOT NULL, refresh_token TEXT NOT NULL,
       checked_at INTEGER NOT NULL, refreshing_until INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`);
@@ -256,7 +280,7 @@ export class StoreShipping extends DurableObject<Env> {
     const expected = JSON.stringify({ recipient: config.recipient, generation: config.generation, site: config.site });
     if (kept && kept !== expected) throw new ServiceError(403, "FORBIDDEN", "storage generation does not match");
     if (!kept) {
-      if (this.sql.exec<{ n: number }>("SELECT (SELECT COUNT(*) FROM orders) + (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM labels) + (SELECT COUNT(*) FROM label_events) + (SELECT COUNT(*) FROM purchases) + (SELECT COUNT(*) FROM boxes) + (SELECT COUNT(*) FROM store_meta) + (SELECT COUNT(*) FROM shipped_emails) + (SELECT COUNT(*) FROM tracking_work) AS n").one().n) throw new ServiceError(403, "FORBIDDEN", "isolated storage must start empty");
+      if (this.sql.exec<{ n: number }>("SELECT (SELECT COUNT(*) FROM orders) + (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM labels) + (SELECT COUNT(*) FROM label_events) + (SELECT COUNT(*) FROM purchases) + (SELECT COUNT(*) FROM boxes) + (SELECT COUNT(*) FROM store_meta) + (SELECT COUNT(*) FROM shipped_emails) + (SELECT COUNT(*) FROM tracking_work) + (SELECT COUNT(*) FROM label_pdf_work) AS n").one().n) throw new ServiceError(403, "FORBIDDEN", "isolated storage must start empty");
       this.setMeta("isolation_tuple", expected);
     }
   }
@@ -687,16 +711,28 @@ export class StoreShipping extends DurableObject<Env> {
 
   /** Keeps a label Pitney Bowes sold, with a copy of its PDF, and queues it for Commerce. */
   private async finishPurchase(purchase: Purchase, bought: PbLabel): Promise<Label> {
+    // The original link's deadline runs from when Ship first asked Pitney Bowes for this
+    // label, never from a later recovery, download or print (provider-pdf-qualification).
+    const pdfExpiresAt = purchase.created_at + LABEL_PDF_WINDOW_MS;
     let pdf: Uint8Array = new Uint8Array();
     try {
       pdf = await downloadPdf(bought.pdfUrl);
     } catch {
-      // The label is bought either way; its page fetches the PDF again when opened.
+      // The label is bought either way; the alarm keeps trying the same original
+      // link below, so nobody has to open Print before it expires.
     }
     this.sql.exec("DELETE FROM purchases WHERE transaction_id = ?", purchase.transaction_id);
     const kept = this.sql.exec<{ label_id: string }>("SELECT label_id FROM labels WHERE shipment_id = ?", bought.shipmentId).toArray()[0];
     // Another page recorded this purchase while the PDF downloaded.
-    if (kept) return this.labelsFor(purchase.order_id).find(label => label.labelId === kept.label_id)!;
+    if (kept) {
+      if (pdf.byteLength > 0) {
+        this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ?", pdf, kept.label_id);
+        this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", kept.label_id);
+      } else {
+        await this.queueLabelPdf(kept.label_id, pdfExpiresAt);
+      }
+      return this.labelsFor(purchase.order_id).find(label => label.labelId === kept.label_id)!;
+    }
     const now = new Date().toISOString();
     const label: Label = {
       labelId: `label_${crypto.randomUUID()}`, orderId: purchase.order_id, version: purchase.version, test: purchase.test === 1,
@@ -704,10 +740,11 @@ export class StoreShipping extends DurableObject<Env> {
       tracking: bought.tracking, status: "bought", createdBy: purchase.created_by, createdAt: now, cancelledAt: null,
       practice: false, priceCents: bought.priceCents, refund: null, delivery: null,
     };
-    this.sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id, pdf_url)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bought', ?, ?, ?, ?, ?)`,
+    this.sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id, pdf_url, pdf_expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bought', ?, ?, ?, ?, ?, ?)`,
       label.labelId, label.orderId, label.version, purchase.test, label.service, purchase.box, label.weightOz, label.carrier, label.tracking, pdf,
-      label.createdBy, now, label.priceCents, bought.shipmentId, bought.pdfUrl);
+      label.createdBy, now, label.priceCents, bought.shipmentId, bought.pdfUrl, pdfExpiresAt);
+    if (pdf.byteLength === 0) await this.queueLabelPdf(label.labelId, pdfExpiresAt);
     this.queueLabel({ orderId: label.orderId, version: label.version, carrier: label.carrier, tracking: label.tracking });
     // A live label's number goes in the tracking index, so the carrier's updates find this store (ship-tracking-001).
     if (!label.test) await this.queueTracking(label.labelId, label.tracking, "add");
@@ -755,6 +792,52 @@ export class StoreShipping extends DurableObject<Env> {
   }
 
   /**
+   * Background work for a bought label Ship has no PDF copy of yet: try the same
+   * original Pitney Bowes link again from the alarm, a bounded number of times
+   * and only inside that link's own 24 hours, whether or not anyone opens Print.
+   * It never buys, looks up or reprints a label; it only downloads that one file.
+   */
+  private async queueLabelPdf(labelId: string, expiresAt: number): Promise<void> {
+    const now = Date.now();
+    if (now >= expiresAt) return;
+    this.sql.exec("INSERT OR IGNORE INTO label_pdf_work (label_id, attempts, next_at, expires_at, created_at) VALUES (?, 0, ?, ?, ?)",
+      labelId, now + PDF_RETRY_MS[0]!, expiresAt, now);
+    await this.wakeForLabelPdfs();
+  }
+
+  /** Tries the PDF downloads that are due; what fails waits for the alarm, and nothing is tried after its link expires. */
+  private async syncLabelPdfs(): Promise<void> {
+    const due = this.sql.exec<{ label_id: string; attempts: number; expires_at: number; pdf_url: string | null; status: string | null; created_at: string | null; pdf_expires_at: number | null; pdf_len: number | null }>(
+      `SELECT w.label_id, w.attempts, w.expires_at, l.pdf_url, l.status, l.created_at, l.pdf_expires_at, length(l.pdf) AS pdf_len
+         FROM label_pdf_work w LEFT JOIN labels l ON l.label_id = w.label_id
+        WHERE w.next_at <= ? ORDER BY w.next_at LIMIT ?`, Date.now(), PDFS_PER_ALARM).toArray();
+    for (const row of due) {
+      const done = () => this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", row.label_id);
+      // A cancelled label, one Ship already has the PDF of, or one that is gone needs no download.
+      if (!row.pdf_url || row.status !== "bought" || (row.pdf_len ?? 0) > 0) { done(); continue; }
+      const labelExpiry = pdfExpiryMs(row.created_at, row.pdf_expires_at);
+      const expiresAt = labelExpiry === null ? row.expires_at : Math.min(row.expires_at, labelExpiry);
+      if (Date.now() >= expiresAt) { done(); continue; }
+      try {
+        const pdf = await downloadPdf(row.pdf_url);
+        this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status = 'bought'", pdf, row.label_id);
+        done();
+      } catch (error) {
+        console.error("ship label PDF download failed", JSON.stringify({ attempts: row.attempts, message: error instanceof Error ? error.message : "unknown" }));
+        const wait = PDF_RETRY_MS[row.attempts + 1];
+        if (wait === undefined) done();
+        else this.sql.exec("UPDATE label_pdf_work SET attempts = attempts + 1, next_at = ? WHERE label_id = ?", Date.now() + wait, row.label_id);
+      }
+    }
+    await this.wakeForLabelPdfs();
+  }
+
+  private async wakeForLabelPdfs(): Promise<void> {
+    const next = this.sql.exec<{ next_at: number | null }>("SELECT MIN(next_at) AS next_at FROM label_pdf_work").one().next_at;
+    if (next !== null) await this.wakeAt(Math.max(next, Date.now() + 1000));
+  }
+
+  /**
    * Cancelling a label never changes the Commerce order (order-and-shipping-decisions answer 8).
    * A label from Pitney Bowes (sandbox ones too) is voided there first, and USPS refunds
    * the store's postage account. A practice label has nothing to void.
@@ -784,6 +867,8 @@ export class StoreShipping extends DurableObject<Env> {
       const now = new Date().toISOString();
       this.sql.exec("UPDATE labels SET status = 'cancelled', cancelled_at = ?, refund = ? WHERE label_id = ? AND status = 'bought'",
         now, refund, labelId);
+      // A cancelled label's PDF is never downloaded again.
+      this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", labelId);
       // Retire any unacknowledged label event for the voided label so Commerce never completes an order with a cancelled tracking number.
       this.sql.exec("UPDATE label_events SET acked_at = ? WHERE order_id = ? AND version = ? AND tracking = ? AND acked_at IS NULL",
         now, row.order_id, row.version, row.tracking);
@@ -804,18 +889,29 @@ export class StoreShipping extends DurableObject<Env> {
     return orderId;
   }
 
-  /** The label's PDF; "not_ready" when Pitney Bowes's copy could not be downloaded yet. */
-  async labelPdf(labelId: string): Promise<ArrayBuffer | Uint8Array | "not_ready" | null> {
+  /**
+   * The label's PDF; "not_ready" when Pitney Bowes's copy could not be downloaded
+   * yet, and "expired" when Ship holds no copy and the original link's 24 hours
+   * have passed, so no later try can succeed. A copy Ship already holds prints
+   * at any age, and a cancelled label's link is never downloaded again.
+   */
+  async labelPdf(labelId: string): Promise<ArrayBuffer | Uint8Array | "not_ready" | "expired" | null> {
     await this.admitLabel(labelId);
-    const row = this.sql.exec<{ pdf: ArrayBuffer; pdf_url: string | null }>("SELECT pdf, pdf_url FROM labels WHERE label_id = ?", labelId).toArray()[0];
+    const row = this.sql.exec<{ pdf: ArrayBuffer; pdf_url: string | null; status: string; created_at: string; pdf_expires_at: number | null }>(
+      "SELECT pdf, pdf_url, status, created_at, pdf_expires_at FROM labels WHERE label_id = ?", labelId).toArray()[0];
     if (!row) return null;
     if (row.pdf.byteLength > 0) return row.pdf;
-    if (!row.pdf_url) return "not_ready";
+    if (!row.pdf_url || row.status !== "bought") return "not_ready";
+    const expiresAt = pdfExpiryMs(row.created_at, row.pdf_expires_at);
+    if (expiresAt === null || Date.now() >= expiresAt) return "expired";
     try {
       const pdf = await downloadPdf(row.pdf_url);
-      this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ?", pdf, labelId);
+      this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status = 'bought'", pdf, labelId);
+      this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", labelId);
       return pdf;
     } catch {
+      // Opening Print without luck still leaves the background retry running.
+      await this.queueLabelPdf(labelId, expiresAt);
       return "not_ready";
     }
   }
@@ -886,13 +982,15 @@ export class StoreShipping extends DurableObject<Env> {
   }
 
   /**
-   * Finishes tracking-index work the index was not there for, then sends the
-   * shipped emails that are due and tries failed ones again later. A failed
-   * email never changes an order.
+   * Finishes tracking-index work the index was not there for, downloads label
+   * PDFs Pitney Bowes could not hand over at purchase while their original
+   * links still live, then sends the shipped emails that are due and tries
+   * failed ones again later. A failed email never changes an order.
    */
   override async alarm(): Promise<void> {
     this.checkIsolation();
     await this.syncTracking();
+    await this.syncLabelPdfs();
     const sender = this.emailSender();
     if (!sender) return;
     const now = Date.now();

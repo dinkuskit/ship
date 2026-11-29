@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import worker from "../src/worker";
@@ -18,6 +18,8 @@ let issuer: string;
 let privateKey: CryptoKey;
 let sessionKey: string;
 let pbCalls: { method: string; path: string; body: any }[];
+let pdfGets: number;
+let pdfFails: boolean;
 
 const configured = () => ({
   ...env, ACCOUNT_ISSUER: issuer, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: `${issuer}/jwks`,
@@ -32,10 +34,16 @@ beforeEach(async () => {
   privateKey = keys.privateKey;
   const jwk = { ...await exportJWK(keys.publicKey), kid: "synthetic", alg: "ES256", use: "sig" };
   pbCalls = [];
+  pdfGets = 0;
+  pdfFails = false;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new Request(input, init).url;
     if (url === `${issuer}/jwks`) return Response.json({ keys: [jwk] });
-    if (url === LABEL_URL) return new Response("%PDF-1.4 sandbox label", { headers: { "content-type": "application/pdf" } });
+    if (url === LABEL_URL) {
+      pdfGets++;
+      if (pdfFails) return new Response("busy", { status: 503 });
+      return new Response("%PDF-1.4 sandbox label", { headers: { "content-type": "application/pdf" } });
+    }
     if (!url.startsWith(`${PB}/`)) throw new Error(`unexpected fetch ${url}`);
     const body = typeof init?.body === "string" && init.body.startsWith("{") ? JSON.parse(init.body) : undefined;
     const path = new URL(url).pathname, method = init?.method ?? "GET";
@@ -68,6 +76,10 @@ async function call(method: string, path: string, options: { body?: unknown; sco
 }
 
 const shipStore = () => env.SHIP_STORES.get(env.SHIP_STORES.idFromName(site));
+
+const shipmentPosts = () => pbCalls.filter(c => c.method === "POST" && c.path === "/shippingservices/v1/shipments");
+const makePdfRetryDue = () => runInDurableObject(shipStore(), async (_, state) => state.storage.sql.exec("UPDATE label_pdf_work SET next_at = 0"));
+const pdfWorkRows = () => runInDurableObject(shipStore(), async (_, state) => state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM label_pdf_work").one().n);
 
 async function sendOrder(overrides: Record<string, unknown> = {}) {
   const { status } = await call("POST", "/v1/orders", { scope: "ship:orders", body: {
@@ -407,4 +419,119 @@ test("label events stored before this change keep working: cancelling retires on
       { event_id: expect.stringMatching(/^lbl_/), tracking: "SANDBOX-TRACKING-A", acked_at: expect.any(String) },
     ]);
   });
+});
+
+// A bought label whose first PDF download fails (ship#118): Ship retries the
+// original Pitney Bowes link in the background, inside its 24-hour life, so the
+// label stays printable after that link expires. Retrying never buys, looks up
+// or reprints a label, never runs for a cancelled one, and never calls Pitney
+// Bowes after the original link has expired.
+
+async function buySandboxLabel() {
+  await sendOrder();
+  const boxId = await setUp();
+  const bought = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" } });
+  expect(bought.status).toBe(201);
+  return bought.json.label.labelId as string;
+}
+
+async function printThroughLink(labelId: string) {
+  const link = await call("POST", `/v1/admin/labels/${labelId}/print-link`);
+  expect(link.status).toBe(200);
+  return worker.fetch(new Request(link.json.url), configured());
+}
+
+test("a label whose first PDF download fails is retried in the background and prints after the carrier link expires", async () => {
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  expect(pdfGets).toBe(1);
+  expect(shipmentPosts()).toHaveLength(1);
+  // The retry is scheduled without anyone opening Print.
+  expect(await pdfWorkRows()).toBe(1);
+  expect(await runInDurableObject(shipStore(), async (_, state) => state.storage.getAlarm())).not.toBeNull();
+
+  pdfFails = false;
+  await makePdfRetryDue();
+  await runDurableObjectAlarm(shipStore());
+  expect(pdfGets).toBe(2);
+  expect(shipmentPosts()).toHaveLength(1);
+  expect(await pdfWorkRows()).toBe(0);
+
+  // Past the original link's 24 hours, the kept copy prints twice with no new carrier calls.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 25 * 3_600_000;
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const pdf = await printThroughLink(labelId);
+      expect(pdf.status).toBe(200);
+      expect(pdf.headers.get("content-type")).toBe("application/pdf");
+      expect(pdf.headers.get("cache-control")).toBe("private, no-store");
+      expect(await pdf.text()).toBe("%PDF-1.4 sandbox label");
+    }
+  } finally { Date.now = realNow; }
+  expect(pdfGets).toBe(2);
+  expect(shipmentPosts()).toHaveLength(1);
+});
+
+test("a label whose PDF downloads at once prints after expiry with no background retry", async () => {
+  const labelId = await buySandboxLabel();
+  expect(pdfGets).toBe(1);
+  expect(await pdfWorkRows()).toBe(0);
+  await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+  expect(pdfGets).toBe(1);
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 25 * 3_600_000;
+  try {
+    const pdf = await printThroughLink(labelId);
+    expect(pdf.status).toBe(200);
+    expect(pdf.headers.get("content-type")).toBe("application/pdf");
+    expect(pdf.headers.get("cache-control")).toBe("private, no-store");
+    expect(await pdf.text()).toBe("%PDF-1.4 sandbox label");
+  } finally { Date.now = realNow; }
+  expect(pdfGets).toBe(1);
+  expect(shipmentPosts()).toHaveLength(1);
+});
+
+test("a cancelled label never retries its PDF download", async () => {
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  expect(pdfGets).toBe(1);
+  expect((await call("POST", `/v1/admin/labels/${labelId}/cancel`)).status).toBe(200);
+  expect(await pdfWorkRows()).toBe(0);
+
+  pdfFails = false;
+  await makePdfRetryDue();
+  await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+  expect(pdfGets).toBe(1);
+  expect(shipmentPosts()).toHaveLength(1);
+});
+
+test("a PDF retry due after the original link expired never calls the carrier and Print says so", async () => {
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  expect(pdfGets).toBe(1);
+  pdfFails = false;
+
+  // The retry only becomes due after the original 24 hours have passed.
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const longAgo = new Date(Date.now() - 25 * 3_600_000).toISOString();
+    state.storage.sql.exec("UPDATE labels SET created_at = ?, pdf_expires_at = 0 WHERE label_id = ?", longAgo, labelId);
+    state.storage.sql.exec("UPDATE label_pdf_work SET next_at = 0, expires_at = 0 WHERE label_id = ?", labelId);
+  });
+  await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+  expect(pdfGets).toBe(1);
+  expect(await pdfWorkRows()).toBe(0);
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 25 * 3_600_000;
+  try {
+    const page = await printThroughLink(labelId);
+    expect(page.status).toBe(410);
+    const text = await page.text();
+    expect(text).toContain("expired");
+    expect(text).not.toContain("Try again in a minute");
+  } finally { Date.now = realNow; }
+  expect(pdfGets).toBe(1);
+  expect(shipmentPosts()).toHaveLength(1);
 });
