@@ -4,6 +4,8 @@ import { type Delivery, shipPages, type Box, type HistoryLabel, type Label, type
 
 /** The Shipping pages, drawn fresh from hosted Ship's answers; nothing here is kept. */
 export const SERVICES: Record<ServiceCode, string> = { GA: "USPS Ground Advantage", PM: "USPS Priority Mail", EM: "USPS Priority Mail Express" };
+/** The order services are offered in: Ground Advantage first, then Priority Mail, then Express. */
+export const SERVICE_ORDER: readonly ServiceCode[] = ["GA", "PM", "EM"];
 export const MAX_WEIGHT_OZ = 70 * 16;
 const USPS_TRACKING = "https://tools.usps.com/go/TrackConfirmAction?tLabels=";
 
@@ -258,11 +260,27 @@ function labelsTable(labels: Label[]): Block {
   })) };
 }
 
+/** Services Pitney Bowes quoted a non-null price for, in GA, PM, EM order. */
+export function quotedServices(prices: Prices | undefined): ServiceCode[] {
+  if (prices === undefined) return [...SERVICE_ORDER];
+  return SERVICE_ORDER.filter(code => prices[code] != null);
+}
+
+/** Service to select after a quote: the typed one when it is still quoted, else Ground Advantage when quoted, else the first quoted service. */
+export function quotedDefault(prices: Prices | undefined, typedService: string | undefined): ServiceCode | undefined {
+  if (prices === undefined) return typedService !== undefined && typedService in SERVICES ? typedService as ServiceCode : "GA";
+  const available = quotedServices(prices);
+  if (available.length === 0) return undefined;
+  if (typedService !== undefined && (available as readonly string[]).includes(typedService)) return typedService as ServiceCode;
+  return available.includes("GA") ? "GA" : available[0];
+}
+
 /**
- * The label form: box and weight, then once Ship has quoted them, the USPS services with their
- * prices to pick from and "Buy label". A practice label needs no quote (Pitney Bowes is not asked),
+ * The label form: box and weight, then once Ship has quoted them, the USPS services Pitney Bowes
+ * quoted a price for and "Buy label". A practice label needs no quote (Pitney Bowes is not asked),
  * so picking it goes straight to the buy step; so does Ship's "tick Buy a new label" refusal,
- * which stays on the buy step unless the owner submits an invalid package or service.
+ * which stays on the buy step unless the owner submits an invalid package or service. A quote that
+ * prices no service stays on "See prices" with the box and weight editable to recheck.
  */
 function labelForm(view: OrderView): Block[] {
   const { order, settings, typed = {}, prices } = view;
@@ -274,17 +292,20 @@ function labelForm(view: OrderView): Block[] {
   const practice = practiceOnly || (order.test && typed.kind === "practice");
   // A local refusal ends replacement confirmation. A corrected sandbox or live package needs new prices.
   const buyAgain = !view.labelInputError && (view.askBuyAgain === true || typed.buyAgain === true);
-  const quoted = !view.labelInputError?.quote && (prices !== undefined || practice || buyAgain);
+  // Practice and replacement-confirmation buys need no quote and keep every service; only a real quote filters.
+  const available = practice || buyAgain ? [...SERVICE_ORDER] as ServiceCode[] : quotedServices(prices);
+  const noRate = prices !== undefined && !practice && !buyAgain && available.length === 0;
+  const quoted = !view.labelInputError?.quote && !noRate && (prices !== undefined || practice || buyAgain);
   const form: FormField[] = [
     { type: "select", action_id: "boxId", label: "Box", options: settings.boxes.map(boxOption), initial_value: box.boxId },
     // A text field: the browser's number field rejects most tenths of an ounce as "not a valid value".
     { type: "text_input", action_id: "weightOz", label: `Package weight in ounces, items plus box (16 oz = 1 lb)`, initial_value: view.labelInputError?.weight ?? String(Math.max(0.1, Math.min(MAX_WEIGHT_OZ, packed))), placeholder: "28.5" },
   ];
   if (quoted) {
-    // Radio choices, as Shopify and WooCommerce Shipping list rates: every service and its price in view.
-    form.push({ type: "radio", action_id: "service", label: prices === undefined ? "USPS service" : "USPS service and price", initial_value: typed.service && typed.service in SERVICES ? typed.service : "GA",
-      options: (Object.keys(SERVICES) as ServiceCode[]).map(code => ({ value: code, label: prices === undefined ? SERVICES[code]
-        : `${SERVICES[code]} · ${prices[code] == null ? "not available for this package" : money(prices[code]!)}` })) });
+    // Radio choices, as Shopify and WooCommerce Shipping list rates: each quoted service and its price in view.
+    form.push({ type: "radio", action_id: "service", label: prices === undefined ? "USPS service" : "USPS service and price", initial_value: quotedDefault(prices === undefined || practice || buyAgain ? undefined : prices, typed.service) ?? "GA",
+      options: available.map(code => ({ value: code, label: prices === undefined || practice || buyAgain ? SERVICES[code]
+        : `${SERVICES[code]} · ${money(prices[code]!)}` })) });
   }
   if (order.test) {
     form.push({ type: "select", action_id: "kind", label: "Label kind", initial_value: practiceOnly || typed.kind === "practice" ? "practice" : "sandbox",
@@ -293,11 +314,14 @@ function labelForm(view: OrderView): Block[] {
   }
   if (quoted && buyAgain) form.push({ type: "toggle", action_id: "buyAgain", label: "Buy a new label", description: "Pitney Bowes has no record of the last one Ship bought for this order.", initial_value: typed.buyAgain === true });
   const action = (id: string) => orderAction(id, view.historyFrom);
+  // A real quote carries the services it priced on the buy submit, so the submit validates the pick against them.
+  const buyId = prices !== undefined && !practice && !buyAgain ? `${id}:${available.join(",")}` : id;
   const blocks: Block[] = [
     ...(view.labelInputError && view.failure ? [banner("error", "Check label details", view.failure)] : []),
+    ...(noRate ? [banner("alert", "No USPS rate available", "USPS returned no price for this package. Check the box and weight, then press See prices again to recheck.")] : []),
     { type: "form", block_id: `label-${order.orderId}-${quoted ? "buy" : "prices"}`, fields: form,
-    submit: quoted ? { label: practice ? "Make practice label" : "Buy label", action_id: action(`buy:${id}`) } : { label: "See prices", action_id: action(`prices:${id}`) } }];
-  if (prices !== undefined) blocks.push(context("Prices are for the box and weight above. Changed them? Press See prices again."));
+    submit: quoted ? { label: practice ? "Make practice label" : "Buy label", action_id: action(`buy:${buyId}`) } : { label: "See prices", action_id: action(`prices:${id}`) } }];
+  if (prices !== undefined && !noRate) blocks.push(context("Prices are for the box and weight above. Changed them? Press See prices again."));
   else if (quoted && practice && !practiceOnly) blocks.push(context("A practice label is free and asks Pitney Bowes nothing, so there are no prices to see. Want a sandbox label instead? Press See prices."));
   else if (quoted && buyAgain) blocks.push(context("Pitney Bowes has no record of the last label Ship bought for this order. Tick Buy a new label and press Buy label to buy one, with the service you chose."));
   if (quoted && !practiceOnly) blocks.push({ type: "actions", elements: [{ type: "button", label: "See prices again", action_id: action("open"), value: order.orderId }] });
@@ -396,4 +420,3 @@ export function labelHistoryPage(siteId: string, history: LabelHistory, cursor: 
   blocks.push({ type: "actions", elements: [{ type: "button", label: "Refresh", action_id: "history" }, link("Open Ship", shipPages(siteId).orders)] });
   return { blocks };
 }
-

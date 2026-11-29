@@ -551,13 +551,14 @@ test("opening an order shows the form with the items plus box weight, then price
   const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: " 30.0 oz", kind: "sandbox" } });
   assert.deepEqual(sent[0], { version: 1, boxId: "box_small", weightOz: 30, by: "staff@example.test" });
   const buy = priced.blocks.find(block => block.type === "form");
-  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc");
+  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc:GA,PM");
   assert.equal(buy.fields[1].initial_value, "30");
   const service = buy.fields.find(field => field.action_id === "service");
-  assert.deepEqual(service.options.map(option => option.label), ["USPS Ground Advantage · $5.10", "USPS Priority Mail · $9.35", "USPS Priority Mail Express · not available for this package"]);
-  assert.equal(service.type, "radio", "every service and its price stay in view, as Shopify and WooCommerce Shipping list rates");
+  assert.deepEqual(service.options.map(option => option.label), ["USPS Ground Advantage · $5.10", "USPS Priority Mail · $9.35"]);
+  assert.equal(service.initial_value, "GA");
+  assert.equal(service.type, "radio", "every quoted service and its price stay in view, as Shopify and WooCommerce Shipping list rates");
 
-  const bought = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, service: "PM", kind: "sandbox" } });
+  const bought = await h.page({ type: "form_submit", action_id: buy.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: "PM", kind: "sandbox" } });
   assert.deepEqual(sent[1], { version: 1, boxId: "box_small", weightOz: 30, service: "PM", by: "staff@example.test" });
   assert.equal(bought.toast.message, "Label bought, $9.35 sandbox. Tracking SANDBOX-TRACKING-A.");
   // The page after buying is read from Ship again; the stand-in still has no label, so the form shows again.
@@ -1096,4 +1097,135 @@ test("until ship.dinkuskit.com lists labels, Label history points to Ship's own 
   const page = text(await h.page({ type: "block_action", action_id: "history" }));
   assert.match(page, /Label history is on Ship's page for now/);
   assert.match(page, /https:\/\/ship.dinkuskit.com\/stores\/site_demo\/orders/);
+});
+
+test("a quote that prices only Priority Mail offers only Priority Mail and buys it, never Ground Advantage", async () => {
+  const sent = [];
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order(), settings },
+    "POST /v1/admin/orders/order%3Aabc/prices": body => { sent.push({ route: "prices", body }); return Response.json({ prices: { GA: null, PM: 950, EM: null } }); },
+    "POST /v1/admin/orders/order%3Aabc/labels": body => { sent.push({ route: "labels", body }); return Response.json({ label: label({ service: body.service, priceCents: 950 }) }, { status: 201 }); },
+    "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+  } });
+  const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, kind: "sandbox" } });
+  const buy = priced.blocks.find(block => block.type === "form");
+  assert.equal(buy.submit.label, "Buy label");
+  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc:PM");
+  const service = buy.fields.find(field => field.action_id === "service");
+  assert.deepEqual(service.options.map(option => option.value), ["PM"]);
+  assert.deepEqual(service.options.map(option => option.label), ["USPS Priority Mail · $9.50"]);
+  assert.equal(service.initial_value, "PM");
+  assert.doesNotMatch(text(priced), /not available for this package/);
+  const bought = await h.page({ type: "form_submit", action_id: buy.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: service.initial_value, kind: "sandbox" } });
+  assert.deepEqual(sent.at(-1), { route: "labels", body: { version: 1, boxId: "box_small", weightOz: 30, service: "PM", by: "staff@example.test" } });
+  assert.equal(bought.toast.message, "Label bought, $9.50 sandbox. Tracking SANDBOX-TRACKING-A.");
+  // A submit that names the unquoted Ground Advantage never reaches Ship.
+  const before = h.calls.length;
+  const rejected = await h.page({ type: "form_submit", action_id: buy.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: "GA", kind: "sandbox" } });
+  assert.match(text(rejected), /not available for this package/);
+  assert.equal(h.calls.slice(before).some(call => call.url.endsWith("/labels")), false);
+  const retry = rejected.blocks.find(block => block.type === "form");
+  assert.equal(retry.submit.label, "See prices");
+  assert.equal(retry.fields.find(field => field.action_id === "weightOz").initial_value, "30");
+});
+
+test("a quote that prices no service keeps the package editable and offers no Buy label", async () => {
+  let pricesAnswer = { GA: null, PM: null, EM: null };
+  let quotes = 0;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order(), settings },
+    "POST /v1/admin/orders/order%3Aabc/prices": () => { quotes += 1; return Response.json({ prices: pricesAnswer }); },
+    "POST /v1/admin/orders/order%3Aabc/labels": () => Response.json({ label: label() }, { status: 201 }),
+  } });
+  const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, kind: "sandbox" } });
+  assert.match(text(priced), /No USPS rate available/);
+  const form = priced.blocks.find(block => block.type === "form");
+  assert.equal(form.submit.label, "See prices");
+  assert.match(form.submit.action_id, /^prices:/);
+  assert.deepEqual(form.fields.map(field => field.action_id), ["boxId", "weightOz", "kind"]);
+  assert.equal(form.fields.some(field => field.action_id === "service"), false);
+  assert.equal(form.fields.find(field => field.action_id === "boxId").initial_value, "box_small");
+  assert.equal(form.fields.find(field => field.action_id === "weightOz").initial_value, "30");
+  assert.doesNotMatch(text(priced), /"label":"Buy label"/);
+  assert.equal(h.calls.some(call => call.url.endsWith("/labels")), false);
+  assert.equal(quotes, 1);
+  // The package stays editable to recheck prices.
+  pricesAnswer = { GA: null, PM: 950, EM: null };
+  const rechecked = await h.page({ type: "form_submit", action_id: form.submit.action_id, values: { boxId: "box_small", weightOz: 32, kind: "sandbox" } });
+  assert.equal(quotes, 2);
+  const buy = rechecked.blocks.find(block => block.type === "form");
+  assert.equal(buy.submit.label, "Buy label");
+  assert.equal(buy.fields.find(field => field.action_id === "service").initial_value, "PM");
+  assert.equal(buy.fields.find(field => field.action_id === "weightOz").initial_value, "32");
+});
+
+test("a quote that prices Ground Advantage prefers it and omits the unquoted Express", async () => {
+  const sent = [];
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order(), settings },
+    "POST /v1/admin/orders/order%3Aabc/prices": body => { sent.push(body); return Response.json({ prices: { GA: 420, PM: 950, EM: null } }); },
+    "POST /v1/admin/orders/order%3Aabc/labels": body => { sent.push(body); return Response.json({ label: label({ service: body.service }) }, { status: 201 }); },
+    "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+  } });
+  const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, kind: "sandbox" } });
+  const buy = priced.blocks.find(block => block.type === "form");
+  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc:GA,PM");
+  const service = buy.fields.find(field => field.action_id === "service");
+  assert.deepEqual(service.options.map(option => option.value), ["GA", "PM"]);
+  assert.deepEqual(service.options.map(option => option.label), ["USPS Ground Advantage · $4.20", "USPS Priority Mail · $9.50"]);
+  assert.equal(service.initial_value, "GA");
+  const bought = await h.page({ type: "form_submit", action_id: buy.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: service.initial_value, kind: "sandbox" } });
+  assert.deepEqual(sent.at(-1), { version: 1, boxId: "box_small", weightOz: 30, service: "GA", by: "staff@example.test" });
+  assert.match(bought.toast.message, /Label bought/);
+  const before = h.calls.length;
+  const rejected = await h.page({ type: "form_submit", action_id: buy.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: "EM", kind: "sandbox" } });
+  assert.match(text(rejected), /not available for this package/);
+  assert.equal(h.calls.slice(before).some(call => call.url.endsWith("/labels")), false);
+});
+
+test("a practice label keeps every USPS service and needs no quote, even when sandbox answers no rate", async () => {
+  const sent = [];
+  let quotes = 0;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order(), settings },
+    "POST /v1/admin/orders/order%3Aabc/prices": () => { quotes += 1; return Response.json({ prices: { GA: null, PM: null, EM: null } }); },
+    "POST /v1/admin/orders/order%3Aabc/labels": body => { sent.push(body); return Response.json({ label: label({ practice: true, priceCents: null, service: body.service, tracking: "TEST000000000000000001" }) }, { status: 201 }); },
+    "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+  } });
+  const chosen = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, kind: "practice" } });
+  assert.equal(quotes, 0);
+  const form = chosen.blocks.find(block => block.type === "form");
+  assert.equal(form.submit.label, "Make practice label");
+  assert.equal(form.submit.action_id, "buy:1:order%3Aabc");
+  const service = form.fields.find(field => field.action_id === "service");
+  assert.deepEqual(service.options.map(option => option.value), ["GA", "PM", "EM"]);
+  assert.deepEqual(service.options.map(option => option.label), ["USPS Ground Advantage", "USPS Priority Mail", "USPS Priority Mail Express"]);
+  assert.equal(service.initial_value, "GA");
+  const made = await h.page({ type: "form_submit", action_id: form.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: "GA", kind: "practice" } });
+  assert.deepEqual(sent[0], { version: 1, boxId: "box_small", weightOz: 30, service: "GA", kind: "practice", by: "staff@example.test" });
+  assert.equal(made.toast.message, "Practice label made.");
+});
+
+test("a missing-purchase confirmation keeps every USPS service and still buys with the confirmation", async () => {
+  const sent = [];
+  let answers = 0;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order({ test: false }), settings },
+    "POST /v1/admin/orders/order%3Aabc/labels": body => { sent.push(body); return answers++ === 0
+      ? Response.json({ error: { code: "CHECK_PITNEY_BOWES", message: "Pitney Bowes did not answer the last time." } }, { status: 409 })
+      : Response.json({ label: label({ test: false, service: body.service, priceCents: 950, tracking: "9400100000000000000003" }) }, { status: 201 }); },
+    "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+  } });
+  const refused = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc", values: { boxId: "box_small", weightOz: 31, service: "PM" } });
+  const form = refused.blocks.find(block => block.type === "form");
+  assert.equal(form.submit.label, "Buy label");
+  assert.equal(form.submit.action_id, "buy:1:order%3Aabc");
+  const service = form.fields.find(field => field.action_id === "service");
+  assert.deepEqual(service.options.map(option => option.value), ["GA", "PM", "EM"]);
+  assert.equal(service.options.every(option => !option.label.includes("$")), true, "no quote, no prices shown");
+  assert.ok(form.fields.some(field => field.action_id === "buyAgain"));
+  const bought = await h.page({ type: "form_submit", action_id: form.submit.action_id, values: { boxId: "box_small", weightOz: 31, service: "EM", buyAgain: true } });
+  assert.deepEqual(sent[1], { version: 1, boxId: "box_small", weightOz: 31, service: "EM", buyAgain: true, by: "staff@example.test" });
+  assert.equal(h.calls.filter(call => call.url.endsWith("/prices")).length, 0);
+  assert.match(bought.toast.message, /Label bought/);
 });

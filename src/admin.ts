@@ -6,7 +6,7 @@ import {
 } from "./pages.js";
 import { settingsAdmin } from "./settings.js";
 import { cancelConnect, connectedTo, connectionState, finishSetup, startConnect, type ConnectView } from "./connect.js";
-import { adminPageFrom, adminUserFrom, ship, ShipError, type LabelRequest, type Ship, type ShipOrder } from "./ship.js";
+import { adminPageFrom, adminUserFrom, ship, ShipError, type LabelRequest, type ServiceCode, type Ship, type ShipOrder } from "./ship.js";
 
 /** EmDash's Editor role; Administrators are above it. Lower roles never see Shipping. */
 const EDITOR = 40;
@@ -30,12 +30,19 @@ function interaction(input: unknown): Interaction | null {
   return null;
 }
 
-/** `verb:<version>:<encoded order id>` from a form's submit action. */
-function target(actionId: string): { version: number; orderId: string } | null {
-  const [, version, encoded] = actionId.split(":", 3);
+/** `verb:<version>:<encoded order id>` from a form's submit action, with the quoted services on a buy submit. */
+function target(actionId: string): { version: number; orderId: string; allowed?: ServiceCode[] } | null {
+  const [, version, encoded, allowedPart] = actionId.split(":");
   if (!version || !encoded || !/^\d{1,15}$/.test(version)) return null;
   try {
-    return { version: Number(version), orderId: decodeURIComponent(encoded) };
+    const orderId = decodeURIComponent(encoded);
+    let allowed: ServiceCode[] | undefined;
+    if (allowedPart !== undefined) {
+      const codes = allowedPart.split(",").filter(Boolean);
+      if (codes.length === 0 || !codes.every(code => code in SERVICES)) return null;
+      allowed = codes as ServiceCode[];
+    }
+    return { version: Number(version), orderId, ...(allowed ? { allowed } : {}) };
   } catch {
     return null;
   }
@@ -54,11 +61,14 @@ function labelDraft(values: Record<string, unknown>): NonNullable<OrderView["typ
 }
 
 /** Check the draft before asking Ship for prices or a label. */
-function labelRequest(version: number, typed: NonNullable<OrderView["typed"]>, by: string): LabelRequest {
+function labelRequest(version: number, typed: NonNullable<OrderView["typed"]>, by: string, allowed?: ServiceCode[]): LabelRequest {
   const { boxId, weightOz, service, kind, buyAgain } = typed;
   if (!boxId) throw new ShipError("INPUT", "Pick a box.");
   if (weightOz === undefined || weightOz < 0.1 || weightOz > MAX_WEIGHT_OZ) throw new ShipError("INPUT", `Enter the package weight in ounces, from 0.1 to ${MAX_WEIGHT_OZ} (70 lb).`);
   if (service !== undefined && !(service in SERVICES)) throw new ShipError("INPUT", "Pick a USPS service.");
+  if (allowed !== undefined && service !== undefined && kind !== "practice" && buyAgain !== true && !allowed.includes(service as ServiceCode)) {
+    throw new ShipError("INPUT", "That USPS service is not available for this package. Press See prices again and pick an available service.");
+  }
   return { version, boxId, weightOz, by, ...(service ? { service: service as LabelRequest["service"] } : {}),
     ...(kind === "practice" ? { kind: "practice" as const } : {}), ...(buyAgain ? { buyAgain: true as const } : {}) };
 }
@@ -156,7 +166,7 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
       if (!quote && !buy) return { blocks: [] };
       let request: LabelRequest;
       try {
-        request = labelRequest(found.version, typed, by);
+        request = labelRequest(found.version, typed, by, found.allowed);
       } catch (error) {
         if (!(error instanceof ShipError)) throw error;
         const rawWeight = input.values.weightOz;
@@ -204,4 +214,3 @@ function historyCursor(value: unknown): string | null {
   const cursor = typeof value === "object" && value !== null ? (value as { cursor?: unknown }).cursor : undefined;
   return typeof cursor === "string" && cursor.length > 0 && cursor.length <= 200 ? cursor : null;
 }
-
