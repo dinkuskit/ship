@@ -879,7 +879,12 @@ export class StoreShipping extends DurableObject<Env> {
     if (!row.pdf_url) return "not_ready";
     try {
       const pdf = await downloadPdf(row.pdf_url);
-      this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ?", pdf, labelId);
+      // The download await lets a cancel land meanwhile, so re-read the status before storing or serving the bytes, with no await in between.
+      const current = this.sql.exec<{ status: Label["status"] }>("SELECT status FROM labels WHERE label_id = ?", labelId).toArray()[0];
+      if (!current) return null;
+      if (current.status === "cancel_pending") return "cancel_pending";
+      if (current.status === "cancelled") return "cancelled";
+      this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status NOT IN ('cancel_pending', 'cancelled')", pdf, labelId);
       return pdf;
     } catch {
       return "not_ready";

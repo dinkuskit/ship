@@ -27,6 +27,8 @@ let jwksUrl: string;
 let pbCalls: { method: string; url: URL }[];
 /** A test's answer to Pitney Bowes's cancel (DELETE), or null for the usual INITIATED. */
 let pbCancel: (() => Response | Promise<Response>) | null;
+/** A test's answer to the label PDF download, or null for the usual sandbox PDF. */
+let pdfDownload: (() => Response | Promise<Response>) | null;
 
 const configured = () => ({
   ...env, ACCOUNT_ISSUER: issuer, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: jwksUrl,
@@ -46,13 +48,14 @@ beforeEach(async () => {
   refreshes = 0;
   pbCalls = [];
   pbCancel = null;
+  pdfDownload = null;
   tokenAnswer = async () => Response.json({ access_token: await new SignJWT(ownerClaims).setProtectedHeader({ alg: "ES256", kid: "synthetic" }).setIssuer(issuer).setAudience("dinkus-ship").setSubject("synthetic-business").setIssuedAt().setExpirationTime("5m").sign(signingKey), token_type: "Bearer", expires_in: 300, refresh_token: `refresh-${++refreshes}-${"r".repeat(40)}` });
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const nativeRequest = new Request(input, init);
     const url = nativeRequest.url;
     if (url === `${issuer}/jwks`) return Response.json({ keys: [jwk] });
     if (url === `${issuer}/token`) return tokenAnswer(JSON.parse(String(init?.body)));
-    if (url === LABEL_URL) return new Response("%PDF-1.4 sandbox label", { headers: { "content-type": "application/pdf" } });
+    if (url === LABEL_URL) return pdfDownload ? pdfDownload() : new Response("%PDF-1.4 sandbox label", { headers: { "content-type": "application/pdf" } });
     if (!url.startsWith(`${PB}/`)) throw new Error(`unexpected fetch ${url}`);
     const body = typeof init?.body === "string" && init.body.startsWith("{") ? JSON.parse(init.body) : undefined;
     const path = new URL(url).pathname, method = init?.method ?? "GET";
@@ -152,6 +155,57 @@ async function expectNoPdf(response: Response) {
   expect(body).toContain("Check cancellation");
   expect(body).not.toContain("%PDF-");
   return body;
+}
+
+/** Pauses the real PDF download fetch until the test releases it, once every expected download has started. */
+function pausePdfDownloads(expected: number) {
+  let entered = 0;
+  let release: () => void = () => {};
+  let markEntered: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const enteredAll = new Promise<void>(resolve => { markEntered = resolve; });
+  pdfDownload = async () => {
+    entered += 1;
+    if (entered === expected) markEntered();
+    await gate;
+    return new Response("%PDF-1.4 sandbox label", { headers: { "content-type": "application/pdf" } });
+  };
+  return { enteredAll, release: () => release() };
+}
+
+async function storedLabel(labelId: string) {
+  return runInDurableObject(shipStore(), async (_, state) => state.storage.sql.exec<{ status: string; pdf_len: number }>(
+    "SELECT status, length(pdf) AS pdf_len FROM labels WHERE label_id = ?", labelId).toArray()[0]!);
+}
+
+/** Starts both PDF routes against an empty stored PDF, cancels while their download is paused, then releases it. */
+async function cancelWhilePdfDownloads(uncertain: boolean) {
+  await sendOrder();
+  await setUp();
+  const cookie = await signedIn();
+  const labelId = await buyLabel((await shipStore().getSettings()).boxes[0]!.boxId);
+  const url = (await call("POST", `/v1/admin/labels/${labelId}/print-link`)).json.url as string;
+  // The purchase-time PDF download failed, so the stored PDF is empty and opening it retries the download.
+  await runInDurableObject(shipStore(), async (_, state) => {
+    state.storage.sql.exec("UPDATE labels SET pdf = X'' WHERE label_id = ?", labelId);
+  });
+  const paused = pausePdfDownloads(2);
+  // Read each body as soon as its response lands: a body left unread across later store calls is refused by the test runtime.
+  const capture = async (pending: Promise<Response>) => {
+    const response = await pending;
+    return { status: response.status, contentType: response.headers.get("content-type"), body: await response.text() };
+  };
+  const printPromise = capture(openLink(url));
+  const signedPromise = capture(request("GET", `/stores/${site}/labels/${labelId}.pdf`, { cookie }));
+  await Promise.race([
+    paused.enteredAll,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("PDF downloads did not both start")), 10000)),
+  ]);
+  if (uncertain) pbCancel = () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 });
+  const cancel = await call("POST", `/v1/admin/labels/${labelId}/cancel`);
+  paused.release();
+  const [printResponse, signedResponse] = await Promise.all([printPromise, signedPromise]);
+  return { labelId, cancel, printResponse, signedResponse };
 }
 
 test("a print link issued while its label was bought stops opening the PDF once its cancellation is unconfirmed", async () => {
@@ -282,4 +336,33 @@ test("labels stored before cancel_pending existed still load, print or refuse, c
   expect((await call("POST", "/v1/admin/labels/label_legacy_pending/cancel")).json.error).toMatchObject({ code: "PITNEY_BOWES_REFUSED" });
   expect((await shipStore().orderSummary("order:ghi"))!.labels[0]).toMatchObject({ status: "bought", tracking: "LEGACY-PENDING" });
   expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([expect.objectContaining({ tracking: "LEGACY-PENDING" })]);
+});
+
+test("a PDF download that resumes after an uncertain cancellation returns no bytes on either PDF route", async () => {
+  const { labelId, cancel, printResponse, signedResponse } = await cancelWhilePdfDownloads(true);
+  expect(cancel.status).toBe(503);
+  expect(cancel.json.error).toMatchObject({ code: "CANCEL_UNCERTAIN" });
+  for (const response of [printResponse, signedResponse]) {
+    expect(response.status).toBe(503);
+    expect(response.contentType).toContain("text/html");
+    expect(response.body).toContain("Cancellation not confirmed");
+    expect(response.body).toContain("Check cancellation");
+    expect(response.body).not.toContain("%PDF-");
+  }
+  // The resumed download neither served nor stored the PDF, and the cancellation standing is untouched.
+  expect(await storedLabel(labelId)).toEqual({ status: "cancel_pending", pdf_len: 0 });
+  expect(await shipStore().labelPdf(labelId)).toBe("cancel_pending");
+});
+
+test("a PDF download that resumes after a confirmed cancellation returns no bytes on either PDF route", async () => {
+  const { labelId, cancel, printResponse, signedResponse } = await cancelWhilePdfDownloads(false);
+  expect(cancel.status).toBe(200);
+  for (const response of [printResponse, signedResponse]) {
+    expect(response.status).toBe(409);
+    expect(response.contentType).toContain("text/html");
+    expect(response.body).toContain("Label cancelled");
+    expect(response.body).not.toContain("%PDF-");
+  }
+  expect(await storedLabel(labelId)).toEqual({ status: "cancelled", pdf_len: 0 });
+  expect(await shipStore().labelPdf(labelId)).toBe("cancelled");
 });
