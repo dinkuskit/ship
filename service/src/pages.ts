@@ -68,7 +68,9 @@ function orderName(order: ShipOrder): string {
 }
 
 function liveLabel(summary: OrderSummary): Label | undefined {
-  return summary.labels.find(label => label.status === "bought" && label.version === summary.order.version);
+  // An unconfirmed cancellation keeps the label live here, so the order offers Check
+  // cancellation and no replacement until it resolves (ship#119).
+  return summary.labels.find(label => (label.status === "bought" || label.status === "cancel_pending") && label.version === summary.order.version);
 }
 
 function addressBlock(address: ShipOrder["shipTo"]): string {
@@ -80,7 +82,7 @@ export function ordersPage(site: string, email: string, orders: OrderSummary[]):
   const rows = orders.map(summary => {
     const { order } = summary;
     const label = liveLabel(summary);
-    const state = label?.delivery ? deliveryText(label.delivery, false) : order.status === "completed" ? "Completed" : label ? "Label bought" : summary.address.ok ? "Waiting for a label" : "Address needs a fix";
+    const state = label?.status === "cancel_pending" ? "Cancellation unconfirmed" : label?.delivery ? deliveryText(label.delivery, false) : order.status === "completed" ? "Completed" : label ? "Label bought" : summary.address.ok ? "Waiting for a label" : "Address needs a fix";
     return `<tr><td><a href="/stores/${encodeURIComponent(site)}/orders/${encodeURIComponent(order.orderId)}">${esc(orderName(order))}</a>
       ${order.test ? ' <span class="tag test">TEST</span>' : ""}</td><td>${esc(order.shipTo.name)}<br><span class="muted">${esc(order.shipTo.city)}${order.shipTo.region ? `, ${esc(order.shipTo.region)}` : ""}</span></td>
       <td>${order.lines.reduce((sum, line) => sum + line.quantity, 0)}</td><td>${esc(state)}</td></tr>`;
@@ -98,6 +100,9 @@ function labelRow(site: string, label: Label, current: boolean): string {
   const actions = label.status === "bought"
     ? `<div class="label-actions"><a href="${base}.pdf" target="_blank" rel="noopener">Open PDF to print</a>
        <form class="inline" method="post" action="${base}/cancel"><button class="secondary">Cancel label</button></form></div>`
+    : label.status === "cancel_pending"
+    ? `<div class="label-actions"><span class="muted">Cancellation unconfirmed. Ship asked Pitney Bowes to cancel this label and got no confirmed answer, so it may already be voided. Its tracking number is held back from Commerce. Do not mail with it.</span>
+       <form class="inline" method="post" action="${base}/cancel"><button class="secondary">Check cancellation</button></form></div>`
     : `<span class="muted">Cancelled${label.refund && !label.test ? ". USPS refunds your postage account, which can take up to 14 days." : ""}</span>`;
   return `<tr role="row"><td role="cell"><span class="label-field" aria-hidden="true">Service</span>${esc(SERVICES[label.service])}${label.practice ? ' <span class="tag test">PRACTICE</span>' : label.test ? ' <span class="tag test">TEST SANDBOX</span>' : ""}${current ? "" : ' <span class="muted">(older order version)</span>'}</td>
     <td role="cell"><span class="label-field" aria-hidden="true">Tracking</span>${esc(label.tracking)}${label.delivery ? `<br><span class="muted">${esc(deliveryText(label.delivery))}, ${esc(label.delivery.at.replace("T", " ").slice(0, 16))} UTC</span>` : ""}</td><td role="cell"><span class="label-field" aria-hidden="true">Package</span>${esc(label.box.name)}, ${esc(label.weightOz)} oz</td>
@@ -152,6 +157,7 @@ export function orderPage(site: string, email: string, summary: OrderSummary, se
   const form = order.status === "completed"
     ? `<p>This order is Completed in Commerce${order.completed?.tracking ? ` with tracking ${esc(order.completed.tracking)}` : ""}.</p>${
       options.shippedEmail && EMAIL_STATES[options.shippedEmail.state] ? `<p class="muted">${esc(EMAIL_STATES[options.shippedEmail.state])}${order.test ? " TEST orders email you, never the shopper." : ""}</p>` : ""}`
+    : label?.status === "cancel_pending" ? `<p>Ship asked Pitney Bowes to cancel this order's label and got no confirmed answer, so the label may already be voided. Its tracking number is held back from Commerce. Press Check cancellation on the label above to ask Pitney Bowes again.</p>`
     : label ? `<p>This order has a label. Commerce marks it Completed with the tracking number on its next check.</p>`
     : `<form method="post" action="${base}/labels">
       <input type="hidden" name="version" value="${order.version}">

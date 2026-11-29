@@ -70,3 +70,19 @@ test("reflow preserves older cancelled labels, practice markers, delivery detail
   expect(table).toContain("9400100000000000000002");
   expect(render([])).not.toContain('id="labels-heading"');
 });
+
+test("a label whose cancellation is unconfirmed says so, is not offered for printing, and offers Check cancellation", () => {
+  const pending = { ...label, status: "cancel_pending" as const };
+  const current: OrderSummary = {
+    ...summary,
+    order: { ...summary.order, status: "processing", completed: null },
+    labels: [pending],
+  };
+  const html = orderPage("site:one", "owner@example.test", current, settings);
+  expect(html).toContain("Cancellation unconfirmed");
+  expect(html).toContain("Check cancellation</button>");
+  expect(html).not.toContain("Open PDF to print");
+  expect(html).not.toContain("Cancel label</button>");
+  // No replacement label can be made until the cancel is resolved.
+  expect(html).not.toContain("Make sandbox label");
+});

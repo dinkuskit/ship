@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { buy, findPurchase, PitneyError, PB_SANDBOX_LABEL_HOST, PB_SANDBOX_ORIGIN, type PbShipment } from "../src/pitney";
+import { buy, findPurchase, PitneyError, voidLabel, PB_SANDBOX_LABEL_HOST, PB_SANDBOX_ORIGIN, type PbShipment } from "../src/pitney";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -28,4 +28,38 @@ test("malformed label documents and rates preserve purchase and lookup error kin
     documents: [{ contentType: "URL", fileFormat: "PDF", contents: `https://${PB_SANDBOX_LABEL_HOST}/usps/sample/outbound/label/sample.pdf` }],
   };
   await expect(buy(config, shipment, "transaction-3")).rejects.toMatchObject({ kind: "unknown", detail: "it gave no price" });
+});
+
+test("voidLabel: a definite refusal is refused, a lost or 5xx reply after the cancel was sent is unknown, and an already-cancelled label counts as cancelled", async () => {
+  const config = { apiKey: "synthetic-key", apiSecret: "synthetic-value", shipperId: "synthetic-shipper", origin: PB_SANDBOX_ORIGIN };
+  let answer: () => Response | Promise<Response> = () => Response.json({ carrier: "USPS", status: "INITIATED" });
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = new URL(new Request(input).url);
+    if (url.pathname === "/oauth/token") return Response.json({ access_token: "synthetic-pb-pass", expiresIn: 3600 });
+    expect(url.pathname).toBe("/shippingservices/v1/shipments/shipment-1");
+    return answer();
+  });
+
+  // Confirmed cancel.
+  await expect(voidLabel(config, "shipment-1")).resolves.toBe("INITIATED");
+
+  // Definite refusal: Pitney Bowes answered and said no, so the label stays valid.
+  answer = () => Response.json({ errors: [{ message: "This label can no longer be voided." }] }, { status: 422 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused" });
+
+  // The cancel was sent but no confirmed answer came back: Pitney Bowes may have voided it.
+  for (const lost of [
+    () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 }),
+    () => Response.json({}, { status: 408 }),
+    () => Response.json({}, { status: 429 }),
+    () => Response.json({ carrier: "USPS", status: "SOMETHING_ELSE" }),
+    () => { throw new TypeError("fetch failed"); },
+  ]) {
+    answer = lost;
+    await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "unknown" });
+  }
+
+  // A retry that finds the label already cancelled/voided is a confirmed cancel, not a refusal.
+  answer = () => Response.json({ errors: [{ message: "Shipment has already been cancelled." }] }, { status: 400 });
+  await expect(voidLabel(config, "shipment-1")).resolves.toBe("INITIATED");
 });

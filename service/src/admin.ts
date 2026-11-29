@@ -52,8 +52,8 @@ export interface AdminOrderRow {
   /** "2 × Demo Mug, 1 × Hat, +3 more", or "No items". */
   items: string;
   itemCount: number;
-  /** The live label's tracking number for this version, a cancelled one's absence, or nothing yet. */
-  labelStatus: "bought" | "cancelled" | null;
+  /** The live label's standing for this version (`cancel_pending` when its cancellation is unconfirmed, ship#119), a cancelled one's absence, or nothing yet. */
+  labelStatus: "bought" | "cancelled" | "cancel_pending" | null;
   /** Where the carrier says the bought label is (ship-tracking-001); null until a scan, and always for sandbox and practice labels. */
   delivery: Delivery | null;
 }
@@ -63,7 +63,9 @@ export interface AdminSettings { shipFrom: boolean; boxes: Box[]; postageConnect
 const outcomeOf = (pending: Promise<unknown>) => pending as Promise<Outcome>;
 
 function orderLabel(order: OrderSummary["order"], labels: Label[]): Label | null {
-  const bought = labels.filter(label => label.status === "bought");
+  // A label whose cancellation is unconfirmed stays the order's label, so its page offers
+  // Check cancellation instead of a fresh buy (ship#119).
+  const bought = labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
   const current = bought.find(label => label.version === order.version);
   if (current || order.status !== "completed") return current ?? null;
   return bought.find(label => label.tracking === order.completed?.tracking) ?? bought.at(-1) ?? null;
@@ -93,7 +95,7 @@ function adminOrderRow(summary: OrderSummary): AdminOrderRow {
     orderId: full.orderId, number: full.number, version: full.version, status: full.status, test: full.test, shipTo: full.shipTo, addressProblem: full.addressProblem,
     items: shown.length === 0 ? "No items" : `${shown.join(", ")}${more > 0 ? `, +${more} more` : ""}`,
     itemCount: full.lines.length,
-    labelStatus: full.label ? "bought" : full.labels.some(label => label.status === "cancelled") ? "cancelled" : null,
+    labelStatus: full.label?.status === "cancel_pending" ? "cancel_pending" : full.label ? "bought" : full.labels.some(label => label.status === "cancelled") ? "cancelled" : null,
     delivery: full.label?.delivery ?? null,
   };
 }

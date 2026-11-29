@@ -44,7 +44,8 @@ export interface SignupPrefill {
  * Why a call failed.
  * - `refused`: PB answered and said no (bad address, too heavy, no postage balance). Nothing was bought.
  * - `not_started`: the purchase was never sent, or PB could not be reached for a lookup.
- * - `unknown`: a purchase was sent and PB gave no usable answer, so a label may exist.
+ * - `unknown`: a purchase or a cancel was sent and PB gave no usable answer, so a label
+ *   may exist, or a label may already be voided.
  */
 export class PitneyError extends Error {
   /** For an "unknown" purchase, plain words on why PB's answer was not a label, for the owner's page. */
@@ -282,20 +283,42 @@ export async function findPurchase(config: PbConfig, transactionId: string): Pro
   return label;
 }
 
-/** Voids an unused label; USPS refunds it to the store's postage account, which can take up to 14 days. */
+/** PB's words name a label that is already cancelled or voided: a retry after a lost reply. */
+function alreadyCancelled(body: unknown): boolean {
+  const errors = (body as { errors?: unknown })?.errors;
+  const words = (Array.isArray(errors) ? errors : []).flatMap(error => {
+    const record = error as Record<string, unknown> | null;
+    return [record?.message, record?.errorDescription, record?.additionalInfo].filter((value): value is string => typeof value === "string");
+  });
+  return words.some(text => /already/i.test(text) && /cancel|void/i.test(text));
+}
+
+/**
+ * Voids an unused label; USPS refunds it to the store's postage account, which can take up to
+ * 14 days. A 4xx is PB refusing (besides 408 and 429, and "already cancelled", which is the
+ * cancel an earlier lost reply had in fact done). Anything else after the cancel was sent —
+ * a 5xx, a timeout, a garbled answer — is `unknown`: PB may have voided the label, so Ship
+ * must never call it uncancelled. Signing in to PB is the only step before the cancel is
+ * sent, so failing there stays `not_started`.
+ */
 export async function voidLabel(config: PbConfig, shipmentId: string): Promise<string> {
   let response: Response;
   try {
     response = await call(config, "DELETE", `/v1/shipments/${encodeURIComponent(shipmentId)}?carrier=USPS&cancelInitiator=SHIPPER`, { transactionId: newTransactionId() });
   } catch (error) {
     if (error instanceof PitneyError) throw error;
-    throw new PitneyError("not_started", "Ship could not reach Pitney Bowes. The label is not cancelled; try again in a minute.");
+    throw new PitneyError("unknown", "Ship asked Pitney Bowes to cancel this label but got no answer, so Ship does not know yet whether it is cancelled.");
   }
   const answer = await readJson(response) as Record<string, unknown> | undefined;
-  if (response.status >= 400 && response.status < 500) throw new PitneyError("refused", refusalText(answer));
+  if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+    if (alreadyCancelled(answer)) return "INITIATED";
+    throw new PitneyError("refused", refusalText(answer));
+  }
   const status = answer?.status;
+  if (response.ok && (status === "CANCELLED" || status === "CANCELED" || status === "VOIDED")) return "INITIATED";
   if (!response.ok || (status !== "INITIATED" && status !== "APPROVED")) {
-    throw new PitneyError("not_started", "Pitney Bowes did not confirm the cancel. The label is not cancelled; try again in a minute.");
+    console.error("ship pitney cancel unconfirmed", JSON.stringify({ status: response.status }));
+    throw new PitneyError("unknown", "Pitney Bowes did not confirm the cancel, so Ship does not know yet whether this label is cancelled.");
   }
   return status;
 }

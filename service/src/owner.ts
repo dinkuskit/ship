@@ -69,8 +69,12 @@ const ROUTES: PageRoute[] = [
       const label = await store.labelOrder(params[0]!);
       const outcome = await outcomeOf(store.cancelLabel(params[0]!));
       if (!outcome.ok || !label) {
-        return messagePage("Label not cancelled", outcome.ok ? "This store has no such label." : outcome.message,
-          { href: `${storePath(site)}/orders`, text: "Back to orders" }, outcome.ok ? 404 : errorStatus(outcome));
+        // An unconfirmed cancel (ship#119) is not "not cancelled": Pitney Bowes may have
+        // voided the label. Send the owner back to the order, where Check cancellation is.
+        const uncertain = !outcome.ok && outcome.code === "CANCEL_UNCERTAIN" && label;
+        return messagePage(uncertain ? "Cancellation not confirmed" : "Label not cancelled", outcome.ok ? "This store has no such label." : outcome.message,
+          uncertain ? { href: `${storePath(site)}/orders/${encodeURIComponent(label)}`, text: "Back to the order" }
+            : { href: `${storePath(site)}/orders`, text: "Back to orders" }, outcome.ok ? 404 : errorStatus(outcome));
       }
       return see(`${storePath(site)}/orders/${encodeURIComponent(label)}`);
     },

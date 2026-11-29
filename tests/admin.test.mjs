@@ -590,6 +590,34 @@ test("a labelled order shows the label with a five-minute print link and a guard
   assert.equal(cancelled.toast.message, "Label cancelled.");
 });
 
+test("a label whose cancellation Ship could not confirm shows Cancellation unconfirmed with Check cancellation, no print and no buy form", async () => {
+  const pending = label({ status: "cancel_pending" });
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order({ label: pending, labels: [pending] }), settings },
+    "GET /v1/admin/orders": { orders: [row({ labelStatus: "cancel_pending" })], settings, open: null },
+    "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+    "POST /v1/admin/labels/label_1/cancel": { labelId: "label_1", refund: "INITIATED" },
+  } });
+  const listed = text(await h.page(load));
+  assert.match(listed, /🔴 Cancellation unconfirmed/);
+  const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  const actions = page.blocks.flatMap(block => block.type === "actions" ? block.elements : block.type === "section" && block.accessory ? [block.accessory] : []);
+  assert.match(text(page), /Cancellation unconfirmed/);
+  assert.match(text(page), /held back from Commerce/);
+  assert.match(text(page), /"tracking":"SANDBOX-TRACKING-A \(test, not trackable\)","status":"🔴 Cancellation unconfirmed"/);
+  assert.ok(!actions.some(element => element.label === "Print label"), "a possibly voided label is not printed");
+  assert.ok(!actions.some(element => element.label === "Cancel label"));
+  const check = actions.find(element => element.label === "Check cancellation");
+  assert.equal(check.action_id, "cancel:order%3Aabc");
+  assert.equal(check.value, "label_1");
+  assert.ok(!page.blocks.some(block => block.type === "form"), "no replacement label while the cancel is unresolved");
+
+  // Checking asks Ship to cancel again; a confirmed cancel ends as Label cancelled.
+  const retried = await h.page({ type: "block_action", action_id: "cancel:order%3Aabc", value: "label_1" });
+  assert.equal(h.calls.filter(call => call.url.endsWith("/cancel")).length, 1);
+  assert.equal(retried.toast.message, "Label cancelled.");
+});
+
 test("cancelling a live label promises the USPS refund; a cancelled sandbox label never mentions one", async () => {
   const live = label({ labelId: "label_2", test: false, tracking: "9400100000000000000002" });
   const sandboxCancelled = label({ status: "cancelled", cancelledAt: "2026-10-19T22:30:00.000Z", refund: "INITIATED" });

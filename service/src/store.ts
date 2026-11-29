@@ -27,7 +27,12 @@ export interface Box { boxId: string; name: string; lengthIn: number; widthIn: n
 /** A label as the owner's pages show it; the PDF is fetched separately. */
 export interface Label {
   labelId: string; orderId: string; version: number; test: boolean; service: ServiceCode; box: Box; weightOz: number;
-  carrier: string; tracking: string; status: "bought" | "cancelled"; createdBy: string; createdAt: string; cancelledAt: string | null;
+  /**
+   * `bought`, `cancelled`, or `cancel_pending`: Ship asked Pitney Bowes to void the label but
+   * got no confirmed answer (ship#119), so the label may already be voided. Its tracking is
+   * held back from Commerce until Checking the cancellation resolves it one way or the other.
+   */
+  carrier: string; tracking: string; status: "bought" | "cancelled" | "cancel_pending"; createdBy: string; createdAt: string; cancelledAt: string | null;
   /** A free practice PDF made by Ship itself, never sent to Pitney Bowes. */
   practice: boolean;
   /** What Pitney Bowes charged (nothing is charged in its sandbox); null for practice labels. */
@@ -63,7 +68,10 @@ type Purchase = { transaction_id: string; order_id: string; version: number; tes
 
 /** Explicit legal state transitions for labels and in-flight Pitney Bowes purchases. */
 export const LABEL_STATE_TRANSITIONS: Readonly<Record<Label["status"], readonly Label["status"][]>> = {
-  bought: ["cancelled"],
+  // A cancel Pitney Bowes does not confirm leaves the label `cancel_pending`; checking it
+  // again resolves to `cancelled`, or back to `bought` when PB definitely refuses.
+  bought: ["cancelled", "cancel_pending"],
+  cancel_pending: ["cancelled", "bought"],
   cancelled: [],
 };
 
@@ -84,6 +92,12 @@ export function assertPurchaseStateTransition(from: PurchaseState, to: PurchaseS
   }
 }
 const NOT_CONNECTED = "Pitney Bowes is not connected to Ship yet, so only TEST orders can get labels: practice labels with no postage.";
+/**
+ * A cancel was sent to Pitney Bowes and no confirmed answer came back (ship#119): the label
+ * may already be voided, so its tracking is held back from Commerce until the merchant
+ * checks the cancellation, which asks Pitney Bowes again and resolves it either way.
+ */
+const CANCEL_UNCERTAIN = "Ship asked Pitney Bowes to cancel this label but did not get a confirmed answer, so Ship does not know yet whether it is cancelled. The tracking number is held back from Commerce until this is resolved. Press Check cancellation to ask Pitney Bowes again.";
 /** How long a purchase counts as still in flight before another page may check on it. */
 const IN_FLIGHT_MS = 60_000;
 /** How long a forwarded "Create shipping label" waits for the store admin's Shipping page to open it. */
@@ -567,6 +581,10 @@ export class StoreShipping extends DurableObject<Env> {
 
   /** One live label per order version; a purchase still in flight counts too. */
   private refuseIfLabeled(orderId: string, version: number): void {
+    // An unconfirmed cancellation is resolved before anything else: a replacement bought
+    // now could leave two labels, or mail with one Pitney Bowes already voided.
+    const pending = this.sql.exec("SELECT 1 FROM labels WHERE order_id = ? AND version = ? AND status = 'cancel_pending'", orderId, version).toArray().length;
+    if (pending) refuse("CANCEL_UNCERTAIN", "This order has a label whose cancellation Ship could not confirm. Press Check cancellation on that label to resolve it before buying another.", 409);
     const live = this.sql.exec("SELECT 1 FROM labels WHERE order_id = ? AND version = ? AND status = 'bought'", orderId, version).toArray().length;
     if (live) refuse("ALREADY_LABELED", "This order already has a label. Cancel it first to buy another.", 409);
   }
@@ -758,6 +776,14 @@ export class StoreShipping extends DurableObject<Env> {
    * Cancelling a label never changes the Commerce order (order-and-shipping-decisions answer 8).
    * A label from Pitney Bowes (sandbox ones too) is voided there first, and USPS refunds
    * the store's postage account. A practice label has nothing to void.
+   *
+   * A cancel Pitney Bowes does not confirm (ship#119) leaves the label `cancel_pending`
+   * instead of `bought`: it may already be voided, so `listLabels` holds its tracking back
+   * from Commerce until pressing Cancel again ("Check cancellation") asks Pitney Bowes
+   * once more — a confirmed or already-cancelled answer finishes the cancel, and a
+   * definite refusal makes the label `bought` again, its waiting event still queued.
+   * A cancel that was never sent (Pitney Bowes could not be signed in to, or is not
+   * connected) changes nothing, as before.
    */
   async cancelLabel(labelId: string): Promise<Outcome> {
     // Two presses at once share one answer, so Pitney Bowes is asked to void a label only once.
@@ -772,19 +798,39 @@ export class StoreShipping extends DurableObject<Env> {
     try {
       await this.admitLabel(labelId);
       const row = this.sql.exec<{ order_id: string; version: number; test: number; shipment_id: string | null; tracking: string; status: Label["status"] }>(
-        "SELECT order_id, version, test, shipment_id, tracking, status FROM labels WHERE label_id = ? AND status = 'bought'", labelId).toArray()[0];
+        "SELECT order_id, version, test, shipment_id, tracking, status FROM labels WHERE label_id = ? AND status IN ('bought', 'cancel_pending')", labelId).toArray()[0];
       if (!row) refuse("NOT_FOUND", "No label to cancel.", 404);
       assertLabelStateTransition(row.status, "cancelled");
       let refund: string | null = null;
       if (row.shipment_id || !row.test) {
         const config = pitneyConfig(this.env);
         if (!config || !row.shipment_id) refuse("POSTAGE_NOT_CONNECTED", "Pitney Bowes is not connected to Ship right now, so the label cannot be cancelled yet.", 503);
-        refund = await voidLabel(config, row.shipment_id);
+        try {
+          refund = await voidLabel(config, row.shipment_id);
+        } catch (error) {
+          if (error instanceof PitneyError && error.kind === "unknown") {
+            // The cancel was sent and Pitney Bowes gave no confirmed answer: the label may
+            // already be voided. Hold it (and its tracking) until a check resolves it.
+            if (row.status === "bought") {
+              assertLabelStateTransition(row.status, "cancel_pending");
+              this.sql.exec("UPDATE labels SET status = 'cancel_pending' WHERE label_id = ? AND status = 'bought'", labelId);
+            }
+            refuse("CANCEL_UNCERTAIN", CANCEL_UNCERTAIN, 503);
+          }
+          if (error instanceof PitneyError && error.kind === "refused" && row.status === "cancel_pending") {
+            // Pitney Bowes definitely refuses, so the earlier lost cancel never happened:
+            // the label is valid again and its waiting event goes to Commerce as before.
+            assertLabelStateTransition(row.status, "bought");
+            this.sql.exec("UPDATE labels SET status = 'bought' WHERE label_id = ? AND status = 'cancel_pending'", labelId);
+          }
+          throw error;
+        }
       }
       const now = new Date().toISOString();
-      this.sql.exec("UPDATE labels SET status = 'cancelled', cancelled_at = ?, refund = ? WHERE label_id = ? AND status = 'bought'",
+      this.sql.exec("UPDATE labels SET status = 'cancelled', cancelled_at = ?, refund = ? WHERE label_id = ? AND status IN ('bought', 'cancel_pending')",
         now, refund, labelId);
       // Retire any unacknowledged label event for the voided label so Commerce never completes an order with a cancelled tracking number.
+      // An event Commerce already acknowledged is left exactly as it was.
       this.sql.exec("UPDATE label_events SET acked_at = ? WHERE order_id = ? AND version = ? AND tracking = ? AND acked_at IS NULL",
         now, row.order_id, row.version, row.tracking);
       if (!row.test) await this.queueTracking(labelId, row.tracking, "remove");
@@ -1051,14 +1097,23 @@ export class StoreShipping extends DurableObject<Env> {
     return row ? { state: row.state, sentAt: row.sent_at } : null;
   }
 
-  /** Labels Commerce has not acknowledged, oldest first. */
+  /**
+   * Labels Commerce has not acknowledged, oldest first. A label whose cancellation Pitney
+   * Bowes has not confirmed (`cancel_pending`, ship#119) may already be voided, so its
+   * event is held back — not retired — until checking the cancellation resolves it: a
+   * confirmed cancel retires it, and a definite refusal lets it go to Commerce again.
+   * Events with no such label (older rows included) are delivered as before.
+   */
   async listLabels(admission: Record<string, unknown> = {}): Promise<Outcome> {
     try {
       assertTuple(this.env, admission);
       this.checkIsolation();
       await this.wakeForEmails();
       const rows = this.sql.exec<{ event_id: string; order_id: string; version: number; carrier: string; tracking: string }>(
-        "SELECT event_id, order_id, version, carrier, tracking FROM label_events WHERE acked_at IS NULL ORDER BY seq LIMIT ?",
+        `SELECT event_id, order_id, version, carrier, tracking FROM label_events WHERE acked_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id AND labels.version = label_events.version
+            AND labels.tracking = label_events.tracking AND labels.status = 'cancel_pending')
+          ORDER BY seq LIMIT ?`,
         LABELS_PER_LIST).toArray();
       if (isolation(this.env)) for (const row of rows) {
         if (!await this.getOrder(row.order_id)) throw new ServiceError(403, "FORBIDDEN", "label order is not admitted");
