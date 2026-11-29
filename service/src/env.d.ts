@@ -6,13 +6,15 @@ declare namespace Cloudflare {
     SHIP_SITE_ID?: string;
     SHIP_ALLOWED_ORDER_ID?: string;
     SHIP_EXCLUDED_ORDER_ID?: string;
-    ACCOUNT_ISSUER: string;
-    ACCOUNT_AUDIENCE: string;
-    ACCOUNT_JWKS_URL: string;
-    /** DinkusKit.com's sign-in page for Ship (signin-contract step 1). */
-    ACCOUNT_SIGNIN_URL: string;
-    /** DinkusKit.com's code-for-pass route (signin-contract step 4). */
-    ACCOUNT_TOKEN_URL: string;
+    /** Self-hosted pass service origin (`https://…`); unset on hosted Ship. See `src/account.ts`. */
+    ACCOUNT_URL?: string;
+    ACCOUNT_ISSUER?: string;
+    ACCOUNT_AUDIENCE?: string;
+    ACCOUNT_JWKS_URL?: string;
+    /** The pass service's sign-in page for Ship (signin-contract step 1). */
+    ACCOUNT_SIGNIN_URL?: string;
+    /** The pass service's code-for-pass route (signin-contract step 4). */
+    ACCOUNT_TOKEN_URL?: string;
     /** Secret: signs Ship's own session cookies. At least 32 characters. */
     SHIP_SESSION_SECRET: string;
     /** "sandbox" turns on Pitney Bowes's sandbox; any other value leaves postage off. Live postage is not built yet. */

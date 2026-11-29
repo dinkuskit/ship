@@ -1,0 +1,39 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  // Copy this file, rename the Worker, and set your own domain before you deploy.
+  // This example file deploys nothing on its own. See docs/self-hosting.md.
+  "name": "my-ship",
+  "main": "src/entry.ts",
+  "compatibility_date": "2026-09-29",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "ship.example.com", "custom_domain": true }],
+  "observability": { "enabled": true, "head_sampling_rate": 0.1 },
+  "durable_objects": { "bindings": [
+    { "name": "SHIP_STORES", "class_name": "StoreShipping" },
+    { "name": "SHIP_TRACKING", "class_name": "TrackingIndex" }
+  ] },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["StoreShipping"] },
+    { "tag": "v2", "new_sqlite_classes": ["TrackingIndex"] }
+  ],
+  "vars": {
+    // Your own sign-in / pass service, HTTPS origin only. Ship derives
+    // <origin>/account (issuer), <origin>/account/.well-known/jwks.json,
+    // <origin>/account/ship-sign-in and <origin>/api/ship-sign-in/token.
+    // Leave unset only when you set every ACCOUNT_* value below instead.
+    "ACCOUNT_URL": "https://accounts.example.com",
+    "ACCOUNT_AUDIENCE": "dinkus-ship",
+    "PB_ENVIRONMENT": "sandbox"
+    // Set PB_DEVELOPER_ID to your Pitney Bowes developer id to turn on the
+    // postage-account sign-up link, and SHIP_EMAIL_FROM plus the EMAIL
+    // binding below when your domain can send email.
+  },
+  "send_email": [{ "name": "EMAIL" }],
+  "triggers": { "crons": ["0 14 * * *"] }
+  // Secrets, set with `wrangler secret put <NAME> --name my-ship`:
+  // SHIP_SESSION_SECRET (32+ random characters), PB_API_KEY, PB_API_SECRET,
+  // PB_SHIPPER_ID, PB_TRACKING_USER, PB_TRACKING_PASSWORD. Never put secret
+  // values in this file.
+}

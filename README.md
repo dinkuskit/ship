@@ -19,7 +19,7 @@ Two parts live here:
   cancels labels, sends the shipped email, and serves the owner's own pages
   (Sign in with DinkusKit.com): Settings, the owner's Pitney Bowes postage
   account, refunds and label history. It is the full path and the fallback
-  when the plugin is not installed.
+  when the plugin is not installed. Owners can also run this Worker on their own Cloudflare account: [docs/self-hosting.md](docs/self-hosting.md).
 
 ## Kit direction
 

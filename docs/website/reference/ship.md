@@ -84,6 +84,10 @@ A TEST order stays TEST everywhere and never gets live postage. A real order nee
 
 Tracking updates (In transit, Out for delivery, Delivered, Problem) come from Pitney Bowes for live labels only, so they do not appear while Ship is on the sandbox.
 
+## Running Ship on your own Cloudflare account
+
+You can run the Ship Worker yourself instead of using ship.dinkuskit.com. Set the Worker variable `ACCOUNT_URL` to the `https://` origin of your own sign-in / pass service and Ship checks passes against that service's public keys and sends sign-ins there; leave it unset, as ship.dinkuskit.com does, and Ship uses DinkusKit.com exactly as before. Your own Pitney Bowes developer keys go in as Worker secrets (`PB_API_KEY`, `PB_API_SECRET`, `PB_SHIPPER_ID`), with `PB_ENVIRONMENT=sandbox` for practice postage. The step-by-step guide, including the tracking webhook address to give Pitney Bowes (`https://<your-ship-domain>/v1/tracking/pitney`), is [Run Ship on your own Cloudflare account](https://github.com/dinkuskit/ship/blob/main/docs/self-hosting.md).
+
 ## Integration boundary
 
 Commerce calls three routes on the hosted service with a DinkusKit store pass scoped `ship:orders`:

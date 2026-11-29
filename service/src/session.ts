@@ -1,3 +1,4 @@
+import { accountConfig } from "./account.js";
 import { assertSite, assertTuple, tuple } from "./isolation.js";
 import { createRemoteJWKSet, errors, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { ServiceError } from "./errors.js";
@@ -44,8 +45,8 @@ function random(): string {
 }
 
 export function signInConfigured(env: Env): boolean {
-  return Boolean(env.ACCOUNT_ISSUER && env.ACCOUNT_AUDIENCE && env.ACCOUNT_JWKS_URL &&
-    env.ACCOUNT_SIGNIN_URL && env.ACCOUNT_TOKEN_URL && env.SHIP_SESSION_SECRET && env.SHIP_SESSION_SECRET.length >= 32);
+  const account = accountConfig(env);
+  return Boolean(account?.signinUrl && account.tokenUrl && env.SHIP_SESSION_SECRET && env.SHIP_SESSION_SECRET.length >= 32);
 }
 
 async function hmacKey(env: Env): Promise<CryptoKey> {
@@ -106,8 +107,10 @@ const REFUSED_PASS_ERRORS = [errors.JWTExpired, errors.JWTClaimValidationFailed,
  * Only a 4xx answer or a pass that fails its checks is "refused", which ends the session.
  */
 async function askToken(env: Env, body: object, site: string, fetcher: typeof fetch): Promise<TokenAnswer> {
+  const account = accountConfig(env);
+  if (!account?.tokenUrl) return { kind: "unavailable" };
   try {
-    const answer = await fetcher(env.ACCOUNT_TOKEN_URL, {
+    const answer = await fetcher(account.tokenUrl, {
       // Well inside readSession's 30-second refresh lock, so a slow answer ends as "unavailable" before another
       // request can be handed the same single-use refresh token.
       method: "POST", redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
@@ -159,7 +162,7 @@ export async function startSignIn(env: Env, site: string, next: string): Promise
   assertSite(env, site);
   const pending: PendingSignIn = { ...tuple(env), site, state: random(), verifier: random(), next, exp: Math.floor(Date.now() / 1000) + SIGNIN_SECONDS };
   const challenge = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(pending.verifier))));
-  const target = new URL(env.ACCOUNT_SIGNIN_URL);
+  const target = new URL(accountConfig(env)!.signinUrl);
   target.search = new URLSearchParams({ site_id: site, state: pending.state, code_challenge: challenge, code_challenge_method: "S256" }).toString();
   return new Response(null, {
     status: 303,
@@ -171,7 +174,8 @@ let keys: { url: string; get: JWTVerifyGetKey } | undefined;
 
 /** Test seam: the key set the owner pass is checked against. */
 export function ownerPassKeys(env: Env): JWTVerifyGetKey {
-  if (keys?.url !== env.ACCOUNT_JWKS_URL) keys = { url: env.ACCOUNT_JWKS_URL, get: createRemoteJWKSet(new URL(env.ACCOUNT_JWKS_URL)) };
+  const jwksUrl = accountConfig(env)?.jwksUrl ?? "";
+  if (keys?.url !== jwksUrl) keys = { url: jwksUrl, get: createRemoteJWKSet(new URL(jwksUrl)) };
   return keys.get;
 }
 
@@ -179,10 +183,12 @@ export function ownerPassKeys(env: Env): JWTVerifyGetKey {
 export interface OwnerPass { site: string; uid: string; email: string }
 
 async function verifyOwnerPass(env: Env, token: string, site: string): Promise<OwnerPass> {
+  const account = accountConfig(env);
+  if (!account) throw new PassRefused("owner pass refused");
   let payload;
   try {
     ({ payload } = await jwtVerify(token, ownerPassKeys(env), {
-      issuer: env.ACCOUNT_ISSUER, audience: env.ACCOUNT_AUDIENCE, algorithms: ["ES256"], requiredClaims: ["exp", "iat", "sub"], maxTokenAge: "10m",
+      issuer: account.issuer, audience: account.audience, algorithms: ["ES256"], requiredClaims: ["exp", "iat", "sub"], maxTokenAge: "10m",
     }));
   } catch (error) {
     if (REFUSED_PASS_ERRORS.some(kind => error instanceof kind)) throw new PassRefused("owner pass refused", { cause: error });

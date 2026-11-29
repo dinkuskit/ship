@@ -20,7 +20,7 @@ const order = (overrides: Record<string, unknown> = {}) => ({
 async function setEnv(value: Env = configured) {
   await runInDurableObject(store(), async instance => { (instance as unknown as { env: Env }).env = value; });
 }
-async function pass(extra: Record<string, unknown> = {}, audience = configured.ACCOUNT_AUDIENCE) {
+async function pass(extra: Record<string, unknown> = {}, audience = configured.ACCOUNT_AUDIENCE!) {
   return new SignJWT({ site_id: site, scope: "ship:orders", ...claims, ...extra })
     .setProtectedHeader({ alg: "ES256", kid: "fixture" }).setIssuer(issuer).setAudience(audience)
     .setSubject("fixture-business").setIssuedAt().setExpirationTime("5m").sign(signingKey);

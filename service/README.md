@@ -89,6 +89,10 @@ Commerce's "Create shipping label" opens `https://ship.dinkuskit.com/stores/{sit
   - Sending runs on the store's Durable Object alarm. When the email service fails, Ship tries again after 1 minute, 5 minutes, 30 minutes, 2 hours, 6 hours and 12 hours, then gives up. A failed email never changes the order. The order page shows whether the email went out.
 - Forms are accepted only from Ship's own pages (`Origin` check); pages send a strict Content-Security-Policy.
 
+## Self-hosting
+
+Owners can run this Worker on their own Cloudflare account, trusting their own sign-in service and Pitney Bowes developer account: see [docs/self-hosting.md](../docs/self-hosting.md) and the template `wrangler.self-hosted.example.jsonc`. Setting `ACCOUNT_URL` to an `https://` origin derives the issuer, JWKS, sign-in and token URLs from it (`src/account.ts`); with `ACCOUNT_URL` unset, the explicit `ACCOUNT_*` settings below apply and hosted behaviour is unchanged. Invalid or non-HTTPS account settings fail closed (503).
+
 ## Deploy settings (for Ronald's deploy agents, on his go)
 
 Deploy with `npx wrangler deploy --name dinkus-ship --keep-vars`. `wrangler.jsonc`
