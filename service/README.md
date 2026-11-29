@@ -91,7 +91,7 @@ Commerce's "Create shipping label" opens `https://ship.dinkuskit.com/stores/{sit
 
 ## Self-hosting
 
-Owners can run this Worker on their own Cloudflare account, trusting their own sign-in service and Pitney Bowes developer account: see [docs/self-hosting.md](../docs/self-hosting.md) and the template `wrangler.self-hosted.example.jsonc`. Setting `ACCOUNT_URL` to an `https://` origin derives the issuer, JWKS, sign-in and token URLs from it (`src/account.ts`); with `ACCOUNT_URL` unset, the explicit `ACCOUNT_*` settings below apply and hosted behaviour is unchanged. Invalid or non-HTTPS account settings fail closed (503).
+Owners can run this Worker on their own Cloudflare account, trusting their own sign-in service and Pitney Bowes developer account: see [docs/self-hosting.md](../docs/self-hosting.md) and the template `wrangler.self-hosted.example.jsonc`. For self-hosted deploys the Wrangler file owns every plain variable (never the dashboard, which holds secrets only), and deploys run without `--keep-vars`. Setting `ACCOUNT_URL` to an `https://` origin derives the issuer, JWKS, sign-in and token URLs from it (`src/account.ts`); with `ACCOUNT_URL` unset, the explicit `ACCOUNT_*` settings below apply and hosted behaviour is unchanged. Invalid or non-HTTPS account settings fail closed (503).
 
 ## Deploy settings (for Ronald's deploy agents, on his go)
 

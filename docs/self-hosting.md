@@ -33,6 +33,15 @@ Copy the ready-made example and edit the copy:
 cp wrangler.self-hosted.example.jsonc wrangler.self-hosted.jsonc
 ```
 
+Plain Worker variables have one owner: `wrangler.self-hosted.jsonc`. Set
+every plain variable (`ACCOUNT_URL`, `ACCOUNT_AUDIENCE`, `PB_ENVIRONMENT`,
+and any other) only in that file. Do not set plain variables in the
+Cloudflare dashboard under **Settings → Variables and Secrets** — the
+dashboard is for secrets only. Because the file owns plain variables,
+deploys happen without `--keep-vars`: a plain variable set in the dashboard
+instead of the file is removed on deploy, so always put the value in the
+file.
+
 In `wrangler.self-hosted.jsonc`, change three things:
 
 - `name` — pick a name for your Worker, such as `my-ship`.
@@ -115,10 +124,10 @@ Notes that keep you safe:
   and the paths above sit on `https://dinkuskit.com`. That is exactly how
   ship.dinkuskit.com runs today.
 
-You can set the variable in `wrangler.self-hosted.jsonc` (step 2) or in
-the Cloudflare dashboard under your Worker, in **Settings → Variables and
-Secrets**. It is a plain variable, not a secret: it names your sign-in
-site, which browsers are sent to anyway.
+Set `ACCOUNT_URL` in `wrangler.self-hosted.jsonc` (step 2), where every
+plain variable belongs. Do not set it in the Cloudflare dashboard. It is a
+plain variable, not a secret: it names your sign-in site, which browsers
+are sent to anyway.
 
 ## 5. Use your own Pitney Bowes developer account
 
@@ -139,8 +148,8 @@ that store owner's own postage account under your developer account.
    its own settings file and its own secrets, so practice and real
    postage never share keys.
 
-2. Set the plain variables in `wrangler.self-hosted.jsonc` or the
-   dashboard: `PB_ENVIRONMENT=sandbox`, and `PB_DEVELOPER_ID` set to your
+2. Set the plain variables in `wrangler.self-hosted.jsonc` (never in the
+   dashboard): `PB_ENVIRONMENT=sandbox`, and `PB_DEVELOPER_ID` set to your
    developer ID so store owners can sign up for and connect their
    postage accounts from Ship's Settings page.
 
@@ -189,7 +198,8 @@ message the hosted service sends Pitney Bowes.
 ## 7. The shipped email (optional)
 
 When an order is completed, Ship can email the shopper that it shipped.
-To turn that on, set `SHIP_EMAIL_FROM` to a sender address on your domain
+To turn that on, set `SHIP_EMAIL_FROM` in `wrangler.self-hosted.jsonc`
+(never in the dashboard) to a sender address on your domain
 (such as `orders@example.com`), keep the `EMAIL` sending entry already in
 the example settings file, and set up sending for that domain with
 Cloudflare Email Service. Until the variable is set, no email is sent
@@ -200,6 +210,10 @@ and orders are unaffected.
 ```sh
 npx wrangler deploy --config wrangler.self-hosted.jsonc --name my-ship
 ```
+
+There is deliberately no `--keep-vars` here: plain variables are owned by
+`wrangler.self-hosted.jsonc`, and the dashboard is for secrets only, so the
+file keeps every plain variable the Worker needs and nothing is lost.
 
 Then check, in this order:
 
@@ -227,6 +241,6 @@ answer 503 rather than run with sign-in settings it cannot trust.
   not belong in `wrangler.self-hosted.jsonc`, in this repository, or in
   chat messages.
 - Updates are yours to apply: pull a newer version of this repository,
-  run the checks in step 1 again, then deploy as in step 8. Your
-  variables, secrets and stored orders stay on your account between
-  deploys.
+  run the checks in step 1 again, then deploy as in step 8. Your plain
+  variables (from `wrangler.self-hosted.jsonc`), secrets and stored orders
+  stay on your account between deploys.

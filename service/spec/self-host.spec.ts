@@ -27,6 +27,8 @@ let issuer: string;
 let sessionKey: string;
 let signingKey: CryptoKey;
 let pbAuth: string[];
+let pbCalls: string[];
+let refuseRefresh: boolean;
 
 const selfHosted = (extra: Record<string, unknown> = {}) => ({
   ...env, ACCOUNT_URL: base, SHIP_SESSION_SECRET: sessionKey,
@@ -51,14 +53,18 @@ beforeEach(async () => {
   issuer = `${base}/account`;
   sessionKey = `${crypto.randomUUID()}${crypto.randomUUID()}`;
   pbAuth = [];
+  pbCalls = [];
+  refuseRefresh = false;
   const keys = await generateKeyPair("ES256");
   signingKey = keys.privateKey;
   const jwk = { ...await exportJWK(keys.publicKey), kid: "synthetic", alg: "ES256", use: "sig" };
   const ownerPass = () => pass({ site_id: site, scope: "ship:labels", uid: "user-1", email: "owner@example.test" });
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new Request(input, init).url;
+    if (url === PB || url.startsWith(`${PB}/`) || url === LABEL_URL) pbCalls.push(url);
     if (url === `${base}/account/.well-known/jwks.json`) return Response.json({ keys: [jwk] });
     if (url === `${base}/api/ship-sign-in/token`) {
+      if (refuseRefresh) return new Response("refused", { status: 401 });
       return Response.json({ access_token: await ownerPass(), token_type: BEARER, expires_in: 300, refresh_token: "r".repeat(40) });
     }
     if (url === `${PB}/oauth/token`) {
@@ -175,6 +181,76 @@ test("default hosted config without ACCOUNT_URL keeps the existing behaviour", a
   expect(response.status).toBe(200);
   // No account settings at all still answers 503, as before.
   expect((await worker.fetch(new Request(`${ORIGIN}/v1/labels`), env as unknown as Env)).status).toBe(503);
+});
+
+async function signInAs(target: string): Promise<string> {
+  const start = await request("GET", `/stores/${target}/orders`);
+  expect(start.status).toBe(303);
+  const callback = new URL(start.headers.get("location")!);
+  const back = await request("GET", `/auth/callback?code=one-time&state=${callback.searchParams.get("state")}`, { cookie: cookies(start) });
+  expect(back.status).toBe(303);
+  return cookies(back);
+}
+
+test("a foreign-store owner session is sent back to sign-in before Pitney Bowes calls", async () => {
+  const storeA = site;
+  const storeB = `site-${crypto.randomUUID()}`;
+  const token = await pass({ site_id: storeA, scope: "ship:orders" });
+  const intake = await worker.fetch(new Request(`${ORIGIN}/v1/orders`, {
+    method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(orderBody()),
+  }), selfHosted());
+  expect(intake.status).toBe(200);
+  site = storeB;
+  const foreignCookie = await signInAs(storeB);
+  site = storeA;
+  const ownCookie = await signInAs(storeA);
+  const store = env.SHIP_STORES.get(env.SHIP_STORES.idFromName(storeA));
+  await runInDurableObject(store, instance => {
+    const holder = instance as unknown as { env: Env };
+    holder.env = { ...holder.env, PB_API_KEY: PB_KEY, PB_API_SECRET: PB_SECRET, PB_SHIPPER_ID: PB_SHIPPER };
+  });
+  expect((await request("POST", `/stores/${storeA}/settings/ship-from`, { cookie: ownCookie, form: { name: "Demo Store", line1: "2 Warehouse Rd", city: "Shiptown", region: "ny", postalCode: "10001" } })).status).toBe(303);
+  expect((await request("POST", `/stores/${storeA}/settings/boxes`, { cookie: ownCookie, form: { name: "Small", lengthIn: "8", widthIn: "6", heightIn: "4", weightOz: "3" } })).status).toBe(303);
+  const boxId = (await store.getSettings()).boxes[0]!.boxId;
+  expect(pbCalls).toEqual([]);
+  const read = await request("GET", `/stores/${storeA}/orders`, { cookie: foreignCookie });
+  expect(read.status).toBe(303);
+  expect(read.headers.get("location")).toContain(`${base}/account/ship-sign-in`);
+  const denied = await request("POST", `/stores/${storeA}/orders/${encodeURIComponent("order:abc")}/labels`,
+    { cookie: foreignCookie, form: { version: "1", boxId, weightOz: "11", service: "GA" } });
+  expect(denied.status).toBe(303);
+  expect(denied.headers.get("location")).toContain(`${base}/account/ship-sign-in`);
+  expect(pbCalls).toEqual([]);
+  expect(pbAuth).toEqual([]);
+});
+
+test("a refused refreshed owner session is sent back to sign-in before Pitney Bowes calls", async () => {
+  const storeA = site;
+  const token = await pass({ site_id: storeA, scope: "ship:orders" });
+  const intake = await worker.fetch(new Request(`${ORIGIN}/v1/orders`, {
+    method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(orderBody()),
+  }), selfHosted());
+  expect(intake.status).toBe(200);
+  const ownCookie = await signInAs(storeA);
+  const store = env.SHIP_STORES.get(env.SHIP_STORES.idFromName(storeA));
+  await runInDurableObject(store, instance => {
+    const holder = instance as unknown as { env: Env };
+    holder.env = { ...holder.env, PB_API_KEY: PB_KEY, PB_API_SECRET: PB_SECRET, PB_SHIPPER_ID: PB_SHIPPER };
+  });
+  expect((await request("POST", `/stores/${storeA}/settings/ship-from`, { cookie: ownCookie, form: { name: "Demo Store", line1: "2 Warehouse Rd", city: "Shiptown", region: "ny", postalCode: "10001" } })).status).toBe(303);
+  expect((await request("POST", `/stores/${storeA}/settings/boxes`, { cookie: ownCookie, form: { name: "Small", lengthIn: "8", widthIn: "6", heightIn: "4", weightOz: "3" } })).status).toBe(303);
+  const boxId = (await store.getSettings()).boxes[0]!.boxId;
+  expect(pbCalls).toEqual([]);
+  await runInDurableObject(store, async (_, state) => {
+    state.storage.sql.exec("UPDATE sessions SET checked_at = ?", Math.floor(Date.now() / 1000) - 301);
+  });
+  refuseRefresh = true;
+  const denied = await request("POST", `/stores/${storeA}/orders/${encodeURIComponent("order:abc")}/labels`,
+    { cookie: ownCookie, form: { version: "1", boxId, weightOz: "11", service: "GA" } });
+  expect(denied.status).toBe(303);
+  expect(denied.headers.get("location")).toContain(`${base}/account/ship-sign-in`);
+  expect(pbCalls).toEqual([]);
+  expect(pbAuth).toEqual([]);
 });
 
 test("the owner's own PB developer keys are used for the sandbox and production stays off", () => {
