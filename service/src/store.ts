@@ -323,6 +323,16 @@ export class StoreShipping extends DurableObject<Env> {
     this.sql.exec("UPDATE sessions SET refreshing_until = 0 WHERE session_id = ?", sessionId);
   }
 
+  /**
+   * The token route issued a replacement refresh token but its pass could not be verified: keep the
+   * new token so the next check can use it. `checked_at` is untouched — only a successful check
+   * extends the grace window, so an unverified answer never keeps a session alive longer.
+   */
+  async preserveRefreshToken(sessionId: string, refreshToken: string): Promise<void> {
+    this.checkIsolation();
+    this.sql.exec("UPDATE sessions SET refresh_token = ?, refreshing_until = 0 WHERE session_id = ?", refreshToken, sessionId);
+  }
+
   async endSession(sessionId: string): Promise<void> {
     this.checkIsolation();
     this.sql.exec("DELETE FROM sessions WHERE session_id = ?", sessionId);

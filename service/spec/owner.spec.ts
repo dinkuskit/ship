@@ -506,6 +506,34 @@ test("a key set DinkusKit.com cannot serve right now keeps the session in its gr
   expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(303);
 });
 
+test("a key set outage does not lose the replacement refresh token", async () => {
+  const goodJwksUrl = jwksUrl;
+  const cookie = await signedIn();
+  const sent: Record<string, string>[] = [];
+  const answer = tokenAnswer;
+  tokenAnswer = async body => (sent.push(body), answer(body));
+  await age(6 * 60);
+  jwksUrl = `${issuer}/jwks-down`;
+  // The token route still answers, but the pass cannot be verified: the session rides out the grace window.
+  expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(200);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]!.refresh_token).toBe(`refresh-1-${"r".repeat(40)}`);
+  // The key set is back: the next check must use the replacement token the outage issued, or the sign-in is lost.
+  jwksUrl = goodJwksUrl;
+  await age(6 * 60);
+  expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(200);
+  expect(sent[1]!.refresh_token).toBe(`refresh-2-${"r".repeat(40)}`);
+});
+
+test("keeping a replacement token through an outage never extends the grace window", async () => {
+  const cookie = await signedIn();
+  await age(6 * 60);
+  jwksUrl = `${issuer}/jwks-down`;
+  expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(200);
+  await age(15 * 60);
+  expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(303);
+});
+
 test("a pass DinkusKit.com did not sign ends the session at the next check", async () => {
   const cookie = await signedIn();
   await age(6 * 60);
