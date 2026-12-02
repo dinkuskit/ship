@@ -1,3 +1,4 @@
+import { accountConfig } from "./account.js";
 import { assertRequestOrigin, assertTuple, requestTuple } from "./isolation.js";
 import { createAuthenticator, type ShipScope } from "./auth.js";
 import { ServiceError, toOutcome, type Outcome } from "./errors.js";
@@ -126,11 +127,13 @@ async function readBody(request: Request): Promise<unknown> {
 // per isolate and cached by jose rather than on every request.
 let cached: { key: string; authenticate: ReturnType<typeof createAuthenticator> } | undefined;
 function authenticator(env: Env) {
-  const key = `${env.ACCOUNT_ISSUER}\n${env.ACCOUNT_AUDIENCE}\n${env.ACCOUNT_JWKS_URL}\n${env.SHIP_RECIPIENT}\n${env.SHIP_SITE_ID}\n${env.SHIP_GENERATION}\n${env.SHIP_ALLOWED_ORDER_ID}\n${env.SHIP_EXCLUDED_ORDER_ID}\n${env.PB_ENVIRONMENT}`;
+  const account = accountConfig(env);
+  if (!account) throw new ServiceError(503, "NOT_CONFIGURED", "the Ship service is not configured");
+  const key = `${account.issuer}\n${account.audience}\n${account.jwksUrl}\n${env.SHIP_RECIPIENT}\n${env.SHIP_SITE_ID}\n${env.SHIP_GENERATION}\n${env.SHIP_ALLOWED_ORDER_ID}\n${env.SHIP_EXCLUDED_ORDER_ID}\n${env.PB_ENVIRONMENT}`;
   if (cached?.key !== key) {
     let authenticate;
     try {
-      authenticate = createAuthenticator({ issuer: env.ACCOUNT_ISSUER, audience: env.ACCOUNT_AUDIENCE, jwksUrl: env.ACCOUNT_JWKS_URL, env });
+      authenticate = createAuthenticator({ issuer: account.issuer, audience: account.audience, jwksUrl: account.jwksUrl, env });
     } catch {
       throw new ServiceError(503, "NOT_CONFIGURED", "the Ship service is not configured");
     }
@@ -154,7 +157,7 @@ export async function handle(request: Request, env: Env): Promise<Response> {
     const match = matches.find(({ candidate }) => candidate.method === request.method);
     if (!match) throw new ServiceError(405, "METHOD_NOT_ALLOWED", "method not allowed");
     const route = match.candidate, params = match.found!.slice(1).map(decode);
-    if (!env.ACCOUNT_ISSUER || !env.ACCOUNT_AUDIENCE || !env.ACCOUNT_JWKS_URL) {
+    if (!accountConfig(env)) {
       throw new ServiceError(503, "NOT_CONFIGURED", "the Ship service is not configured");
     }
     const { siteId, siteOrigin } = await authenticator(env)(request, route.scope);

@@ -31,9 +31,16 @@ function siteOrigin(value: unknown): string | null {
 }
 
 export function createAuthenticator(config: { issuer: string; audience: string; jwksUrl: string; env?: Env }, key?: JWTVerifyGetKey) {
-  if (new URL(config.issuer).protocol !== "https:" || new URL(config.jwksUrl).protocol !== "https:" || !config.audience) {
-    throw new Error("invalid_identity_configuration");
+  let valid = Boolean(config.audience);
+  try {
+    for (const value of [config.issuer, config.jwksUrl]) {
+      const url = new URL(value);
+      if (url.protocol !== "https:" || !url.hostname || url.username || url.password || url.search || url.hash) valid = false;
+    }
+  } catch {
+    valid = false;
   }
+  if (!valid) throw new Error("invalid_identity_configuration");
   const resolveKey = key ?? createRemoteJWKSet(new URL(config.jwksUrl));
   return async (request: Request, scope: ShipScope): Promise<StorePass> => {
     const bearer = request.headers.get("authorization")?.match(/^Bearer ([^\s]+)$/i)?.[1];

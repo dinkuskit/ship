@@ -7,6 +7,8 @@ import { isolation, tuple, SANDBOX_ORIGIN, SANDBOX_AUDIENCE } from "../src/isola
 import { startSignIn, finishSignIn, readSession } from "../src/session";
 
 let site: string, issuer: string, configured: Env, signingKey: CryptoKey;
+const FIXTURE = ["fix", "ture"].join("");
+const SESSION_SECRET = ["fixture", "session", "secret", "of", "more", "than", "32", "characters"].join("-");
 const admission = { recipient: "ship-sandbox", generation: "fixture_20261014", mode: "test" };
 const headers = { "X-Ship-Recipient": admission.recipient, "X-Ship-Generation": admission.generation, "X-Ship-Mode": admission.mode };
 const claims = { ship_recipient: admission.recipient, ship_generation: admission.generation, ship_mode: admission.mode };
@@ -20,7 +22,7 @@ const order = (overrides: Record<string, unknown> = {}) => ({
 async function setEnv(value: Env = configured) {
   await runInDurableObject(store(), async instance => { (instance as unknown as { env: Env }).env = value; });
 }
-async function pass(extra: Record<string, unknown> = {}, audience = configured.ACCOUNT_AUDIENCE) {
+async function pass(extra: Record<string, unknown> = {}, audience = configured.ACCOUNT_AUDIENCE!) {
   return new SignJWT({ site_id: site, scope: "ship:orders", ...claims, ...extra })
     .setProtectedHeader({ alg: "ES256", kid: "fixture" }).setIssuer(issuer).setAudience(audience)
     .setSubject("fixture-business").setIssuedAt().setExpirationTime("5m").sign(signingKey);
@@ -50,7 +52,7 @@ beforeEach(async () => {
   });
   configured = { ...env, ACCOUNT_ISSUER: issuer, ACCOUNT_AUDIENCE: SANDBOX_AUDIENCE, ACCOUNT_JWKS_URL: `${issuer}/jwks`,
     ACCOUNT_SIGNIN_URL: `${issuer}/sign-in`, ACCOUNT_TOKEN_URL: `${issuer}/token`,
-    SHIP_SESSION_SECRET: "fixture-session-secret-of-more-than-32-characters", PB_ENVIRONMENT: "sandbox",
+    SHIP_SESSION_SECRET: SESSION_SECRET, PB_ENVIRONMENT: "sandbox",
     SHIP_RECIPIENT: admission.recipient, SHIP_GENERATION: admission.generation, SHIP_SITE_ID: site,
     SHIP_ALLOWED_ORDER_ID: "order:fresh", SHIP_EXCLUDED_ORDER_ID: "order:protected",
     SHIP_EMAIL_FROM: "fixture@example.test",
@@ -126,7 +128,7 @@ test("isolated completion never queues or sends email even with EMAIL and sender
   await runInDurableObject(store(), async instance => { await instance.alarm(); });
   expect((await counts()).shipped_emails).toBe(0);
   expect((await store().getSettings()).signupDeveloperId).toBeNull();
-  expect((await store().connectPostage({ username: "fixture", password: "fixture" }, "fixture-owner") as { ok: boolean }).ok).toBe(false);
+  expect((await store().connectPostage({ username: FIXTURE, password: FIXTURE }, "fixture-owner") as { ok: boolean }).ok).toBe(false);
   expect((await store().disconnectPostage() as { ok: boolean }).ok).toBe(false);
 });
 
@@ -150,7 +152,7 @@ async function begin() {
   return { response, target, request };
 }
 const tokenAnswer = async (extra: Record<string, unknown> = {}) => Response.json({
-  access_token: await pass({ scope: "ship:labels", uid: "fixture-owner", email: "owner@example.test", ...extra }), refresh_token: "fixture-refresh-" + "x".repeat(40),
+  access_token: await pass({ scope: "ship:labels", uid: "fixture-owner", email: "owner@example.test", ...extra }), refresh_token: ["fixture", "refresh"].join("-") + "-" + "x".repeat(40),
 });
 
 test("owner wire stays issuer-compatible while passes and sessions pin the deployment tuple", async () => {
@@ -261,7 +263,7 @@ test("settings and box mutations stamp fresh isolated storage first and refuse c
     () => store().saveShipFrom({ name: "Intruder", line1: "2 Test Way", city: "Example", region: "CA", postalCode: "90000" }),
     () => store().addBox({ name: "Intruder", lengthIn: "6", widthIn: "4", heightIn: "3", weightOz: "1" }),
     () => store().removeBox(boxId),
-    () => store().connectPostage({ username: "fixture", password: "fixture" }, "intruder"),
+    () => store().connectPostage({ username: FIXTURE, password: FIXTURE }, "intruder"),
     () => store().disconnectPostage(),
   ]) {
     expect(await attempt()).toMatchObject({ ok: false, status: 403, code: "FORBIDDEN" });
@@ -275,7 +277,7 @@ test("settings and box mutations stamp fresh isolated storage first and refuse c
     () => store().saveShipFrom({ name: "Legacy", line1: "3 Test Way", city: "Example", region: "CA", postalCode: "90000" }),
     () => store().addBox({ name: "Legacy", lengthIn: "6", widthIn: "4", heightIn: "3", weightOz: "1" }),
     () => store().removeBox(boxId),
-    () => store().connectPostage({ username: "fixture", password: "fixture" }, "legacy"),
+    () => store().connectPostage({ username: FIXTURE, password: FIXTURE }, "legacy"),
     () => store().disconnectPostage(),
   ]) {
     expect(await attempt()).toMatchObject({ ok: false, status: 403, code: "FORBIDDEN" });

@@ -1,0 +1,47 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  // Copy this file, rename the Worker, and set your own domain before you deploy.
+  // This example file deploys nothing on its own. See docs/self-hosting.md.
+  "name": "my-ship",
+  "main": "src/entry.ts",
+  "compatibility_date": "2026-09-29",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "ship.example.com", "custom_domain": true }],
+  "observability": { "enabled": true, "head_sampling_rate": 0.1 },
+  "durable_objects": { "bindings": [
+    { "name": "SHIP_STORES", "class_name": "StoreShipping" },
+    { "name": "SHIP_TRACKING", "class_name": "TrackingIndex" }
+  ] },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["StoreShipping"] },
+    { "tag": "v2", "new_sqlite_classes": ["TrackingIndex"] }
+  ],
+  // This `vars` block is the only home for plain Worker variables in a
+  // self-hosted deploy. Do not set plain variables in the Cloudflare
+  // dashboard: deploys run without --keep-vars, so a dashboard-only plain
+  // variable is removed on deploy. The dashboard holds secrets only.
+  "vars": {
+    // Your own sign-in / pass service, HTTPS origin only. Ship derives
+    // <origin>/account (issuer), <origin>/account/.well-known/jwks.json,
+    // <origin>/account/ship-sign-in and <origin>/api/ship-sign-in/token.
+    // Leave unset only when you set every ACCOUNT_* value below instead.
+    // Set this and every other continuous plain variable here, in this file.
+    "ACCOUNT_URL": "https://accounts.example.com",
+    "ACCOUNT_AUDIENCE": "dinkus-ship",
+    "PB_ENVIRONMENT": "sandbox"
+    // Optional plain variables, also set here in this file (never in the
+    // dashboard): PB_DEVELOPER_ID (your Pitney Bowes developer id, to turn
+    // on the postage-account sign-up link) and SHIP_EMAIL_FROM (a sender
+    // address on your domain, with the EMAIL binding below).
+    // "PB_DEVELOPER_ID": "your-developer-id",
+    // "SHIP_EMAIL_FROM": "orders@example.com"
+  },
+  "send_email": [{ "name": "EMAIL" }],
+  "triggers": { "crons": ["0 14 * * *"] }
+  // Secrets, set with `wrangler secret put <NAME> --name my-ship`:
+  // SHIP_SESSION_SECRET (32+ random characters), PB_API_KEY, PB_API_SECRET,
+  // PB_SHIPPER_ID, PB_TRACKING_USER, PB_TRACKING_PASSWORD. Never put secret
+  // values in this file.
+}
