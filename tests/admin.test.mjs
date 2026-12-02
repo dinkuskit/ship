@@ -727,6 +727,28 @@ test("when print-link rejects with HTTP 409 LABEL_CANCELLED and the follow-up or
   assert.ok(!page.blocks.some(block => block.type === "form"), "must not offer a replacement buy form on a failed reload");
 });
 
+test("when print-link rejects with HTTP 503 CANCEL_UNCERTAIN but the refreshed order resolved back to bought, openOrder mints one print link so Print label appears immediately", async () => {
+  const bought = label({ status: "bought" });
+  let printAttempts = 0;
+  let orderReads = 0;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => {
+      orderReads += 1;
+      return Response.json({ order: order({ label: bought, labels: [bought] }), settings });
+    },
+    "POST /v1/admin/labels/label_1/print-link": () => printAttempts++ === 0
+      ? Response.json({ error: { code: "CANCEL_UNCERTAIN", message: "Cancellation unconfirmed." } }, { status: 503 })
+      : Response.json({ url: "https://ship.dinkuskit.com/print/recovered.sig", expiresAt: "2026-10-19T22:05:00.000Z" }),
+  } });
+
+  const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  assert.equal(orderReads, 2);
+  assert.equal(printAttempts, 2, "retries print-link once when the refreshed order resolved back to bought");
+  const actions = page.blocks.flatMap(block => block.type === "actions" ? block.elements : block.type === "section" && block.accessory ? [block.accessory] : []);
+  const print = actions.find(element => element.label === "Print label");
+  assert.deepEqual(print?.target, { kind: "external", url: "https://ship.dinkuskit.com/print/recovered.sig" });
+});
+
 test("cancelling a live label promises the USPS refund; a cancelled sandbox label never mentions one", async () => {
   const live = label({ labelId: "label_2", test: false, tracking: "9400100000000000000002" });
   const sandboxCancelled = label({ status: "cancelled", cancelledAt: "2026-10-19T22:30:00.000Z", refund: "INITIATED" });

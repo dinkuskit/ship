@@ -56,6 +56,8 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
   // Pitney Bowes found the shipment and the void window has passed: the label is still live.
   answer = () => Response.json({ errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }, { status: 400 });
   await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
+  answer = () => Response.json({ errors: [{ errorCode: "1070001" }] }, { status: 400 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
   answer = () => Response.json({ errors: [{ message: "Cancelshipment time limit has passed." }] }, { status: 400 });
   await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
   answer = () => Response.json({ errors: [{ message: "Void window has passed." }] }, { status: 400 });
@@ -81,12 +83,17 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     await expect(voidLabel(config, "shipment-1"), ambiguous).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
   }
 
-  // Uncertain primary message with supplementary additionalInfo (or even a code) must stay uncertain.
+  // Uncertain, negated, or disagreeing primary messages must NEVER be overridden by errorCode or additionalInfo.
   for (const mixed of [
     { message: "Cannot determine whether the shipment has already been cancelled", additionalInfo: "Refund already requested." },
     { message: "Cannot determine whether the shipment has already been cancelled", additionalInfo: "Shipment has already been cancelled." },
     { message: "Cannot determine whether the void window has passed", additionalInfo: "Void window has passed." },
     { errorCode: "1070003", message: "Cannot determine whether the shipment has already been cancelled" },
+    { errorCode: "1070003", message: "Cannot confirm cancellation.", additionalInfo: "Refund already requested." },
+    { errorCode: "1070003", message: "Unexpected carrier error." },
+    { errorCode: "1070001", message: "Void window has not passed" },
+    { errorCode: "1070001", message: "Unexpected carrier error." },
+    { errorCode: "9999999", message: "Shipment has already been cancelled." },
   ]) {
     answer = () => Response.json({ errors: [mixed] }, { status: 400 });
     await expect(voidLabel(config, "shipment-1"), JSON.stringify(mixed)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });

@@ -862,14 +862,19 @@ export class StoreShipping extends DurableObject<Env> {
       if (hasBoundEvent) {
         this.sql.exec("UPDATE label_events SET acked_at = ? WHERE acked_at IS NULL AND label_id = ?", now, labelId);
       } else {
-        // Pre-label_id rows only: retire matching unbound event if no other bought label shares the tuple.
+        // Pre-label_id rows only: retire at most ONE oldest unacked unbound event for the tuple
+        // so an independent pre-upgrade recordLabel event sharing the tuple is preserved.
         this.sql.exec(
           `UPDATE label_events SET acked_at = ?
-            WHERE acked_at IS NULL AND label_id IS NULL
-              AND order_id = ? AND version = ? AND tracking = ?
-              AND NOT EXISTS (
-                SELECT 1 FROM labels WHERE order_id = ? AND version = ? AND tracking = ? AND status = 'bought' AND label_id <> ?
-              )`,
+            WHERE event_id = (
+              SELECT event_id FROM label_events
+              WHERE acked_at IS NULL AND label_id IS NULL
+                AND order_id = ? AND version = ? AND tracking = ?
+                AND NOT EXISTS (
+                  SELECT 1 FROM labels WHERE order_id = ? AND version = ? AND tracking = ? AND status = 'bought' AND label_id <> ?
+                )
+              ORDER BY seq ASC LIMIT 1
+            )`,
           now, row.order_id, row.version, row.tracking, row.order_id, row.version, row.tracking, labelId);
       }
       if (!row.test) await this.queueTracking(labelId, row.tracking, "remove");
@@ -1177,8 +1182,16 @@ export class StoreShipping extends DurableObject<Env> {
       const rows = this.sql.exec<{ event_id: string; order_id: string; version: number; carrier: string; tracking: string }>(
         `SELECT event_id, order_id, version, carrier, tracking FROM label_events WHERE acked_at IS NULL
           AND (
-            (label_id IS NOT NULL AND NOT EXISTS (
+            (label_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM labels WHERE labels.label_id = label_events.label_id
+            ) AND NOT EXISTS (
               SELECT 1 FROM labels WHERE labels.label_id = label_events.label_id AND labels.status IN ('cancel_pending', 'cancelled')
+            ))
+            OR (label_id IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM labels WHERE labels.label_id = label_events.label_id
+            ) AND NOT EXISTS (
+              SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id AND labels.version = label_events.version
+                AND labels.tracking = label_events.tracking AND labels.status = 'cancel_pending'
             ))
             OR (label_id IS NULL AND NOT EXISTS (
               SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id AND labels.version = label_events.version

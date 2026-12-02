@@ -90,6 +90,22 @@ async function openOrder(hosted: Ship, orderId: string, extra: Partial<OrderView
               refreshError instanceof ShipError ? refreshError.message : "This label was cancelled, and Ship could not reload the order. Try again to see the latest labels.");
           }
         }
+        // If the refreshed order resolved back to a live bought label (e.g. carrier proved
+        // the label is still live), mint one print link so Print label appears immediately.
+        const refreshedLabel = order.label;
+        if (refreshedLabel?.status === "bought") {
+          try {
+            printUrl = (await hosted.printLink(refreshedLabel.labelId)).url;
+          } catch (retryError) {
+            if (retryError instanceof ShipError && retryError.code === "CANCEL_UNCERTAIN") {
+              order = {
+                ...order,
+                label: { ...refreshedLabel, status: "cancel_pending" },
+                labels: order.labels.map(item => item.labelId === refreshedLabel.labelId ? { ...item, status: "cancel_pending" } : item),
+              };
+            }
+          }
+        }
       }
     }
   }

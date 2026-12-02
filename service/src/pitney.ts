@@ -331,11 +331,16 @@ function normalizeCarrierText(text: string): string {
   return text.trim().replace(/[.!]+$/, "").replace(/\s+/g, " ");
 }
 
+function hasErrorCode(record: Record<string, unknown>): boolean {
+  const code = record.errorCode;
+  return code !== undefined && code !== null && code !== "";
+}
+
 /**
- * Any uncertainty/ambiguity wording anywhere in the carrier error payload disqualifies
+ * Any uncertainty or negation wording anywhere in the carrier error payload disqualifies
  * both confirmed-cancel and still-valid classification so the label stays cancel_pending.
  */
-const UNCERTAIN_CARRIER_TEXT = /\b(?:cannot\s+determine|unable\s+to|could\s+not\s+(?:determine|verify|confirm)|whether|unknown|uncertain|not\s+sure|may\s+have|might\s+have)\b/i;
+const UNCERTAIN_CARRIER_TEXT = /\b(?:cannot\s+(?:determine|confirm|verify)|unable\s+to|could\s+not\s+(?:determine|verify|confirm)|not\s+(?:confirmed|passed|voided|cancell?ed|been)|unconfirmed|has\s+not|whether|unknown|uncertain|not\s+sure|may\s+have|might\s+have)\b/i;
 
 function payloadHasUncertainty(records: Record<string, unknown>[]): boolean {
   return records.some(record => pitneyAllWords(record).some(text => UNCERTAIN_CARRIER_TEXT.test(text)));
@@ -360,11 +365,14 @@ const STILL_VALID_TEXT = /^(?:(?:the\s+|this\s+)?(?:cancel\s*shipment|void(?:\s+
 function alreadyCancelled(body: unknown): boolean {
   const records = pitneyErrors(body);
   if (records.length === 0 || payloadHasUncertainty(records)) return false;
-  return records.some(record => {
+  return records.every(record => {
     const code = pitneyCode(record);
-    if (code !== null && ALREADY_CANCELLED_CODES.has(code)) return true;
     const words = pitneyPrimaryWords(record);
-    return words.length > 0 && words.every(text => ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text)));
+    const textMatches = words.length > 0 && words.every(text => ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text)));
+    if (code !== null && ALREADY_CANCELLED_CODES.has(code)) {
+      return words.length === 0 || textMatches;
+    }
+    return !hasErrorCode(record) && textMatches;
   });
 }
 
@@ -377,10 +385,14 @@ function alreadyCancelled(body: unknown): boolean {
 function labelStillValid(body: unknown): boolean {
   const records = pitneyErrors(body);
   if (records.length === 0 || payloadHasUncertainty(records)) return false;
-  return records.some(record => {
-    if (pitneyCode(record) === STILL_VALID_CODE) return true;
+  return records.every(record => {
+    const code = pitneyCode(record);
     const words = pitneyPrimaryWords(record);
-    return words.length > 0 && words.every(text => STILL_VALID_TEXT.test(normalizeCarrierText(text)));
+    const textMatches = words.length > 0 && words.every(text => STILL_VALID_TEXT.test(normalizeCarrierText(text)));
+    if (code === STILL_VALID_CODE) {
+      return words.length === 0 || textMatches;
+    }
+    return !hasErrorCode(record) && textMatches;
   });
 }
 
