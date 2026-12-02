@@ -185,8 +185,8 @@ test("labels stored before the PDF-retry change still list, print, cancel and re
   expect(cachedPdfResponse.headers.get("content-type")).toBe("application/pdf");
   expect(await cachedPdfResponse.text()).toBe(CACHED_PDF);
   expect(pdfGets).toBe(0);
-  // A cancelled pre-change label never downloads its link again.
-  expect(await shipStore().labelPdf(cancelled.labelId)).toBe("not_ready");
+  // A cancelled pre-change label never downloads its link again or serves a PDF.
+  expect(await shipStore().labelPdf(cancelled.labelId)).toBe("cancelled");
   expect(pdfGets).toBe(0);
   // The uncached pre-change label retries through the upgraded path: a failed
   // Print queues background work, and the alarm then downloads and caches it.
@@ -208,14 +208,7 @@ test("labels stored before the PDF-retry change still list, print, cancel and re
   // The retry tick with nothing due is a no-op and issues no fetch.
   await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
   expect(pdfGets).toBe(2);
-  // Cancel still voids a pre-change bought label.
-  const cancelledStored = await call("POST", `/v1/admin/labels/${cached.labelId}/cancel`);
-  expect(cancelledStored.status).toBe(200);
-  expect(cancelledStored.json.labelId).toBe(cached.labelId);
-  expect(pbCalls.some(c => c.method === "DELETE" && c.path === `/shippingservices/v1/shipments/${cached.shipmentId}`)).toBe(true);
-  const afterCancel = await call("GET", `/v1/admin/orders/${encodeURIComponent(cached.orderId)}`);
-  expect(afterCancel.status).toBe(200);
-  // A kept copy prints at every age; ageing the clock past 24 hours proves it.
+  // A kept copy of a live label prints at every age; ageing the clock past 24 hours proves it.
   const realNow = Date.now;
   Date.now = () => realNow() + 25 * 3_600_000;
   try {
@@ -229,4 +222,14 @@ test("labels stored before the PDF-retry change still list, print, cancel and re
   } finally {
     Date.now = realNow;
   }
+  // Cancel still voids a pre-change bought label, and once cancelled its PDF is never served.
+  const cancelledStored = await call("POST", `/v1/admin/labels/${cached.labelId}/cancel`);
+  expect(cancelledStored.status).toBe(200);
+  expect(cancelledStored.json.labelId).toBe(cached.labelId);
+  expect(pbCalls.some(c => c.method === "DELETE" && c.path === `/shippingservices/v1/shipments/${cached.shipmentId}`)).toBe(true);
+  const afterCancel = await call("GET", `/v1/admin/orders/${encodeURIComponent(cached.orderId)}`);
+  expect(afterCancel.status).toBe(200);
+  expect(await shipStore().labelPdf(cached.labelId)).toBe("cancelled");
+  expect((await call("POST", `/v1/admin/labels/${cached.labelId}/print-link`)).status).toBe(409);
+  expect(pdfGets).toBe(2);
 });

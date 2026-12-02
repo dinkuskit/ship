@@ -154,7 +154,10 @@ function createV031Schema(sql: SqlStorage): void {
 const V031_LABEL_COLUMNS = ["label_id", "order_id", "version", "test", "service", "box", "weight_oz", "carrier", "tracking", "pdf", "status", "created_by", "created_at", "cancelled_at", "price_cents", "shipment_id", "pdf_url", "refund", "delivery_state", "delivery_at", "delivery_note"];
 // ALTER TABLE appends, so the upgrade's new column lands after the earlier revision's columns.
 const CURRENT_LABEL_COLUMNS = [...V031_LABEL_COLUMNS, "pdf_expires_at"];
-const PURCHASE_COLUMNS = ["transaction_id", "order_id", "version", "service", "box", "weight_oz", "state", "created_by", "created_at", "test"];
+const V031_PURCHASE_COLUMNS = ["transaction_id", "order_id", "version", "service", "box", "weight_oz", "state", "created_by", "created_at", "test"];
+const CURRENT_PURCHASE_COLUMNS = [...V031_PURCHASE_COLUMNS, "retry_id", "retry_version", "retry_ship_from", "shipper_id", "carrier_origin"];
+const V031_LABEL_EVENT_COLUMNS = ["seq", "event_id", "order_id", "version", "carrier", "tracking", "created_at", "acked_at"];
+const CURRENT_LABEL_EVENT_COLUMNS = [...V031_LABEL_EVENT_COLUMNS, "label_id", "retired", "polled_at", "held"];
 
 const tableInfo = (sql: SqlStorage, table: string) =>
   sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}') ORDER BY cid`).toArray().map(row => row.name);
@@ -204,12 +207,19 @@ test("current initialization runs against v0.3.1 storage with settings and label
   // made and rebuild exactly what the earlier revision wrote.
   await runInDurableObject(store, async (_, state) => {
     const sql = state.storage.sql;
-    for (const table of ["labels", "purchases", "orders", "label_events", "store_meta", "boxes", "shipped_emails", "tracking_work", "label_pdf_work", "sessions"]) {
+    for (const table of [
+      "labels", "purchases", "orders", "label_events", "store_meta", "boxes",
+      "shipped_emails", "tracking_work", "label_pdf_work", "sessions",
+      "bound_label_events", "unbound_acked_events", "pending_unbound_events",
+      "retired_unbound_events", "track_labels", "track_cancelled_spans",
+      "ver_cancelled_spans", "order_event_index",
+    ]) {
       sql.exec(`DROP TABLE IF EXISTS ${table}`);
     }
     createV031Schema(sql);
     expect(tableInfo(sql, "labels")).toEqual(V031_LABEL_COLUMNS);
-    expect(tableInfo(sql, "purchases")).toEqual(PURCHASE_COLUMNS);
+    expect(tableInfo(sql, "purchases")).toEqual(V031_PURCHASE_COLUMNS);
+    expect(tableInfo(sql, "label_events")).toEqual(V031_LABEL_EVENT_COLUMNS);
     expect(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'label_pdf_work'").one().n).toBe(0);
     seedV031Storage(sql, labels, now);
   });
@@ -233,16 +243,19 @@ test("current initialization runs against v0.3.1 storage with settings and label
   });
 
   // The upgrade itself: this revision's real initializer, run twice, on the
-  // earlier storage. It must add only the two new pieces and change no row.
+  // earlier storage. It must add only the new schema pieces and change no row.
   await runInDurableObject(store, async (_, state) => {
     const sql = state.storage.sql;
     initializeStoreSchema(sql);
     expect(tableInfo(sql, "labels")).toEqual(CURRENT_LABEL_COLUMNS);
-    expect(tableInfo(sql, "purchases")).toEqual(PURCHASE_COLUMNS);
+    expect(tableInfo(sql, "purchases")).toEqual(CURRENT_PURCHASE_COLUMNS);
+    expect(tableInfo(sql, "label_events")).toEqual(CURRENT_LABEL_EVENT_COLUMNS);
     expect(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'label_pdf_work'").one().n).toBe(1);
     expect(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM labels WHERE pdf_expires_at IS NOT NULL").one().n).toBe(0);
     initializeStoreSchema(sql);
     expect(tableInfo(sql, "labels")).toEqual(CURRENT_LABEL_COLUMNS);
+    expect(tableInfo(sql, "purchases")).toEqual(CURRENT_PURCHASE_COLUMNS);
+    expect(tableInfo(sql, "label_events")).toEqual(CURRENT_LABEL_EVENT_COLUMNS);
   });
 
   // Every seeded row survived: same label bytes, same settings rows, same
