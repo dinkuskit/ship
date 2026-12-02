@@ -524,16 +524,15 @@ export async function voidLabel(config: PbConfig, shipmentId: string): Promise<s
     throw new PitneyError("refused", refusalText(answer), null, stillValid && !cancelled);
   }
   if (response.ok) {
-    const status = answer?.status;
-    const topStatusValid = typeof status === "string" && CANCELLED_STATUSES.has(status);
     const rootCancelStatus = answer && typeof answer === "object" && !Array.isArray(answer)
       ? readCancelStatus(answer, response.status)
       : "conflict";
+    const topAffirmative = rootCancelStatus === "cancelled";
     const hasErrors = hasErrorPayload(answer);
     if (rootCancelStatus !== "conflict") {
-      if (rootCancelStatus === "cancelled" && !hasErrors) return confirmedRefundStatus(answer);
+      if (topAffirmative && !hasErrors) return confirmedRefundStatus(answer);
       if (hasErrors) {
-        const cancelled = alreadyCancelled(answer, response.status, topStatusValid);
+        const cancelled = alreadyCancelled(answer, response.status, topAffirmative);
         const stillValid = labelStillValid(answer, response.status);
         if (cancelled && !stillValid) return confirmedRefundStatus(answer);
         if (stillValid && !cancelled) throw new PitneyError("refused", refusalText(answer), null, true);
