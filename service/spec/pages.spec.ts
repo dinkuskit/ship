@@ -150,4 +150,14 @@ test("a completed order rejects sole post-completion buys and prefers Commerce's
   const ambiguousList = ordersPage("site:one", "owner@example.test", [bothObserved]);
   expect(ambiguousList).toContain("Completed");
   expect(ambiguousList).not.toContain("Label bought");
+
+  // Cancelled A + bought B both predate completed.at, but B was first polled AFTER completed.at -> fail closed (Completed, not Label bought).
+  const postCompletionPoll: OrderSummary = {
+    ...summary,
+    labels: [cancelledCompleted, preCompletionReuse],
+    labelDeliveredAt: { "label:reuse": "2026-11-11T00:05:00Z" },
+  };
+  const postPollList = ordersPage("site:one", "owner@example.test", [postCompletionPoll]);
+  expect(postPollList).toContain("Completed");
+  expect(postPollList).not.toContain("Label bought");
 });

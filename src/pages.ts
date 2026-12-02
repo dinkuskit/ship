@@ -80,7 +80,7 @@ function deliveryText(delivery: Delivery, withNote = false): string {
 }
 
 function status(order: ShipOrder | ShipOrderRow): string {
-  const labelStatus = "labelStatus" in order ? order.labelStatus : order.label ? order.label.status : order.labels.some(label => label.status === "cancelled") ? "cancelled" : null;
+  const labelStatus = "labelStatus" in order ? order.labelStatus : order.label ? order.label.status : order.labels.at(-1)?.status === "cancelled" ? "cancelled" : null;
   const delivery = "labelStatus" in order ? order.delivery : order.label?.delivery;
   if (labelStatus === "cancel_pending") return "Cancellation unconfirmed";
   if (labelStatus === "bought" && delivery) return deliveryText(delivery);

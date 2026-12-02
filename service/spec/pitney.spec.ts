@@ -132,6 +132,19 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     await expect(voidLabel(config, "shipment-1"), JSON.stringify(malformed)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
   }
 
+  // Root-level contradictory or malformed fields alongside errors[] on a 400 must also fail closed.
+  for (const rootMixed of [
+    { errors: [{ errorCode: "1070001" }], additionalInfo: ["Shipment has already been cancelled."] },
+    { errors: [{ errorCode: "1070001" }], additionalInfo: "Shipment has already been cancelled." },
+    { errors: [{ errorCode: "1070001" }], error: "Shipment has already been cancelled." },
+    { errors: [{ errorCode: "1070001" }], errorCode: "1070003" },
+    { errors: [{ errorCode: "1070003" }], additionalInfo: ["Shipment is still active."] },
+    { errors: [{ errorCode: "1070003" }], message: "Shipment is still active." },
+  ]) {
+    answer = () => Response.json(rootMixed, { status: 400 });
+    await expect(voidLabel(config, "shipment-1"), JSON.stringify(rootMixed)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+  }
+
   // The cancel was sent but no confirmed answer came back: Pitney Bowes may have voided it.
   for (const lost of [
     () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 }),

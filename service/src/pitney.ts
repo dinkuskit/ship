@@ -303,9 +303,30 @@ const ALREADY_CANCELLED_CODES = new Set(["1070003", "1070026", "1090011"]);
 const STILL_VALID_CODE = "1070001";
 
 const KNOWN_ERROR_FIELDS = ["message", "errorDescription", "additionalInfo", "moreInformation", "errorCode"] as const;
+const ROOT_ERROR_FIELDS = [...KNOWN_ERROR_FIELDS, "error"] as const;
+
+function validateErrorRecord(record: Record<string, unknown>): boolean {
+  for (const field of KNOWN_ERROR_FIELDS) {
+    const value = record[field];
+    if (value !== undefined && value !== null && typeof value !== "string") return false;
+  }
+  if ("error" in record && record.error !== undefined && record.error !== null) return false;
+  return true;
+}
+
+function hasAnyRootErrorField(record: Record<string, unknown>): boolean {
+  return ROOT_ERROR_FIELDS.some(field => {
+    const value = record[field];
+    if (value === undefined || value === null) return false;
+    if (typeof value === "string" && value.trim().length === 0) return false;
+    return true;
+  });
+}
 
 function pitneyErrors(body: unknown): Record<string, unknown>[] | null {
-  const errors = (body as { errors?: unknown } | undefined)?.errors;
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return [];
+  const root = body as Record<string, unknown>;
+  const errors = root.errors;
   if (errors === undefined) return [];
   if (!Array.isArray(errors)) return null;
   const items: unknown[] = errors;
@@ -315,14 +336,15 @@ function pitneyErrors(body: unknown): Record<string, unknown>[] | null {
       parsed.push({ message: error });
     } else if (typeof error === "object" && error !== null && !Array.isArray(error)) {
       const record = error as Record<string, unknown>;
-      for (const field of KNOWN_ERROR_FIELDS) {
-        const value = record[field];
-        if (value !== undefined && value !== null && typeof value !== "string") return null;
-      }
+      if (!validateErrorRecord(record)) return null;
       parsed.push(record);
     } else {
       return null;
     }
+  }
+  if (hasAnyRootErrorField(root)) {
+    if (!validateErrorRecord(root)) return null;
+    parsed.push(root);
   }
   return parsed;
 }

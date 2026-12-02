@@ -176,11 +176,16 @@ const PURCHASE_COLUMNS = { test: "INTEGER NOT NULL DEFAULT 0" } as const;
 /** Columns label_events gained to bind each Commerce event to its exact label row and track Commerce polls/acks vs cancel retirement. */
 const LABEL_EVENT_COLUMNS = { label_id: "TEXT", retired: "INTEGER NOT NULL DEFAULT 0", polled_at: "TEXT" } as const;
 
-function addColumns(sql: SqlStorage, table: "labels" | "purchases" | "label_events", columns: Record<string, string>): void {
+function addColumns(sql: SqlStorage, table: "labels" | "purchases" | "label_events", columns: Record<string, string>): Set<string> {
   const present = new Set(sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().map(row => row.name));
+  const added = new Set<string>();
   for (const [column, type] of Object.entries(columns)) {
-    if (!present.has(column)) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    if (!present.has(column)) {
+      sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+      added.add(column);
+    }
   }
+  return added;
 }
 
 export function addLabelColumns(sql: SqlStorage): void {
@@ -192,7 +197,20 @@ export function addPurchaseColumns(sql: SqlStorage): void {
 }
 
 export function addLabelEventColumns(sql: SqlStorage): void {
-  addColumns(sql, "label_events", LABEL_EVENT_COLUMNS);
+  const added = addColumns(sql, "label_events", LABEL_EVENT_COLUMNS);
+  if (added.has("retired")) {
+    const hasLabels = sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'labels'").toArray().length > 0;
+    if (hasLabels) {
+      // One-shot upgrade backfill when the retired column is first added: mark already-bound
+      // legacy cancel-retired events (acked_at = cancelled_at without polled_at) as retired = 1.
+      sql.exec(`UPDATE label_events SET retired = 1
+        WHERE retired = 0 AND polled_at IS NULL AND acked_at IS NOT NULL AND label_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM labels l
+            WHERE l.label_id = label_events.label_id AND l.status = 'cancelled' AND l.cancelled_at = label_events.acked_at
+          )`);
+    }
+  }
 }
 
 /**
@@ -247,6 +265,7 @@ export class StoreShipping extends DurableObject<Env> {
     addLabelEventColumns(this.sql);
     this.sql.exec("CREATE INDEX IF NOT EXISTS label_events_waiting ON label_events (acked_at, seq)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS label_events_label_id ON label_events (label_id)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS label_events_order_id ON label_events (order_id)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS boxes (
       box_id TEXT PRIMARY KEY, name TEXT NOT NULL, length_in REAL NOT NULL, width_in REAL NOT NULL,
@@ -271,14 +290,6 @@ export class StoreShipping extends DurableObject<Env> {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS sessions (
       session_id TEXT PRIMARY KEY, uid TEXT NOT NULL, email TEXT NOT NULL, refresh_token TEXT NOT NULL,
       checked_at INTEGER NOT NULL, refreshing_until INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`);
-    // One-shot upgrade backfill: mark already-bound legacy cancel-retired events
-    // (acked_at = cancelled_at without polled_at/retired) as retired = 1.
-    this.sql.exec(`UPDATE label_events SET retired = 1
-      WHERE retired = 0 AND polled_at IS NULL AND acked_at IS NOT NULL AND label_id IS NOT NULL
-        AND EXISTS (
-          SELECT 1 FROM labels l
-          WHERE l.label_id = label_events.label_id AND l.status = 'cancelled' AND l.cancelled_at = label_events.acked_at
-        )`);
   }
 
   private checkIsolation(): void {
@@ -1211,8 +1222,8 @@ export class StoreShipping extends DurableObject<Env> {
       assertTuple(this.env, admission);
       this.checkIsolation();
       await this.wakeForEmails();
-      const rows = this.sql.exec<{ event_id: string; order_id: string; version: number; carrier: string; tracking: string }>(
-        `SELECT event_id, order_id, version, carrier, tracking FROM label_events WHERE acked_at IS NULL
+      const rows = this.sql.exec<{ event_id: string; order_id: string; version: number; carrier: string; tracking: string; polled_at: string | null }>(
+        `SELECT event_id, order_id, version, carrier, tracking, polled_at FROM label_events WHERE acked_at IS NULL
           AND (
             (label_id IS NOT NULL AND EXISTS (
               SELECT 1 FROM labels WHERE labels.label_id = label_events.label_id AND labels.status = 'bought'
@@ -1232,10 +1243,11 @@ export class StoreShipping extends DurableObject<Env> {
       if (isolation(this.env)) for (const row of rows) {
         if (!await this.getOrder(row.order_id)) throw new ServiceError(403, "FORBIDDEN", "label order is not admitted");
       }
-      if (rows.length > 0) {
+      const unpolled = rows.filter(row => row.polled_at === null);
+      if (unpolled.length > 0) {
         const polledAt = new Date().toISOString();
-        for (const row of rows) {
-          this.sql.exec("UPDATE label_events SET polled_at = COALESCE(polled_at, ?) WHERE event_id = ?", polledAt, row.event_id);
+        for (const row of unpolled) {
+          this.sql.exec("UPDATE label_events SET polled_at = ? WHERE event_id = ? AND polled_at IS NULL", polledAt, row.event_id);
         }
       }
       return ok(rows.map(row => ({ eventId: row.event_id, orderId: row.order_id, version: row.version, carrier: row.carrier, tracking: row.tracking, ...tuple(this.env) })));

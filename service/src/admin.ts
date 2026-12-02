@@ -85,22 +85,19 @@ function orderLabel(summary: OrderSummary): Label | null {
     const completedMs = Date.parse(order.completed.at);
     const atOrBefore = labelsAtOrBefore(matching, order.completed.at);
     if (atOrBefore.length === 0) return null;
-    if (labelDeliveredAt) {
-      const delivered = atOrBefore.filter(label => Boolean(labelDeliveredAt[label.labelId]));
-      if (delivered.length > 0) {
-        const deliveredBefore = Number.isFinite(completedMs)
-          ? delivered.filter(label => {
-              const delMs = Date.parse(labelDeliveredAt[label.labelId]!);
-              return !Number.isFinite(delMs) || delMs <= completedMs;
-            })
-          : delivered;
-        const observed = deliveredBefore.length > 0 ? deliveredBefore : delivered;
-        if (observed.length !== 1) return null;
-        return observed[0]!.status !== "cancelled" ? observed[0]! : null;
-      }
+    if (atOrBefore.length === 1) {
+      return atOrBefore[0]!.status !== "cancelled" ? atOrBefore[0]! : null;
     }
-    if (atOrBefore.length !== 1) return null;
-    return atOrBefore[0]!.status !== "cancelled" ? atOrBefore[0]! : null;
+    if (!labelDeliveredAt) return null;
+    const deliveredBefore = atOrBefore.filter(label => {
+      const delivered = labelDeliveredAt[label.labelId];
+      if (!delivered) return false;
+      if (!Number.isFinite(completedMs)) return true;
+      const delMs = Date.parse(delivered);
+      return !Number.isFinite(delMs) || delMs <= completedMs;
+    });
+    if (deliveredBefore.length !== 1) return null;
+    return deliveredBefore[0]!.status !== "cancelled" ? deliveredBefore[0]! : null;
   }
   const unresolved = labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
   if (order.status === "completed") {
@@ -139,7 +136,7 @@ function adminOrderRow(summary: OrderSummary): AdminOrderRow {
     orderId: full.orderId, number: full.number, version: full.version, status: full.status, test: full.test, shipTo: full.shipTo, addressProblem: full.addressProblem,
     items: shown.length === 0 ? "No items" : `${shown.join(", ")}${more > 0 ? `, +${more} more` : ""}`,
     itemCount: full.lines.length,
-    labelStatus: full.label?.status === "cancel_pending" ? "cancel_pending" : full.label ? "bought" : full.labels.some(label => label.status === "cancelled") ? "cancelled" : null,
+    labelStatus: full.label?.status === "cancel_pending" ? "cancel_pending" : full.label ? "bought" : full.labels.at(-1)?.status === "cancelled" ? "cancelled" : null,
     delivery: full.label?.status === "bought" ? full.label.delivery : null,
   };
 }

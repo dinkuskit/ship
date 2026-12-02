@@ -88,23 +88,20 @@ function liveLabel(summary: OrderSummary): Label | undefined {
     const completedMs = Date.parse(summary.order.completed.at);
     const atOrBefore = labelsAtOrBefore(matching, summary.order.completed.at);
     if (atOrBefore.length === 0) return undefined;
-    const deliveredAt = summary.labelDeliveredAt;
-    if (deliveredAt) {
-      const delivered = atOrBefore.filter(label => Boolean(deliveredAt[label.labelId]));
-      if (delivered.length > 0) {
-        const deliveredBefore = Number.isFinite(completedMs)
-          ? delivered.filter(label => {
-              const delMs = Date.parse(deliveredAt[label.labelId]!);
-              return !Number.isFinite(delMs) || delMs <= completedMs;
-            })
-          : delivered;
-        const observed = deliveredBefore.length > 0 ? deliveredBefore : delivered;
-        if (observed.length !== 1) return undefined;
-        return observed[0]!.status !== "cancelled" ? observed[0]! : undefined;
-      }
+    if (atOrBefore.length === 1) {
+      return atOrBefore[0]!.status !== "cancelled" ? atOrBefore[0]! : undefined;
     }
-    if (atOrBefore.length !== 1) return undefined;
-    return atOrBefore[0]!.status !== "cancelled" ? atOrBefore[0]! : undefined;
+    const deliveredAt = summary.labelDeliveredAt;
+    if (!deliveredAt) return undefined;
+    const deliveredBefore = atOrBefore.filter(label => {
+      const delivered = deliveredAt[label.labelId];
+      if (!delivered) return false;
+      if (!Number.isFinite(completedMs)) return true;
+      const delMs = Date.parse(delivered);
+      return !Number.isFinite(delMs) || delMs <= completedMs;
+    });
+    if (deliveredBefore.length !== 1) return undefined;
+    return deliveredBefore[0]!.status !== "cancelled" ? deliveredBefore[0]! : undefined;
   }
   const unresolved = summary.labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
   if (summary.order.status === "completed") {
