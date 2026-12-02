@@ -364,9 +364,10 @@ export class StoreShipping extends DurableObject<Env> {
       VALUES (
         NEW.order_id, ${normNewCarrier}, ${normNewTracking},
         COALESCE(
-          (SELECT start_at FROM track_cancelled_spans
+          (SELECT CASE WHEN end_at IS NULL OR end_at >= NEW.created_at THEN start_at ELSE NEW.created_at END
+            FROM track_cancelled_spans
             WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
-              AND start_at <= NEW.created_at AND (end_at IS NULL OR end_at >= NEW.created_at)
+              AND start_at <= NEW.created_at
             ORDER BY start_at DESC LIMIT 1),
           NEW.created_at
         ),
@@ -409,9 +410,10 @@ export class StoreShipping extends DurableObject<Env> {
       VALUES (
         NEW.order_id, ${normNewCarrier}, ${normNewTracking}, NEW.version,
         COALESCE(
-          (SELECT start_at FROM ver_cancelled_spans
+          (SELECT CASE WHEN end_at IS NULL OR end_at >= NEW.created_at THEN start_at ELSE NEW.created_at END
+            FROM ver_cancelled_spans
             WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-              AND start_at <= NEW.created_at AND (end_at IS NULL OR end_at >= NEW.created_at)
+              AND start_at <= NEW.created_at
             ORDER BY start_at DESC LIMIT 1),
           NEW.created_at
         ),
@@ -617,7 +619,7 @@ export class StoreShipping extends DurableObject<Env> {
     // Capture a fixed O(1) upgrade watermark (PK rightmost-leaf MAX) BEFORE any post-upgrade
     // purchase fires triggers, so post-upgrade writes can neither skip historical rows nor stall
     // backfill indefinitely. Empty stores write nothing to store_meta (preserving isolation startup).
-    if (this.meta("sidecars_v") === SIDECARS_VERSION) {
+    if (this.isSidecarsDone(this.meta("sidecars_v"))) {
       this.sidecarsVerified = true;
       this.sidecarsVersionPersisted = true;
     } else if (this.meta("sidecar_targets") === null) {
@@ -635,20 +637,42 @@ export class StoreShipping extends DurableObject<Env> {
     }
   }
 
-  /** Records `sidecars_v = "1"` once on brand-new stores after their first admitted write. */
+  private sidecarsDoneValue(): string {
+    const iso = isolation(this.env);
+    return iso ? `${SIDECARS_VERSION}:iso:${iso.allowedOrderId}` : SIDECARS_VERSION;
+  }
+
+  private backfillDoneValue(): string {
+    const iso = isolation(this.env);
+    return iso ? `${BACKFILL_VERSION}:iso:${iso.allowedOrderId}` : BACKFILL_VERSION;
+  }
+
+  private isSidecarsDone(value: string | null): boolean {
+    if (value === SIDECARS_VERSION) return true;
+    const iso = isolation(this.env);
+    return Boolean(iso && value === `${SIDECARS_VERSION}:iso:${iso.allowedOrderId}`);
+  }
+
+  private isBackfillDone(value: string | null): boolean {
+    if (value === BACKFILL_VERSION) return true;
+    const iso = isolation(this.env);
+    return Boolean(iso && value === `${BACKFILL_VERSION}:iso:${iso.allowedOrderId}`);
+  }
+
+  /** Records `sidecars_v` once on brand-new stores after their first admitted write. */
   private persistSidecarsReady(): void {
     if (this.sidecarsVersionPersisted || !this.sidecarsVerified) return;
-    this.setMeta("sidecars_v", SIDECARS_VERSION);
+    this.setMeta("sidecars_v", this.sidecarsDoneValue());
     this.sidecarsVersionPersisted = true;
   }
 
   /**
-   * True when the sidecar tables contain every pre-upgrade row up to the fixed upgrade watermark.
-   * Always O(1) — never infers completion from non-emptiness (a post-upgrade purchase cannot skip history).
+   * True when the sidecar tables contain every admitted pre-upgrade row up to the fixed upgrade
+   * watermark. Always O(1) — never infers completion from non-emptiness.
    */
   private sidecarsReady(): boolean {
     if (this.sidecarsVerified) return true;
-    if (this.meta("sidecars_v") === SIDECARS_VERSION) {
+    if (this.isSidecarsDone(this.meta("sidecars_v"))) {
       this.sidecarsVerified = true;
       this.sidecarsVersionPersisted = true;
       return true;
@@ -742,22 +766,21 @@ export class StoreShipping extends DurableObject<Env> {
       }
       if (left && left.start_at === ms && left.end_at === me) return;
       if (withVersion) {
-        this.sql.exec(
+        const r = this.sql.exec(
           "INSERT OR REPLACE INTO ver_cancelled_spans (order_id, carrier, tracking, version, start_at, end_at) VALUES (?, ?, ?, ?, ?, ?)",
           orderId, normCarrier, normTracking, version, ms, me);
+        writes += Math.max(1, r.rowsWritten);
       } else {
-        this.sql.exec(
+        const r = this.sql.exec(
           "INSERT OR REPLACE INTO track_cancelled_spans (order_id, carrier, tracking, start_at, end_at) VALUES (?, ?, ?, ?, ?)",
           orderId, normCarrier, normTracking, ms, me);
+        writes += Math.max(1, r.rowsWritten);
       }
-      writes++;
       if (me === null || (right && right.start_at > ms)) {
-        if (me === null) {
-          this.sql.exec(`DELETE FROM ${tbl} WHERE ${keyCols} AND start_at > ?`, ...keyArgs, ms);
-        } else {
-          this.sql.exec(`DELETE FROM ${tbl} WHERE ${keyCols} AND start_at > ? AND start_at <= ?`, ...keyArgs, ms, me);
-        }
-        writes++;
+        const d = me === null
+          ? this.sql.exec(`DELETE FROM ${tbl} WHERE ${keyCols} AND start_at > ?`, ...keyArgs, ms)
+          : this.sql.exec(`DELETE FROM ${tbl} WHERE ${keyCols} AND start_at > ? AND start_at <= ?`, ...keyArgs, ms, me);
+        writes += Math.max(1, d.rowsWritten);
       }
     };
     mergeInto(false);
@@ -766,10 +789,11 @@ export class StoreShipping extends DurableObject<Env> {
   }
 
   /**
-   * Incrementally populates sidecar tables for pre-upgrade rows strictly up to the fixed upgrade
-   * watermark (`rowid <= target.labelRowid`, `seq <= target.eventSeq`) under a strict total SQL
-   * write budget (`<= writeBudget`, including cursor/version `store_meta` writes), checking
-   * per-order isolation admission BEFORE writing any sidecar row.
+   * Incrementally populates sidecar tables for admitted pre-upgrade rows strictly up to the fixed
+   * upgrade watermark (`rowid <= target.labelRowid`, `seq <= target.eventSeq`) under a strict total
+   * trigger-expanded SQL row-write budget (`<= writeBudget`, including cursor/version `store_meta`
+   * writes). In an isolated store, unadmitted rows are skipped without copying them into sidecars
+   * while advancing the cursor so admitted legacy purchases are never permanently deferred.
    */
   private backfillSidecarsChunk(writeBudget = BACKFILL_CHUNK_ROWS, readBudget = BACKFILL_CHUNK_ROWS): { hasMore: boolean; writes: number; rowsRead: number } {
     if (this.sidecarsReady()) {
@@ -782,16 +806,16 @@ export class StoreShipping extends DurableObject<Env> {
       const expected = JSON.stringify({ recipient: iso.recipient, generation: iso.generation, site: iso.site });
       if (this.meta("isolation_tuple") !== expected) return { hasMore: false, writes: 0, rowsRead: 0 };
     }
-    const dataBudget = Math.max(1, writeBudget - 2);
+    // Reserve 4 SQLite rowsWritten for cursor/completion store_meta writes (table + PK index).
+    const dataBudget = Math.max(1, writeBudget - 4);
     let writes = 0;
     let rowsRead = 0;
     const targets = this.sidecarTargets();
-    if (targets.wroteMeta) writes++;
+    if (targets.wroteMeta) writes += 2;
     let rawCursor = this.meta("sidecar_backfill_cursor");
     let phase: "L" | "E" = rawCursor?.startsWith("E:") ? "E" : "L";
     let pos = rawCursor ? Number(rawCursor.slice(2)) : 0;
     if (!Number.isInteger(pos) || pos < 0) pos = 0;
-    let skippedUnadmitted = false;
 
     if (phase === "L") {
       if (targets.labelRowid > pos) {
@@ -809,33 +833,33 @@ export class StoreShipping extends DurableObject<Env> {
         let stoppedEarly = false;
         for (const l of chunk) {
           if (iso) {
-            try { if (!this.readOrder(l.order_id)) { skippedUnadmitted = true; break; } } catch { skippedUnadmitted = true; break; }
+            let admitted = false;
+            try { admitted = this.readOrder(l.order_id) !== null; } catch { admitted = false; }
+            if (!admitted) {
+              lastRowid = l.rowid;
+              rowsRead++;
+              continue;
+            }
           }
           const isCancelledSpan = l.status === "cancelled" && (l.cancelled_at === null || l.cancelled_at >= l.created_at);
-          const neededWrites = isCancelledSpan ? 5 : 1;
+          // track_labels has 3 secondary indexes (4 rowsWritten) + up to 4 rowsWritten for cancelled spans.
+          const neededWrites = isCancelledSpan ? 8 : 4;
           if (writes > 0 && writes + neededWrites > dataBudget) {
             stoppedEarly = true;
             break;
           }
           const normCarrier = normalizeCarrier(l.carrier);
           const normTracking = normalizeTracking(l.tracking);
-          this.sql.exec(
+          const ins = this.sql.exec(
             `INSERT OR IGNORE INTO track_labels (label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
             l.label_id, l.order_id, normCarrier, normTracking, l.status, l.version, l.created_at, l.cancelled_at);
-          writes++;
+          writes += Math.max(1, ins.rowsWritten);
           if (isCancelledSpan) {
             writes += this.mergeCancelledSpan(l.order_id, normCarrier, normTracking, l.version, l.created_at, l.cancelled_at);
           }
           lastRowid = l.rowid;
           rowsRead++;
-        }
-        if (skippedUnadmitted) {
-          if (lastRowid > pos) {
-            this.setMeta("sidecar_backfill_cursor", `L:${lastRowid}`);
-            writes++;
-          }
-          return { hasMore: false, writes, rowsRead };
         }
         if (hasMoreLabels || stoppedEarly) {
           this.setMeta("sidecar_backfill_cursor", `L:${lastRowid}`);
@@ -871,7 +895,13 @@ export class StoreShipping extends DurableObject<Env> {
       let stoppedEarly = false;
       for (const ev of chunk) {
         if (iso) {
-          try { if (!this.readOrder(ev.order_id)) { skippedUnadmitted = true; break; } } catch { skippedUnadmitted = true; break; }
+          let admitted = false;
+          try { admitted = this.readOrder(ev.order_id) !== null; } catch { admitted = false; }
+          if (!admitted) {
+            lastSeq = ev.seq;
+            rowsRead++;
+            continue;
+          }
         }
         const isBound = ev.label_id !== null && !ev.label_id.startsWith("record_");
         const acked = realAckedAt(ev.acked_at);
@@ -884,60 +914,52 @@ export class StoreShipping extends DurableObject<Env> {
         const secondaryPending = !isBound && acked === null && ev.retired === 0 && (ev.acked_at === null || ev.acked_at === ACK_HELD);
         const secondaryRetired = !isBound && acked === null && ev.retired !== 0 && (ev.acked_at === null || ev.acked_at === ACK_HELD || ev.acked_at === ACK_RETIRED);
         const hasSecondary = isBound || acked !== null || secondaryPending || secondaryRetired;
-        const neededWrites = 1 + (hasSecondary ? 1 : 0) + (staleHeldBound || staleHeldUnbound ? 1 : 0);
+        // Reserve full trigger- and index-expanded rowsWritten (1 order_event_index + 2 secondary sidecar + up to 8 for stale-held UPDATE).
+        const neededWrites = 1 + (hasSecondary ? 2 : 0) + (staleHeldBound || staleHeldUnbound ? 8 : 0);
         if (writes > 0 && writes + neededWrites > dataBudget) {
           stoppedEarly = true;
           break;
         }
-        this.sql.exec("INSERT OR IGNORE INTO order_event_index (order_id, seq) VALUES (?, ?)", ev.order_id, ev.seq);
-        writes++;
+        const rIdx = this.sql.exec("INSERT OR IGNORE INTO order_event_index (order_id, seq) VALUES (?, ?)", ev.order_id, ev.seq);
+        writes += Math.max(1, rIdx.rowsWritten);
         if (isBound) {
           const deliverable = ev.acked_at === null && ev.retired === 0 && ev.held === 0 && ev.bound_status === "bought" ? 1 : 0;
-          this.sql.exec("INSERT OR IGNORE INTO bound_label_events (label_id, event_id, seq, acked, deliverable) VALUES (?, ?, ?, ?, ?)",
+          const rBound = this.sql.exec("INSERT OR IGNORE INTO bound_label_events (label_id, event_id, seq, acked, deliverable) VALUES (?, ?, ?, ?, ?)",
             ev.label_id, ev.event_id, ev.seq, acked !== null ? 1 : 0, deliverable);
-          writes++;
+          writes += Math.max(1, rBound.rowsWritten);
           if (staleHeldBound) {
-            if (ev.bound_status === "bought") {
-              this.sql.exec("UPDATE label_events SET held = 0, acked_at = NULL WHERE event_id = ? AND acked_at = ? AND retired = 0", ev.event_id, ACK_HELD);
-            } else {
-              this.sql.exec("UPDATE label_events SET retired = 1, held = 0, acked_at = ? WHERE event_id = ? AND acked_at = ? AND retired = 0", ACK_RETIRED, ev.event_id, ACK_HELD);
-            }
-            writes++;
+            const rUpd = ev.bound_status === "bought"
+              ? this.sql.exec("UPDATE label_events SET held = 0, acked_at = NULL WHERE event_id = ? AND acked_at = ? AND retired = 0", ev.event_id, ACK_HELD)
+              : this.sql.exec("UPDATE label_events SET retired = 1, held = 0, acked_at = ? WHERE event_id = ? AND acked_at = ? AND retired = 0", ACK_RETIRED, ev.event_id, ACK_HELD);
+            writes += Math.max(1, rUpd.rowsWritten);
           }
         } else if (acked !== null) {
-          this.sql.exec(
+          const rAck = this.sql.exec(
             `INSERT OR IGNORE INTO unbound_acked_events (event_id, order_id, version, carrier, tracking, created_at)
               VALUES (?, ?, ?, ?, ?, ?)`,
             ev.event_id, ev.order_id, ev.version, normCarrier, normTracking, ev.created_at);
-          writes++;
+          writes += Math.max(1, rAck.rowsWritten);
         } else if (secondaryPending) {
-          this.sql.exec(
+          const rPend = this.sql.exec(
             `INSERT OR IGNORE INTO pending_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at, is_null)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
             ev.event_id, ev.seq, ev.order_id, ev.version, normCarrier, normTracking, ev.created_at, ev.label_id === null ? 1 : 0);
-          writes++;
+          writes += Math.max(1, rPend.rowsWritten);
           if (staleHeldUnbound) {
             // Phase L already populated track_labels; releasing a stale mid-backfill hold returns
             // the row to acked_at IS NULL so Phase 3 classifies (delivers or retires) it cleanly.
-            this.sql.exec("UPDATE label_events SET held = 0, acked_at = NULL WHERE event_id = ? AND acked_at = ? AND retired = 0", ev.event_id, ACK_HELD);
-            writes++;
+            const rUpd = this.sql.exec("UPDATE label_events SET held = 0, acked_at = NULL WHERE event_id = ? AND acked_at = ? AND retired = 0", ev.event_id, ACK_HELD);
+            writes += Math.max(1, rUpd.rowsWritten);
           }
         } else if (secondaryRetired) {
-          this.sql.exec(
+          const rRet = this.sql.exec(
             `INSERT OR IGNORE INTO retired_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at)
               VALUES (?, ?, ?, ?, ?, ?, ?)`,
             ev.event_id, ev.seq, ev.order_id, ev.version, normCarrier, normTracking, ev.created_at);
-          writes++;
+          writes += Math.max(1, rRet.rowsWritten);
         }
         lastSeq = ev.seq;
         rowsRead++;
-      }
-      if (skippedUnadmitted) {
-        if (lastSeq > pos) {
-          this.setMeta("sidecar_backfill_cursor", `E:${lastSeq}`);
-          writes++;
-        }
-        return { hasMore: false, writes, rowsRead };
       }
       if (hasMoreEvents || stoppedEarly) {
         this.setMeta("sidecar_backfill_cursor", `E:${lastSeq}`);
@@ -948,21 +970,22 @@ export class StoreShipping extends DurableObject<Env> {
 
     // Keep sidecar_targets until Phase 3 pending classification completes so Phase 3 stays
     // strictly bounded by the fixed upgrade watermark (never chasing post-upgrade purchases).
-    this.setMeta("sidecars_v", SIDECARS_VERSION);
-    this.sql.exec("DELETE FROM store_meta WHERE key = 'sidecar_backfill_cursor'");
-    writes += 2;
+    const rSidecarsV = this.sql.exec("INSERT INTO store_meta (key, value) VALUES ('sidecars_v', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", this.sidecarsDoneValue());
+    const rDelCur = this.sql.exec("DELETE FROM store_meta WHERE key = 'sidecar_backfill_cursor'");
+    writes += Math.max(1, rSidecarsV.rowsWritten) + rDelCur.rowsWritten;
     this.sidecarsVerified = true;
     this.sidecarsVersionPersisted = true;
     return { hasMore: false, writes, rowsRead };
   }
 
   /**
-   * Processes at most `limit` total SQL writes (and at most `limit` rows scanned) per wake across
-   * sidecar backfill and pending-row classification strictly within `(cursor, target.eventSeq]`
-   * using `origin/main`'s existing `label_events_waiting (acked_at, seq)` index and O(1) sidecar probes.
+   * Processes at most `limit` total trigger-expanded SQL row writes (and at most `limit` rows
+   * scanned) per wake across sidecar backfill and pending-row classification strictly within
+   * `(cursor, target.eventSeq]` using `origin/main`'s existing `label_events_waiting (acked_at, seq)`
+   * index and O(1) sidecar probes.
    */
   private backfillLegacyChunk(limit = BACKFILL_CHUNK_ROWS): boolean {
-    if (this.meta("legacy_events_backfill_v") === BACKFILL_VERSION) return false;
+    if (this.isBackfillDone(this.meta("legacy_events_backfill_v"))) return false;
     if (this.sql.exec<{ n: number }>("SELECT 1 AS n FROM label_events LIMIT 1").toArray().length === 0) return false;
     const iso = isolation(this.env);
     if (iso) {
@@ -971,17 +994,17 @@ export class StoreShipping extends DurableObject<Env> {
     }
     const sidecar = this.backfillSidecarsChunk(limit, limit);
     if (sidecar.hasMore) return true;
-    // Never enter Phase 3 or persist legacy_events_backfill_v while sidecars are incomplete
-    // (e.g. an isolated store skipped an unadmitted legacy label during sidecar backfill).
     if (!this.sidecarsReady()) return false;
     let writes = sidecar.writes;
     let rowsRead = sidecar.rowsRead;
-    // Reserve 2 writes for Phase 3's cursor/completion store_meta updates so total wake writes <= limit.
-    const dataWriteLimit = Math.max(1, limit - 2);
-    if (writes >= dataWriteLimit || rowsRead >= limit) return true;
+    // Reserve 6 SQLite rowsWritten for Phase 3's cursor/completion store_meta updates (table + PK index
+    // for setMeta + up to 2 deleted keys) and up to 8 trigger/index-expanded rowsWritten per UPDATE label_events.
+    const dataWriteLimit = Math.max(1, limit - 6);
+    const UPDATE_EVENT_MAX_ROW_WRITES = 8;
+    if (writes + UPDATE_EVENT_MAX_ROW_WRITES > dataWriteLimit || rowsRead >= limit) return true;
     const targets = this.pendingTargetEventSeq();
-    if (targets.wroteMeta) writes++;
-    if (writes >= dataWriteLimit) return true;
+    if (targets.wroteMeta) writes += 2;
+    if (writes + UPDATE_EVENT_MAX_ROW_WRITES > dataWriteLimit) return true;
     const remainingReads = limit - rowsRead;
     const rawCursor = this.meta("legacy_events_backfill_cursor");
     const parsedCursor = rawCursor !== null ? Number(rawCursor) : 0;
@@ -998,62 +1021,64 @@ export class StoreShipping extends DurableObject<Env> {
     const hasMore = candidates.length > remainingReads;
     const chunk = hasMore ? candidates.slice(0, remainingReads) : candidates;
     const deliveredNullVerKeys = new Set<string>();
-    let skippedUnadmitted = false;
     let stoppedEarly = false;
     let lastSeq: number | null = null;
     for (const ev of chunk) {
       if (iso) {
-        try { if (!this.readOrder(ev.order_id)) { skippedUnadmitted = true; break; } } catch { skippedUnadmitted = true; break; }
+        let admitted = false;
+        try { admitted = this.readOrder(ev.order_id) !== null; } catch { admitted = false; }
+        if (!admitted) {
+          lastSeq = ev.seq;
+          rowsRead++;
+          continue;
+        }
       }
       if (ev.retired !== 0) {
-        if (writes >= dataWriteLimit) { stoppedEarly = true; break; }
+        if (writes + UPDATE_EVENT_MAX_ROW_WRITES > dataWriteLimit) { stoppedEarly = true; break; }
+        let res: { rowsWritten: number };
         if (ev.polled_at === null) {
-          this.sql.exec("UPDATE label_events SET acked_at = ?, held = 0 WHERE event_id = ? AND acked_at IS NULL AND retired = 1", ACK_RETIRED, ev.event_id);
+          res = this.sql.exec("UPDATE label_events SET acked_at = ?, held = 0 WHERE event_id = ? AND acked_at IS NULL AND retired = 1", ACK_RETIRED, ev.event_id);
         } else if (ev.bound_status === "bought") {
-          this.sql.exec("UPDATE label_events SET retired = 0, held = 0, acked_at = NULL WHERE event_id = ? AND retired = 1 AND acked_at IS NULL", ev.event_id);
+          res = this.sql.exec("UPDATE label_events SET retired = 0, held = 0, acked_at = NULL WHERE event_id = ? AND retired = 1 AND acked_at IS NULL", ev.event_id);
         } else if (ev.bound_status === null) {
           const normCarrier = normalizeCarrier(ev.carrier);
           const normTracking = normalizeTracking(ev.tracking);
           const recovered = this.canRecoverUnboundRetired(ev.order_id, ev.version, normCarrier, normTracking, ev.created_at);
           if (recovered.recover) {
-            this.sql.exec("UPDATE label_events SET retired = 0, held = ?, acked_at = ? WHERE event_id = ? AND retired = 1 AND acked_at IS NULL",
+            res = this.sql.exec("UPDATE label_events SET retired = 0, held = ?, acked_at = ? WHERE event_id = ? AND retired = 1 AND acked_at IS NULL",
               recovered.hold ? 1 : 0, recovered.hold ? ACK_HELD : null, ev.event_id);
           } else {
-            this.sql.exec("UPDATE label_events SET acked_at = ?, held = 0 WHERE event_id = ? AND acked_at IS NULL AND retired = 1", ACK_RETIRED, ev.event_id);
+            res = this.sql.exec("UPDATE label_events SET acked_at = ?, held = 0 WHERE event_id = ? AND acked_at IS NULL AND retired = 1", ACK_RETIRED, ev.event_id);
           }
         } else {
-          this.sql.exec("UPDATE label_events SET acked_at = ?, held = 0 WHERE event_id = ? AND acked_at IS NULL AND retired = 1", ACK_RETIRED, ev.event_id);
+          res = this.sql.exec("UPDATE label_events SET acked_at = ?, held = 0 WHERE event_id = ? AND acked_at IS NULL AND retired = 1", ACK_RETIRED, ev.event_id);
         }
-        writes++;
+        writes += Math.max(1, res.rowsWritten);
       } else {
         const verdict = this.classifyPendingEvent(ev, deliveredNullVerKeys, true);
         if (verdict === "retire") {
-          if (writes >= dataWriteLimit) { stoppedEarly = true; break; }
-          this.sql.exec("UPDATE label_events SET retired = 1, held = 0, acked_at = ? WHERE event_id = ? AND acked_at IS NULL AND retired = 0", ACK_RETIRED, ev.event_id);
-          writes++;
+          if (writes + UPDATE_EVENT_MAX_ROW_WRITES > dataWriteLimit) { stoppedEarly = true; break; }
+          const res = this.sql.exec("UPDATE label_events SET retired = 1, held = 0, acked_at = ? WHERE event_id = ? AND acked_at IS NULL AND retired = 0", ACK_RETIRED, ev.event_id);
+          writes += Math.max(1, res.rowsWritten);
         } else if (verdict === "hold") {
-          if (writes >= dataWriteLimit) { stoppedEarly = true; break; }
-          this.sql.exec("UPDATE label_events SET held = 1, acked_at = ? WHERE event_id = ? AND acked_at IS NULL AND retired = 0", ACK_HELD, ev.event_id);
-          writes++;
+          if (writes + UPDATE_EVENT_MAX_ROW_WRITES > dataWriteLimit) { stoppedEarly = true; break; }
+          const res = this.sql.exec("UPDATE label_events SET held = 1, acked_at = ? WHERE event_id = ? AND acked_at IS NULL AND retired = 0", ACK_HELD, ev.event_id);
+          writes += Math.max(1, res.rowsWritten);
         } else if (ev.held !== 0) {
-          if (writes >= dataWriteLimit) { stoppedEarly = true; break; }
-          this.sql.exec("UPDATE label_events SET held = 0 WHERE event_id = ? AND acked_at IS NULL AND retired = 0 AND held = 1", ev.event_id);
-          writes++;
+          if (writes + UPDATE_EVENT_MAX_ROW_WRITES > dataWriteLimit) { stoppedEarly = true; break; }
+          const res = this.sql.exec("UPDATE label_events SET held = 0 WHERE event_id = ? AND acked_at IS NULL AND retired = 0 AND held = 1", ev.event_id);
+          writes += Math.max(1, res.rowsWritten);
         }
       }
       lastSeq = ev.seq;
       rowsRead++;
-    }
-    if (skippedUnadmitted) {
-      if (lastSeq !== null) this.setMeta("legacy_events_backfill_cursor", String(lastSeq));
-      return false;
     }
     if (hasMore || stoppedEarly) {
       if (lastSeq !== null) this.setMeta("legacy_events_backfill_cursor", String(lastSeq));
       return true;
     }
     if (this.sidecarsReady()) {
-      this.setMeta("legacy_events_backfill_v", BACKFILL_VERSION);
+      this.setMeta("legacy_events_backfill_v", this.backfillDoneValue());
       this.sql.exec("DELETE FROM store_meta WHERE key IN ('legacy_events_backfill_cursor', 'sidecar_targets')");
     }
     return false;
@@ -1061,7 +1086,7 @@ export class StoreShipping extends DurableObject<Env> {
 
   /** Processes at most one bounded backfill chunk and schedules a follow-up alarm when more remain. */
   private async advanceBackfill(): Promise<void> {
-    if (this.meta("legacy_events_backfill_v") === BACKFILL_VERSION) return;
+    if (this.isBackfillDone(this.meta("legacy_events_backfill_v"))) return;
     if (this.backfillLegacyChunk(BACKFILL_CHUNK_ROWS)) {
       await this.wakeAt(Date.now() + BACKFILL_ALARM_DELAY_MS);
     }
@@ -2352,24 +2377,25 @@ export class StoreShipping extends DurableObject<Env> {
 
   /**
    * Holds pending unbound events on `(orderId, normalizedCarrier, normalizedTracking)` strictly via
-   * `pending_unbound_events` (`pending_unbound_by_track`) — zero store-wide scans of `label_events_waiting`.
-   * During `!sidecarsReady()`, any un-migrated pre-upgrade unbound row for `orderId` is already deferred
-   * by `listLabels` (`orderHasAnyLabel(orderId)`), then held by `classifyPendingEvent` once sidecars complete.
+   * `pending_unbound_events` (`pending_unbound_by_track`) followed by integer PK `WHERE seq = ?`
+   * updates — never lets SQLite's planner scan `label_events_waiting`'s store-wide NULL bucket.
    */
   private holdTrackUnboundEvents(orderId: string, normalizedCarrier: string, normalizedTracking: string): void {
-    this.sql.exec(
-      `UPDATE label_events SET held = 1, acked_at = ?
-        WHERE event_id IN (
-          SELECT event_id FROM pending_unbound_events WHERE order_id = ? AND carrier = ? AND tracking = ?
-        ) AND retired = 0 AND acked_at IS NULL`,
-      ACK_HELD, orderId, normalizedCarrier, normalizedTracking);
+    const targets = this.sql.exec<{ seq: number }>(
+      `SELECT seq FROM pending_unbound_events
+        WHERE order_id = ? AND carrier = ? AND tracking = ?`,
+      orderId, normalizedCarrier, normalizedTracking).toArray();
+    for (const row of targets) {
+      this.sql.exec(
+        "UPDATE label_events SET held = 1, acked_at = ? WHERE seq = ? AND retired = 0 AND acked_at IS NULL",
+        ACK_HELD, row.seq);
+    }
   }
 
   /**
    * Releases held pending unbound events on `(orderId, normalizedCarrier, normalizedTracking)` strictly
-   * via `pending_unbound_events` — zero store-wide scans of `label_events_waiting`'s held bucket.
-   * Any pre-upgrade held row not yet in `pending_unbound_events` is reconciled in Phase E once `track_labels`
-   * finishes Phase L.
+   * via `pending_unbound_events` (`pending_unbound_by_track`) followed by integer PK `WHERE seq = ?`
+   * updates — never scans `label_events_waiting`'s store-wide `'held'` bucket.
    */
   private releaseTrackUnboundHoldsIfClear(orderId: string, normalizedCarrier: string, normalizedTracking: string): void {
     if (this.sidecarsReady()) {
@@ -2381,12 +2407,15 @@ export class StoreShipping extends DurableObject<Env> {
         orderId, normalizedCarrier, normalizedTracking).toArray().length > 0;
       if (stillPending) return;
     }
-    this.sql.exec(
-      `UPDATE label_events SET held = 0, acked_at = NULL
-        WHERE event_id IN (
-          SELECT event_id FROM pending_unbound_events WHERE order_id = ? AND carrier = ? AND tracking = ?
-        ) AND retired = 0 AND acked_at = ?`,
-      orderId, normalizedCarrier, normalizedTracking, ACK_HELD);
+    const targets = this.sql.exec<{ seq: number }>(
+      `SELECT seq FROM pending_unbound_events
+        WHERE order_id = ? AND carrier = ? AND tracking = ?`,
+      orderId, normalizedCarrier, normalizedTracking).toArray();
+    for (const row of targets) {
+      this.sql.exec(
+        "UPDATE label_events SET held = 0, acked_at = NULL WHERE seq = ? AND retired = 0 AND acked_at = ?",
+        row.seq, ACK_HELD);
+    }
   }
 
   /**

@@ -837,6 +837,18 @@ test("legacy NULL-id label events fail closed on cancel_pending or cancelled tra
         WHERE b.deliverable = 1 ORDER BY b.seq ASC LIMIT 100`).toArray().map(r => r.detail).join(" | ");
     expect(boundDeliverablePlan).toContain("USING INDEX bound_label_events_deliverable");
     expect(boundDeliverablePlan).not.toContain("TEMP B-TREE");
+    const holdLookupPlan = state.storage.sql.exec<{ detail: string }>(
+      `EXPLAIN QUERY PLAN SELECT seq FROM pending_unbound_events
+        WHERE order_id = 'order:abc' AND carrier = 'USPS' AND tracking = 'SANDBOX-TRACKING-A'`).toArray().map(r => r.detail).join(" | ");
+    expect(holdLookupPlan).toContain("USING COVERING INDEX pending_unbound_by_track");
+    const holdUpdatePlan = state.storage.sql.exec<{ detail: string }>(
+      "EXPLAIN QUERY PLAN UPDATE label_events SET held = 1, acked_at = 'held' WHERE seq = 1 AND retired = 0 AND acked_at IS NULL").toArray().map(r => r.detail).join(" | ");
+    expect(holdUpdatePlan).toContain("INTEGER PRIMARY KEY");
+    expect(holdUpdatePlan).not.toContain("label_events_waiting");
+    const releaseUpdatePlan = state.storage.sql.exec<{ detail: string }>(
+      "EXPLAIN QUERY PLAN UPDATE label_events SET held = 0, acked_at = NULL WHERE seq = 1 AND retired = 0 AND acked_at = 'held'").toArray().map(r => r.detail).join(" | ");
+    expect(releaseUpdatePlan).toContain("INTEGER PRIMARY KEY");
+    expect(releaseUpdatePlan).not.toContain("label_events_waiting");
   });
   const summaries = await shipStore().listOrders();
   expect(summaries.every(s => s.order.status === "processing" && s.labelDeliveredAt === undefined)).toBe(true);
@@ -2280,13 +2292,14 @@ test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed track
     expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'sidecar_backfill_cursor'").toArray()).toHaveLength(1);
     expect(await state.storage.getAlarm()).not.toBeNull();
 
-    // R27-4: Drain bounded <= 50 total-SQL-write alarms until sidecars + pending backfill complete,
-    // counting EVERY INSERT/UPDATE/DELETE across ALL tables (including unbound_acked_events, order_event_index,
-    // track_labels, track_cancelled_spans, label_events, and store_meta!).
-    // R27-2: Also inject 50 new unacknowledged post-upgrade purchases on EVERY alarm wake to prove
+    // R27-4 / R28-2: Drain bounded <= 50 total-trigger-expanded-row-write alarms until sidecars + pending
+    // backfill complete, counting BOTH SQL write statements AND actual SQLite `cursor.rowsWritten`
+    // (including trigger-expanded sidecar writes and store_meta writes!).
+    // R27-2: Also inject 10 new unacknowledged post-upgrade purchases on EVERY alarm wake to prove
     // Phase 3 stays strictly bounded by the fixed upgrade watermark and terminates cleanly!
     let alarmSteps = 0;
     let maxWritesInWake = 0;
+    let maxRowsWrittenInWake = 0;
     let postUpgBatch = 0;
     while ((await state.storage.getAlarm()) !== null && alarmSteps < 30) {
       await state.storage.deleteAlarm();
@@ -2301,12 +2314,15 @@ test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed track
           eid, `order:post-burst-${postUpgBatch}-${j}`, `TRK-POST-BURST-${postUpgBatch}-${j}`, lid);
       }
       let wakeWrites = 0;
+      let wakeRowsWritten = 0;
       sql.exec = ((query: string, ...bindings: unknown[]) => {
         const upper = query.trim().toUpperCase();
+        const cur = origExec(query, ...bindings);
         if (upper.startsWith("INSERT") || upper.startsWith("UPDATE") || upper.startsWith("DELETE") || upper.startsWith("REPLACE")) {
           wakeWrites++;
+          wakeRowsWritten += cur.rowsWritten;
         }
-        return origExec(query, ...bindings);
+        return cur;
       }) as typeof sql.exec;
       try {
         await upgraded.alarm();
@@ -2314,9 +2330,11 @@ test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed track
         sql.exec = origExec;
       }
       if (wakeWrites > maxWritesInWake) maxWritesInWake = wakeWrites;
+      if (wakeRowsWritten > maxRowsWrittenInWake) maxRowsWrittenInWake = wakeRowsWritten;
       alarmSteps++;
     }
     expect(maxWritesInWake).toBeLessThanOrEqual(50);
+    expect(maxRowsWrittenInWake).toBeLessThanOrEqual(50);
     expect(alarmSteps).toBeGreaterThanOrEqual(8);
     expect(alarmSteps).toBeLessThan(30);
     expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'sidecars_v'").one().value).toBe("1");
@@ -2334,11 +2352,50 @@ test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed track
     expect(finalIds).toContain("ev_preupg_v2");
   });
 
-  // 18) R26-6 & R27-1: Tuple-stamped isolated store with an unadmitted legacy order mid-backfill does NOT copy
-  // its label into track_labels, returns 403 FORBIDDEN on unadmitted events, AND even when the protected
-  // label's event is already ACKed and an admitted legacy purchase is waiting, NEVER persists
-  // legacy_events_backfill_v = '8' while sidecars are incomplete (so removing the unadmitted row lets
-  // the next poll finish sidecars and deliver the admitted purchase!).
+  // 17b) R28-2 (R26-4): 48 legacy pending retirements in Phase 3 (each triggering 3 row mutations:
+  // label_events UPDATE + pending_unbound_events DELETE + retired_unbound_events INSERT) stay strictly
+  // <= 50 actual SQLite rowsWritten per wake (never 144 in one wake)!
+  const retireBudgetStore = env.SHIP_STORES.get(env.SHIP_STORES.idFromName(`${site}:retire-row-write-budget`));
+  await runInDurableObject(retireBudgetStore, async (_, state) => {
+    const sql = state.storage.sql;
+    const store = new StoreShipping(state, env);
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at)
+      VALUES ('lbl_rb_canc', 'order:rb-canc', 1, 1, 'PM', ?, 28, 'USPS', 'TRK-RB-CANC', x'', 'cancelled', 'staff@example.test', '2026-10-19T22:00:00.000Z', '2026-10-19T22:01:00.000Z')`, box);
+    for (let i = 1; i <= 48; i++) {
+      sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES (?, 'order:rb-canc', 1, 'USPS', 'TRK-RB-CANC', '2026-10-19T22:00:30.000Z')", `ev_rb_${i}`);
+    }
+    sql.exec("DELETE FROM store_meta WHERE key IN ('legacy_events_backfill_v', 'legacy_events_backfill_cursor', 'sidecar_targets')");
+    const origExec = sql.exec.bind(sql);
+    let maxRowsWritten = 0;
+    let wakes = 0;
+    while (wakes < 15) {
+      let wakeRows = 0;
+      sql.exec = ((query: string, ...bindings: unknown[]) => {
+        const cur = origExec(query, ...bindings);
+        wakeRows += cur.rowsWritten;
+        return cur;
+      }) as typeof sql.exec;
+      let more: boolean;
+      try {
+        more = (store as unknown as { backfillLegacyChunk(): boolean }).backfillLegacyChunk();
+      } finally {
+        sql.exec = origExec;
+      }
+      if (wakeRows > maxRowsWritten) maxRowsWritten = wakeRows;
+      wakes++;
+      if (!more) break;
+    }
+    expect(maxRowsWritten).toBeLessThanOrEqual(50);
+    expect(wakes).toBeGreaterThanOrEqual(4);
+    expect(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM label_events WHERE order_id = 'order:rb-canc' AND acked_at = 'retired'").one().n).toBe(48);
+    expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'legacy_events_backfill_v'").one().value).toBe("8");
+  });
+
+  // 18) R26-6 & R28-3 (R26-1): Tuple-stamped isolated store with a RETAINED protected label (event already ACKed)
+  // and an admitted legacy purchase waiting: sidecar backfill skips copying the protected label/event WITHOUT
+  // stalling the cursor, marks sidecars/backfill scoped to allowedOrderId, and delivers the admitted legacy
+  // purchase on the very first poll while the protected label remains in the DB! Unadmitted unacked events
+  // still fail closed with 403.
   const isoPreStore = env.SHIP_STORES.get(env.SHIP_STORES.idFromName(`${site}:iso-preupgrade`));
   await runInDurableObject(isoPreStore, async (_, state) => {
     const sql = state.storage.sql;
@@ -2387,27 +2444,26 @@ test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed track
       VALUES ('lbl_iso_adm', 'order:admitted-only', 1, 1, 'PM', ?, 28, 'USPS', 'TRK-ISO-ADM', x'', 'bought', 'staff@example.test', '2026-10-19T22:02:00.000Z')`, box);
     sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('ev_iso_adm', 'order:admitted-only', 1, 'USPS', 'TRK-ISO-ADM', '2026-10-19T22:02:00.000Z')");
     const isoCold = new StoreShipping(state, isoEnv);
+    // Even with lbl_iso_prot & ev_iso_prot_ack retained in the DB, ev_iso_adm is delivered immediately
+    // while ZERO protected rows are copied into sidecars!
     const firstIsoPoll = await isoCold.listLabels(isoAdmission);
-    expect(firstIsoPoll).toMatchObject({ ok: true, body: [] });
+    expect(firstIsoPoll).toMatchObject({ ok: true });
+    expect((firstIsoPoll as { ok: true; body: { eventId: string }[] }).body.map(e => e.eventId)).toEqual(["ev_iso_adm"]);
+    expect(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM labels WHERE label_id = 'lbl_iso_prot'").one().n).toBe(1);
     expect(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM track_labels WHERE label_id = 'lbl_iso_prot'").one().n).toBe(0);
-    expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'sidecars_v'").toArray()).toEqual([]);
-    expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'legacy_events_backfill_v'").toArray()).toEqual([]);
-    // If an unadmitted unacked event exists, listLabels fails closed with 403:
+    expect(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM order_event_index WHERE order_id = 'order:protected-legacy'").one().n).toBe(0);
+    expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'sidecars_v'").one().value).toBe("1:iso:order:admitted-only");
+    expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'legacy_events_backfill_v'").one().value).toBe("8:iso:order:admitted-only");
+    // If an unadmitted unacked event exists, listLabels still fails closed with 403:
     sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('ev_iso_prot_unack', 'order:protected-legacy', 1, 'USPS', 'TRK-ISO-PROT', '2026-10-19T22:03:00.000Z')");
     const forbiddenPoll = await isoCold.listLabels(isoAdmission);
     expect(forbiddenPoll).toMatchObject({ ok: false, status: 403 });
-    // Once the stray protected rows are gone, the next poll completes sidecars and delivers ev_iso_adm (never permanently deferred!):
-    sql.exec("DELETE FROM label_events WHERE order_id = 'order:protected-legacy'");
-    sql.exec("DELETE FROM labels WHERE order_id = 'order:protected-legacy'");
-    const recoveredPoll = await isoCold.listLabels(isoAdmission);
-    expect(recoveredPoll).toMatchObject({ ok: true });
-    expect((recoveredPoll as { ok: true; body: { eventId: string }[] }).body.map(e => e.eventId)).toEqual(["ev_iso_adm"]);
-    expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'sidecars_v'").one().value).toBe("1");
-    expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'legacy_events_backfill_v'").one().value).toBe("8");
   });
 
-  // 19) R27-3 (R25-7): Mid-backfill cancel -> cancel_pending (hold), 1070001 restore (release), and
-  // confirmed cancel (retire) execute ZERO store-wide scans of label_events_waiting (NULL or 'held' buckets)!
+  // 19) R27-3 & R28-1 (R26-3): Mid-backfill cancel -> cancel_pending (hold), 1070001 restore (release), and
+  // confirmed cancel (retire) execute ZERO store-wide scans of label_events_waiting (NULL or 'held' buckets),
+  // verified BOTH via SQL statement check (zero exemptions!) AND actual `rowsRead` on label_events (even when
+  // a matching pending_unbound_events row exists alongside 80 noise waiting/held rows)!
   const midCancelStore = env.SHIP_STORES.get(env.SHIP_STORES.idFromName(`${site}:mid-cancel-no-scan`));
   await runInDurableObject(midCancelStore, async (_, state) => {
     const sql = state.storage.sql;
@@ -2444,31 +2500,40 @@ test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed track
     sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('ev_mc_target', 'order:mc-target', 1, 'USPS', 'TRK-MC-TARGET', '2026-10-19T22:00:00.000Z')");
     const midStore = new StoreShipping(state, env);
     sql.exec("UPDATE labels SET shipment_id = 'SHIP-MC-TARGET' WHERE label_id = 'lbl_mc_target'");
+    // Also insert a post-upgrade pending record_* event on the same track so hold/release/retire actually execute UPDATE label_events!
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, label_id) VALUES ('ev_mc_rec', 'order:mc-target', 1, 'USPS', 'TRK-MC-TARGET', '2026-10-19T22:00:05.000Z', 'record_mc_1')");
     const origExec = sql.exec.bind(sql);
     let waitingBucketScans = 0;
+    let maxLabelEventRowsRead = 0;
     sql.exec = ((query: string, ...bindings: unknown[]) => {
       const norm = query.replace(/\s+/g, " ").trim().toUpperCase();
-      if ((norm.includes("FROM LABEL_EVENTS") || norm.includes("UPDATE LABEL_EVENTS"))
-        && !norm.includes("WHERE EVENT_ID IN ( SELECT EVENT_ID FROM PENDING_UNBOUND_EVENTS")
-        && !norm.includes("WHERE EVENT_ID = ?")) {
-        waitingBucketScans++;
+      const cur = origExec(query, ...bindings);
+      if (norm.includes("FROM LABEL_EVENTS") || norm.includes("UPDATE LABEL_EVENTS")) {
+        if (!norm.includes("WHERE SEQ = ?") && !norm.includes("WHERE EVENT_ID = ?")) {
+          waitingBucketScans++;
+        }
+        if (cur.rowsRead > maxLabelEventRowsRead) maxLabelEventRowsRead = cur.rowsRead;
       }
-      return origExec(query, ...bindings);
+      return cur;
     }) as typeof sql.exec;
     try {
-      // (a) Mid-backfill cancel -> cancel_pending (500 from PB)
+      // (a) Mid-backfill cancel -> cancel_pending (500 from PB): holds ev_mc_rec via WHERE seq = ? (zero bucket scan!)
       pbCancel = () => new Response("pb down", { status: 500 });
       expect(await midStore.cancelLabel("lbl_mc_target")).toMatchObject({ ok: false, status: 503 });
-      // (b) Mid-backfill 1070001 restore -> bought (release)
+      expect(origExec("SELECT held, acked_at FROM label_events WHERE event_id = 'ev_mc_rec'").one()).toEqual({ held: 1, acked_at: "held" });
+      // (b) Mid-backfill 1070001 restore -> bought (release): releases ev_mc_rec via WHERE seq = ? (zero bucket scan!)
       pbCancel = () => Response.json({ errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }, { status: 400 });
       expect(await midStore.cancelLabel("lbl_mc_target")).toMatchObject({ ok: false, status: 422 });
+      expect(origExec("SELECT held, acked_at FROM label_events WHERE event_id = 'ev_mc_rec'").one()).toEqual({ held: 0, acked_at: null });
       // (c) Mid-backfill confirmed cancel -> cancelled (retire)
       pbCancel = null;
       expect(await midStore.cancelLabel("lbl_mc_target")).toMatchObject({ ok: true });
+      expect(origExec("SELECT retired, acked_at FROM label_events WHERE event_id = 'ev_mc_rec'").one()).toEqual({ retired: 1, acked_at: "retired" });
     } finally {
       sql.exec = origExec;
     }
     expect(waitingBucketScans).toBe(0);
+    expect(maxLabelEventRowsRead).toBeLessThanOrEqual(5);
     // Drain backfill and confirm ev_mc_target is cleanly retired (never leaked to Commerce!):
     let steps = 0;
     while (steps < 20) {
@@ -2476,6 +2541,7 @@ test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed track
       expect(p).toMatchObject({ ok: true });
       const ids = (p as { ok: true; body: { eventId: string }[] }).body.map(e => e.eventId);
       expect(ids).not.toContain("ev_mc_target");
+      expect(ids).not.toContain("ev_mc_rec");
       if (sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'legacy_events_backfill_v'").toArray().length > 0) break;
       await midStore.alarm();
       steps++;
@@ -2549,15 +2615,19 @@ test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed track
   await sendOrder({ orderId: "order:mid-gap-r25", number: 1092, version: 2 });
   await runInDurableObject(shipStore(), async (_, state) => {
     const sql = state.storage.sql;
-    // (a) v1 event at 22:00:00 predating 50 v2 cancellations at 22:01..22:50:
+    // (a) v1 event at 22:00:00 predating 50 v2 cancellations at 22:01..22:50 (also verifies R28-4:
+    // appending the 50th disjoint cancelled span reads <= 15 rows total in the merge trigger, never scanning all 49 earlier spans!):
     sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at)
       VALUES ('lbl_rev_v1', 'order:rev-r25-3', 1, 1, 'PM', ?, 28, 'USPS', 'TRK-REV-50', x'', 'bought', 'staff@example.test', '2026-10-19T22:00:00.000Z')`, box);
+    let fiftiethCancelRowsRead = 0;
     for (let i = 1; i <= 50; i++) {
       const mm = String(i).padStart(2, "0");
-      sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at)
+      const cur = sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at)
         VALUES (?, 'order:rev-r25-3', 2, 1, 'PM', ?, 28, 'USPS', 'TRK-REV-50', x'', 'cancelled', 'staff@example.test', ?, ?)`,
         `lbl_rev_c_${i}`, box, `2026-10-19T22:${mm}:00.000Z`, `2026-10-19T22:${mm}:30.000Z`);
+      if (i === 50) fiftiethCancelRowsRead = cur.rowsRead;
     }
+    expect(fiftiethCancelRowsRead).toBeLessThanOrEqual(15);
     sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('ev_rev_v1', 'order:rev-r25-3', 1, 'USPS', 'TRK-REV-50', '2026-10-19T22:00:00.000Z')");
     // (b) v2 event at 22:00:00 sitting in a gap between 25 earlier (21:01..21:25) and 25 later (22:01..22:25) cancellations:
     for (let i = 1; i <= 25; i++) {
