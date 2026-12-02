@@ -523,14 +523,21 @@ export async function voidLabel(config: PbConfig, shipmentId: string): Promise<s
     if (cancelled && !stillValid) return confirmedRefundStatus(answer);
     throw new PitneyError("refused", refusalText(answer), null, stillValid && !cancelled);
   }
-  const status = answer?.status;
-  const topStatusValid = typeof status === "string" && CANCELLED_STATUSES.has(status);
-  const rootCancelStatus = answer && typeof answer === "object" && !Array.isArray(answer) ? readCancelStatus(answer) : "conflict";
-  const hasErrors = hasErrorPayload(answer);
-  if (response.ok && rootCancelStatus !== "conflict") {
-    if (topStatusValid && !hasErrors) return confirmedRefundStatus(answer);
-    if (hasErrors && alreadyCancelled(answer, response.status, topStatusValid) && !labelStillValid(answer, response.status)) {
-      return confirmedRefundStatus(answer);
+  if (response.ok) {
+    const status = answer?.status;
+    const topStatusValid = typeof status === "string" && CANCELLED_STATUSES.has(status);
+    const rootCancelStatus = answer && typeof answer === "object" && !Array.isArray(answer)
+      ? readCancelStatus(answer, response.status)
+      : "conflict";
+    const hasErrors = hasErrorPayload(answer);
+    if (rootCancelStatus !== "conflict") {
+      if (rootCancelStatus === "cancelled" && !hasErrors) return confirmedRefundStatus(answer);
+      if (hasErrors) {
+        const cancelled = alreadyCancelled(answer, response.status, topStatusValid);
+        const stillValid = labelStillValid(answer, response.status);
+        if (cancelled && !stillValid) return confirmedRefundStatus(answer);
+        if (stillValid && !cancelled) throw new PitneyError("refused", refusalText(answer), null, true);
+      }
     }
   }
   console.error("ship pitney cancel unconfirmed", JSON.stringify({ status: response.status }));

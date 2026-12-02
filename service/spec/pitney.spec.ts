@@ -58,6 +58,10 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
   await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
   answer = () => Response.json({ errors: [{ errorCode: "1070001" }] }, { status: 400 });
   await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
+  answer = () => Response.json({ errors: [{ errorCode: "1070001" }] }, { status: 200 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
+  answer = () => Response.json({ status: 200, errors: [{ errorCode: "1070001" }] }, { status: 200 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
   answer = () => Response.json({ errors: [{ message: "Cancelshipment time limit has passed." }] }, { status: 400 });
   await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
   answer = () => Response.json({ errors: [{ message: "Void window has passed." }] }, { status: 400 });
@@ -164,6 +168,7 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     () => Response.json({}, { status: 408 }),
     () => Response.json({}, { status: 429 }),
     () => Response.json({ carrier: "USPS", status: "SOMETHING_ELSE" }),
+    () => Response.json({ status: 200 }),
     () => Response.json({ carrier: "USPS", status: "APPROVED", refundStatus: "DENIED" }),
     () => Response.json({ carrier: "USPS", status: "INITIATED", refundStatus: "REJECTED" }),
     () => Response.json({ carrier: "USPS", status: "VOIDED", refundStatus: ["INITIATED"] }),
@@ -206,6 +211,8 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     [400, { errors: [{ errorCode: "1070003", status: "VOIDED" }] }, "INITIATED"],
     [400, { errorCode: "1070003", errors: [{ status: "VOIDED" }] }, "INITIATED"],
     [200, { errorCode: "1070003", refundStatus: "APPROVED" }, "APPROVED"],
+    [200, { status: 200, errorCode: "1070003", refundStatus: "APPROVED" }, "APPROVED"],
+    [200, { refundStatus: "APPROVED" }, "APPROVED"],
     [200, { status: "VOIDED", errors: [{ status: "VOIDED" }] }, "INITIATED"],
     [200, { status: "VOIDED", message: "Shipment has already been cancelled." }, "INITIATED"],
     [200, { status: "VOIDED", refundStatus: "APPROVED" }, "APPROVED"],
