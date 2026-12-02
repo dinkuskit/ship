@@ -62,35 +62,39 @@ export interface AdminSettings { shipFrom: boolean; boxes: Box[]; postageConnect
 
 const outcomeOf = (pending: Promise<unknown>) => pending as Promise<Outcome>;
 
+function labelsAtOrBefore(labels: Label[], completedAt: string | undefined): Label[] {
+  if (!completedAt) return labels;
+  const completedMs = Date.parse(completedAt);
+  if (!Number.isFinite(completedMs)) return labels;
+  return labels.filter(label => {
+    const createdMs = Date.parse(label.createdAt);
+    return !Number.isFinite(createdMs) || createdMs <= completedMs;
+  });
+}
+
 function orderLabel(summary: OrderSummary): Label | null {
-  const { order, labels, labelAckedAt } = summary;
+  const { order, labels, labelDeliveredAt } = summary;
   // Any unresolved label (bought or cancel_pending) stays the order's label even when
   // Commerce advances the order version, so Check cancellation / Cancel stay reachable
   // and no second label is offered until it resolves (ship#119). Once Commerce has
-  // completed the order with a specific tracking number, check matching labels created
-  // at or before completed.at (including cancelled rows), preferring labels whose event
-  // Commerce actually acknowledged so a later repurchase reusing the same tracking is
-  // never wrongly targeted.
+  // completed the order, restrict to labels created at or before completed.at, preferring
+  // labels whose event Commerce actually observed (polled or acked) so a later repurchase
+  // reusing the same tracking is never wrongly targeted.
   if (order.status === "completed" && order.completed?.tracking) {
     const matching = labels.filter(label => label.tracking === order.completed?.tracking);
     const completedMs = Date.parse(order.completed.at);
-    const atOrBefore = Number.isFinite(completedMs)
-      ? matching.filter(label => {
-          const createdMs = Date.parse(label.createdAt);
-          return !Number.isFinite(createdMs) || createdMs <= completedMs;
-        })
-      : matching;
+    const atOrBefore = labelsAtOrBefore(matching, order.completed.at);
     if (atOrBefore.length === 0) return null;
-    if (labelAckedAt) {
-      const acked = atOrBefore.filter(label => Boolean(labelAckedAt[label.labelId]));
-      if (acked.length > 0) {
-        const ackedBefore = Number.isFinite(completedMs)
-          ? acked.filter(label => {
-              const ackMs = Date.parse(labelAckedAt[label.labelId]!);
-              return !Number.isFinite(ackMs) || ackMs <= completedMs;
+    if (labelDeliveredAt) {
+      const delivered = atOrBefore.filter(label => Boolean(labelDeliveredAt[label.labelId]));
+      if (delivered.length > 0) {
+        const deliveredBefore = Number.isFinite(completedMs)
+          ? delivered.filter(label => {
+              const delMs = Date.parse(labelDeliveredAt[label.labelId]!);
+              return !Number.isFinite(delMs) || delMs <= completedMs;
             })
-          : acked;
-        const chosen = (ackedBefore.length > 0 ? ackedBefore : acked).at(-1)!;
+          : delivered;
+        const chosen = (deliveredBefore.length > 0 ? deliveredBefore : delivered).at(-1)!;
         return chosen.status !== "cancelled" ? chosen : null;
       }
     }
@@ -99,8 +103,9 @@ function orderLabel(summary: OrderSummary): Label | null {
   }
   const unresolved = labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
   if (order.status === "completed") {
-    const pending = [...unresolved].reverse().find(label => label.status === "cancel_pending");
-    return pending ?? unresolved.at(-1) ?? null;
+    const eligible = labelsAtOrBefore(unresolved, order.completed?.at);
+    const pending = [...eligible].reverse().find(label => label.status === "cancel_pending");
+    return pending ?? eligible.at(-1) ?? null;
   }
   const pending = [...unresolved].reverse().find(label => label.status === "cancel_pending");
   if (pending) return pending;

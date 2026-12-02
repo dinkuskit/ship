@@ -93,12 +93,14 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     { errorCode: "1070003", message: "Unexpected carrier error." },
     { errorCode: "1070003", additionalInfo: "Shipment is still active." },
     { errorCode: "1070003", errorDescription: "Refund for transaction already posted!", additionalInfo: "Void window has passed." },
+    { errorCode: "1070003", errorDescription: "Refund for transaction already posted!", additionalInfo: "Unexpected carrier state." },
     { errorCode: "1070001", message: "Void window has not passed" },
     { errorCode: "1070001", message: "Unexpected carrier error." },
     { errorCode: "1070001", additionalInfo: "Shipment has already been cancelled." },
     { errorCode: "1070001", moreInformation: "Refund initiated." },
     { errorCode: "1070001", additionalInfo: "Shipment not found." },
     { errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed.", additionalInfo: "Shipment not found." },
+    { errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed.", additionalInfo: "Shipment could not be found." },
     { errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed.", additionalInfo: "Shipment has already been cancelled." },
     { errorCode: "9999999", message: "Shipment has already been cancelled." },
   ]) {
@@ -106,10 +108,11 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     await expect(voidLabel(config, "shipment-1"), JSON.stringify(mixed)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
   }
 
-  // Mixed errors arrays containing plain string entries must also trigger uncertainty/contradiction checks.
+  // Mixed errors arrays containing plain string or non-object entries must also fail closed.
   for (const mixedArray of [
     [{ errorCode: "1070001" }, "Shipment not found."],
     [{ errorCode: "1070003" }, "Shipment is still active."],
+    [{ errorCode: "1070001" }, 42],
   ]) {
     answer = () => Response.json({ errors: mixedArray }, { status: 400 });
     await expect(voidLabel(config, "shipment-1"), JSON.stringify(mixedArray)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });

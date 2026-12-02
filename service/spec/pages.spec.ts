@@ -118,19 +118,26 @@ test("a completed order rejects sole post-completion buys and prefers Commerce's
   expect(list).not.toContain("Cancellation unconfirmed");
   expect(list).not.toContain("Label bought");
 
-  // Sole label created strictly after completed.at must NOT become primary.
+  // Sole label created strictly after completed.at must NOT become primary (with or without completed.tracking).
   const soleLate = ordersPage("site:one", "owner@example.test", [{ ...summary, labels: [postCompletionBuy] }]);
   expect(soleLate).toContain("Completed");
   expect(soleLate).not.toContain("Label bought");
+  const noTrackingLate = ordersPage("site:one", "owner@example.test", [{
+    ...summary,
+    order: { ...summary.order, completed: { at: "2026-11-11T00:00:00Z" } },
+    labels: [postCompletionBuy],
+  }]);
+  expect(noTrackingLate).toContain("Completed");
+  expect(noTrackingLate).not.toContain("Label bought");
 
-  // Label A acknowledged by Commerce and cancelled + Label B reusing tracking <= completed.at -> selects A (Completed, not Label bought).
+  // Label A observed by Commerce (polled/acked) and cancelled + Label B reusing tracking <= completed.at -> selects A (Completed, not Label bought).
   const preCompletionReuse: Label = { ...label, labelId: "label:reuse", version: 1, tracking: label.tracking, createdAt: "2026-11-11T00:00:00Z", status: "bought" };
-  const ackedA: OrderSummary = {
+  const deliveredA: OrderSummary = {
     ...summary,
     labels: [cancelledCompleted, preCompletionReuse],
-    labelAckedAt: { "label:done": "2026-11-10T23:59:59Z" },
+    labelDeliveredAt: { "label:done": "2026-11-10T23:59:59Z" },
   };
-  const ackedList = ordersPage("site:one", "owner@example.test", [ackedA]);
+  const ackedList = ordersPage("site:one", "owner@example.test", [deliveredA]);
   expect(ackedList).toContain("Completed");
   expect(ackedList).not.toContain("Label bought");
 });

@@ -302,15 +302,17 @@ const ALREADY_CANCELLED_CODES = new Set(["1070003", "1070026", "1090011"]);
  */
 const STILL_VALID_CODE = "1070001";
 
-function pitneyErrors(body: unknown): Record<string, unknown>[] {
+function pitneyErrors(body: unknown): Record<string, unknown>[] | null {
   const errors = (body as { errors?: unknown } | undefined)?.errors;
   if (!Array.isArray(errors)) return [];
   const items: unknown[] = errors;
-  return items.flatMap((error: unknown) => {
-    if (typeof error === "string" && error.trim().length > 0) return [{ message: error }];
-    if (typeof error === "object" && error !== null) return [error as Record<string, unknown>];
-    return [];
-  });
+  const parsed: Record<string, unknown>[] = [];
+  for (const error of items) {
+    if (typeof error === "string" && error.trim().length > 0) parsed.push({ message: error });
+    else if (typeof error === "object" && error !== null && !Array.isArray(error)) parsed.push(error as Record<string, unknown>);
+    else return null;
+  }
+  return parsed;
 }
 
 function pitneyCode(record: Record<string, unknown>): string | null {
@@ -320,20 +322,9 @@ function pitneyCode(record: Record<string, unknown>): string | null {
   return null;
 }
 
-/** Primary carrier error fields used for classification (excludes supplementary additionalInfo). */
-function pitneyPrimaryWords(record: Record<string, unknown>): string[] {
-  return [record.message, record.errorDescription].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
-}
-
-/** All carrier error text fields, scanned for uncertainty and cross-outcome contradictions. */
+/** All carrier error text fields on a record; EVERY non-empty field must agree with the outcome. */
 function pitneyAllWords(record: Record<string, unknown>): string[] {
   return [record.message, record.errorDescription, record.additionalInfo, record.moreInformation]
-    .filter((value): value is string => typeof value === "string" && value.trim().length > 0);
-}
-
-/** Supplementary carrier error fields (used to reject contradictory or disagreeing code-only replies). */
-function pitneySupplementaryWords(record: Record<string, unknown>): string[] {
-  return [record.additionalInfo, record.moreInformation]
     .filter((value): value is string => typeof value === "string" && value.trim().length > 0);
 }
 
@@ -348,75 +339,50 @@ function hasErrorCode(record: Record<string, unknown>): boolean {
 }
 
 /**
- * Any uncertainty, missing-shipment, auth, or negation wording anywhere in the carrier
- * error payload disqualifies both confirmed-cancel and still-valid classification so the
- * label stays cancel_pending.
- */
-const UNCERTAIN_CARRIER_TEXT = /\b(?:cannot\s+(?:determine|confirm|verify)|unable\s+to|could\s+not\s+(?:determine|verify|confirm)|not\s+(?:confirmed|passed|voided|cancell?ed|been|found)|unconfirmed|has\s+not|does\s+not\s+exist|no\s+(?:such\s+)?(?:shipment|label|record)|invalid\s+(?:shipment|label|id|tracking|request)|unauthori[sz]ed|forbidden|unknown|uncertain|not\s+sure|may\s+have|might\s+have|whether)\b/i;
-
-/** Cross-outcome wording indicating cancellation/void/refund — disqualifies `labelStillValid`. */
-const CONTRADICTS_STILL_VALID = /\b(?:cancell?ed|voided|refund(?:ed)?|cancell?ation)\b/i;
-
-/** Cross-outcome wording indicating an active/used/unvoidable shipment — disqualifies `alreadyCancelled`. */
-const CONTRADICTS_ALREADY_CANCELLED = /\b(?:still\s+(?:active|valid|live)|already\s+(?:manifested|used|scanned|shipped|delivered|in\s+transit)|time\s+limit|void\s+window|cannot\s+(?:be\s+)?(?:void(?:ed)?|cancell?(?:ed)?)|no\s+longer\s+be\s+(?:voided|cancell?ed))\b/i;
-
-function payloadHasUncertainty(records: Record<string, unknown>[]): boolean {
-  return records.some(record => pitneyAllWords(record).some(text => UNCERTAIN_CARRIER_TEXT.test(text)));
-}
-
-/**
  * Anchored full-message carrier wording showing the shipment was already voided/cancelled.
- * Generic, uncertain, or merely-requested phrases ("Cannot void a shipment already used",
- * "Cannot determine whether...", "Refund already requested") must NOT match.
+ * Every non-empty text field across the error payload must match this predicate (no
+ * unrecognized or contradictory supplementary text may pass).
  */
 const ALREADY_CANCELLED_TEXT = /^(?:(?:the\s+|this\s+)?(?:shipment|label|parcel|transaction)\s+(?:has\s+|is\s+|was\s+)?already\s+(?:been\s+)?(?:cancell?ed|voided)|(?:the\s+|this\s+)?(?:cancell?ation|void|refund)(?:\s+for\s+(?:this\s+|the\s+)?(?:shipment|label|transaction))?\s+(?:has\s+|is\s+|was\s+)?already\s+(?:been\s+)?(?:initiated|posted|processed|completed|approved))$/i;
 
 /**
  * Anchored full-message carrier wording showing Pitney Bowes found the shipment and its
- * cancel/void window has passed (so the label is still live). Generic or uncertain phrases
- * ("Request time limit has passed", "Cannot determine whether the void window has passed")
- * must NOT match.
+ * cancel/void window has passed (so the label is still live). Every non-empty text field
+ * across the error payload must match this predicate.
  */
 const STILL_VALID_TEXT = /^(?:(?:the\s+|this\s+)?(?:cancel\s*shipment|void(?:\s+shipment)?)\s+(?:time\s+limit|window)\s+has\s+(?:passed|expired))$/i;
 
 /** PB's words or error code name a label that is already cancelled or voided: a retry after a lost reply. */
 function alreadyCancelled(body: unknown): boolean {
   const records = pitneyErrors(body);
-  if (records.length === 0 || payloadHasUncertainty(records)) return false;
-  if (records.some(record => pitneyAllWords(record).some(text => CONTRADICTS_ALREADY_CANCELLED.test(text) || STILL_VALID_TEXT.test(normalizeCarrierText(text))))) return false;
+  if (!records || records.length === 0) return false;
   return records.every(record => {
     const code = pitneyCode(record);
-    const words = pitneyPrimaryWords(record);
-    const textMatches = words.length > 0 && words.every(text => ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text)));
+    const words = pitneyAllWords(record);
+    const allTextMatches = words.length > 0 && words.every(text => ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text)));
     if (code !== null && ALREADY_CANCELLED_CODES.has(code)) {
-      if (words.length > 0) return textMatches;
-      const extra = pitneySupplementaryWords(record);
-      return extra.length === 0 || extra.every(text => ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text)));
+      return words.length === 0 || allTextMatches;
     }
-    return !hasErrorCode(record) && textMatches;
+    return !hasErrorCode(record) && allTextMatches;
   });
 }
 
 /**
  * PB found this shipment and showed it is still a live label: the void window
- * has passed. A generic or uncertain refusal ("can no longer be voided",
- * "Request time limit has passed", "Cannot determine whether...", a missing
- * shipment, an auth error) does not show that.
+ * has passed. Every non-empty text field across the payload must match; any
+ * unrecognized, uncertain, or contradictory message or additionalInfo fails closed.
  */
 function labelStillValid(body: unknown): boolean {
   const records = pitneyErrors(body);
-  if (records.length === 0 || payloadHasUncertainty(records)) return false;
-  if (records.some(record => pitneyAllWords(record).some(text => CONTRADICTS_STILL_VALID.test(text) || ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text))))) return false;
+  if (!records || records.length === 0) return false;
   return records.every(record => {
     const code = pitneyCode(record);
-    const words = pitneyPrimaryWords(record);
-    const textMatches = words.length > 0 && words.every(text => STILL_VALID_TEXT.test(normalizeCarrierText(text)));
+    const words = pitneyAllWords(record);
+    const allTextMatches = words.length > 0 && words.every(text => STILL_VALID_TEXT.test(normalizeCarrierText(text)));
     if (code === STILL_VALID_CODE) {
-      if (words.length > 0) return textMatches;
-      const extra = pitneySupplementaryWords(record);
-      return extra.length === 0 || extra.every(text => STILL_VALID_TEXT.test(normalizeCarrierText(text)));
+      return words.length === 0 || allTextMatches;
     }
-    return !hasErrorCode(record) && textMatches;
+    return !hasErrorCode(record) && allTextMatches;
   });
 }
 
