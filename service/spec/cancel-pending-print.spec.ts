@@ -158,7 +158,7 @@ async function expectNoPdf(response: Response) {
 }
 
 /** Pauses the real PDF download fetch until the test releases it, once every expected download has started. */
-function pausePdfDownloads(expected: number) {
+function pausePdfDownloads(expected: number, fail = false) {
   let entered = 0;
   let release: () => void = () => {};
   let markEntered: () => void = () => {};
@@ -168,6 +168,7 @@ function pausePdfDownloads(expected: number) {
     entered += 1;
     if (entered === expected) markEntered();
     await gate;
+    if (fail) return new Response("gone", { status: 404 });
     return new Response("%PDF-1.4 sandbox label", { headers: { "content-type": "application/pdf" } });
   };
   return { enteredAll, release: () => release() };
@@ -179,7 +180,7 @@ async function storedLabel(labelId: string) {
 }
 
 /** Starts both PDF routes against an empty stored PDF, cancels while their download is paused, then releases it. */
-async function cancelWhilePdfDownloads(uncertain: boolean) {
+async function cancelWhilePdfDownloads(uncertain: boolean, downloadFails = false) {
   await sendOrder();
   await setUp();
   const cookie = await signedIn();
@@ -189,7 +190,7 @@ async function cancelWhilePdfDownloads(uncertain: boolean) {
   await runInDurableObject(shipStore(), async (_, state) => {
     state.storage.sql.exec("UPDATE labels SET pdf = X'' WHERE label_id = ?", labelId);
   });
-  const paused = pausePdfDownloads(2);
+  const paused = pausePdfDownloads(2, downloadFails);
   // Read each body as soon as its response lands: a body left unread across later store calls is refused by the test runtime.
   const capture = async (pending: Promise<Response>) => {
     const response = await pending;
@@ -365,4 +366,34 @@ test("a PDF download that resumes after a confirmed cancellation returns no byte
   }
   expect(await storedLabel(labelId)).toEqual({ status: "cancelled", pdf_len: 0 });
   expect(await shipStore().labelPdf(labelId)).toBe("cancelled");
+});
+
+test("a PDF download that fails after a concurrent confirmed cancellation returns 409 Label cancelled instead of 503 not_ready", async () => {
+  const { labelId, cancel, printResponse, signedResponse } = await cancelWhilePdfDownloads(false, true);
+  expect(cancel.status).toBe(200);
+  for (const response of [printResponse, signedResponse]) {
+    expect(response.status).toBe(409);
+    expect(response.contentType).toContain("text/html");
+    expect(response.body).toContain("Label cancelled");
+    expect(response.body).not.toContain("Label PDF not ready");
+    expect(response.body).not.toContain("%PDF-");
+  }
+  expect(await storedLabel(labelId)).toEqual({ status: "cancelled", pdf_len: 0 });
+  expect(await shipStore().labelPdf(labelId)).toBe("cancelled");
+});
+
+test("a PDF download that fails after a concurrent uncertain cancellation returns 503 Cancellation not confirmed instead of not_ready", async () => {
+  const { labelId, cancel, printResponse, signedResponse } = await cancelWhilePdfDownloads(true, true);
+  expect(cancel.status).toBe(503);
+  expect(cancel.json.error).toMatchObject({ code: "CANCEL_UNCERTAIN" });
+  for (const response of [printResponse, signedResponse]) {
+    expect(response.status).toBe(503);
+    expect(response.contentType).toContain("text/html");
+    expect(response.body).toContain("Cancellation not confirmed");
+    expect(response.body).toContain("Check cancellation");
+    expect(response.body).not.toContain("Label PDF not ready");
+    expect(response.body).not.toContain("%PDF-");
+  }
+  expect(await storedLabel(labelId)).toEqual({ status: "cancel_pending", pdf_len: 0 });
+  expect(await shipStore().labelPdf(labelId)).toBe("cancel_pending");
 });

@@ -560,7 +560,7 @@ export class StoreShipping extends DurableObject<Env> {
       refuse("ORDER_CHANGED", "The order changed in Commerce since this page opened. Reload to see the latest.", 409);
     }
     if (order.status !== "processing") refuse("ALREADY_COMPLETED", "This order is already Completed in Commerce.", 409);
-    this.refuseIfLabeled(order.orderId, order.version);
+    this.refuseIfLabeled(order.orderId);
     if (!summary.address.ok) refuse("ADDRESS_PROBLEM", summary.address.problem, 409);
     const settings = await this.getSettings();
     if (!settings.shipFrom) refuse("NO_SHIP_FROM", "Add your ship-from address in Settings first.", 409);
@@ -579,13 +579,13 @@ export class StoreShipping extends DurableObject<Env> {
     return { order, settings, from, to, box, weightOz, service: service as ServiceCode, shipment };
   }
 
-  /** One live label per order version; a purchase still in flight counts too. */
-  private refuseIfLabeled(orderId: string, version: number): void {
+  /** One live label per order across all order versions; an unconfirmed cancel or in-flight purchase counts too. */
+  private refuseIfLabeled(orderId: string): void {
     // An unconfirmed cancellation is resolved before anything else: a replacement bought
     // now could leave two labels, or mail with one Pitney Bowes already voided.
-    const pending = this.sql.exec("SELECT 1 FROM labels WHERE order_id = ? AND version = ? AND status = 'cancel_pending'", orderId, version).toArray().length;
+    const pending = this.sql.exec("SELECT 1 FROM labels WHERE order_id = ? AND status = 'cancel_pending'", orderId).toArray().length;
     if (pending) refuse("CANCEL_UNCERTAIN", "This order has a label whose cancellation Ship could not confirm. Press Check cancellation on that label to resolve it before buying another.", 409);
-    const live = this.sql.exec("SELECT 1 FROM labels WHERE order_id = ? AND version = ? AND status = 'bought'", orderId, version).toArray().length;
+    const live = this.sql.exec("SELECT 1 FROM labels WHERE order_id = ? AND status = 'bought'", orderId).toArray().length;
     if (live) refuse("ALREADY_LABELED", "This order already has a label. Cancel it first to buy another.", 409);
   }
 
@@ -680,7 +680,7 @@ export class StoreShipping extends DurableObject<Env> {
       this.sql.exec("DELETE FROM purchases WHERE transaction_id = ? AND state = ?", earlier.transaction_id, earlier.state);
     }
     // Nothing above may have changed while Ship waited on Pitney Bowes.
-    this.refuseIfLabeled(order.orderId, order.version);
+    this.refuseIfLabeled(order.orderId);
     if (this.openPurchase(order.orderId)) refuse("LABEL_IN_PROGRESS", "Ship is buying a label for this order right now. Reload the page in a moment.", 409);
     const purchase: Purchase = {
       transaction_id: newTransactionId(), order_id: order.orderId, version: order.version, test: order.test ? 1 : 0, service: request.service,
@@ -802,35 +802,44 @@ export class StoreShipping extends DurableObject<Env> {
       const row = this.sql.exec<{ order_id: string; version: number; test: number; shipment_id: string | null; tracking: string; status: Label["status"] }>(
         "SELECT order_id, version, test, shipment_id, tracking, status FROM labels WHERE label_id = ? AND status IN ('bought', 'cancel_pending')", labelId).toArray()[0];
       if (!row) refuse("NOT_FOUND", "No label to cancel.", 404);
-      assertLabelStateTransition(row.status, "cancelled");
       let refund: string | null = null;
+      let currentStatus: Label["status"] = row.status;
       if (row.shipment_id || !row.test) {
         const config = pitneyConfig(this.env);
         if (!config || !row.shipment_id) refuse("POSTAGE_NOT_CONNECTED", "Pitney Bowes is not connected to Ship right now, so the label cannot be cancelled yet.", 503);
+        // Persist cancel_pending BEFORE awaiting Pitney Bowes's DELETE so a stalled reply,
+        // concurrent Commerce poll, or Worker restart can never leak voided tracking.
+        if (currentStatus === "bought") {
+          assertLabelStateTransition(currentStatus, "cancel_pending");
+          this.sql.exec("UPDATE labels SET status = 'cancel_pending' WHERE label_id = ? AND status = 'bought'", labelId);
+          currentStatus = "cancel_pending";
+        }
         try {
           refund = await voidLabel(config, row.shipment_id);
         } catch (error) {
-          if (error instanceof PitneyError && error.kind === "unknown") {
-            // The cancel was sent and Pitney Bowes gave no confirmed answer: the label may
-            // already be voided. Hold it (and its tracking) until a check resolves it.
+          if (error instanceof PitneyError && error.kind === "not_started") {
+            // Pitney Bowes could not be signed in to before DELETE was sent. Restore
+            // `bought` only if the label was `bought` before this attempt; an already
+            // `cancel_pending` label stays pending and uncertain.
             if (row.status === "bought") {
-              assertLabelStateTransition(row.status, "cancel_pending");
-              this.sql.exec("UPDATE labels SET status = 'cancel_pending' WHERE label_id = ? AND status = 'bought'", labelId);
+              assertLabelStateTransition(currentStatus, "bought");
+              this.sql.exec("UPDATE labels SET status = 'bought' WHERE label_id = ? AND status = 'cancel_pending'", labelId);
+              throw error;
             }
             refuse("CANCEL_UNCERTAIN", CANCEL_UNCERTAIN, 503);
           }
-          if (error instanceof PitneyError && error.kind === "refused" && row.status === "cancel_pending") {
-            if (!error.provesLabelValid) {
-              // This check did not show the label is still live, so the earlier lost
-              // cancel may have succeeded. Keep the tracking held back from Commerce.
-              refuse("CANCEL_UNCERTAIN", CANCEL_UNCERTAIN, 503);
-            }
-            assertLabelStateTransition(row.status, "bought");
+          if (error instanceof PitneyError && error.kind === "refused" && error.provesLabelValid) {
+            // Pitney Bowes definitively proved this shipment is still live (void window passed).
+            assertLabelStateTransition(currentStatus, "bought");
             this.sql.exec("UPDATE labels SET status = 'bought' WHERE label_id = ? AND status = 'cancel_pending'", labelId);
+            throw error;
           }
-          throw error;
+          // Any unknown/timeout/5xx, 401/403, or ambiguous 4xx refusal keeps cancel_pending
+          // persisted so voided tracking is held back until Check cancellation resolves it.
+          refuse("CANCEL_UNCERTAIN", CANCEL_UNCERTAIN, 503);
         }
       }
+      assertLabelStateTransition(currentStatus, "cancelled");
       const now = new Date().toISOString();
       this.sql.exec("UPDATE labels SET status = 'cancelled', cancelled_at = ?, refund = ? WHERE label_id = ? AND status IN ('bought', 'cancel_pending')",
         now, refund, labelId);
@@ -887,6 +896,11 @@ export class StoreShipping extends DurableObject<Env> {
       this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status NOT IN ('cancel_pending', 'cancelled')", pdf, labelId);
       return pdf;
     } catch {
+      // A concurrent cancel may have landed while the PDF download failed, so re-read status before reporting not_ready.
+      const current = this.sql.exec<{ status: Label["status"] }>("SELECT status FROM labels WHERE label_id = ?", labelId).toArray()[0];
+      if (!current) return null;
+      if (current.status === "cancel_pending") return "cancel_pending";
+      if (current.status === "cancelled") return "cancelled";
       return "not_ready";
     }
   }
@@ -1138,7 +1152,7 @@ export class StoreShipping extends DurableObject<Env> {
       const rows = this.sql.exec<{ event_id: string; order_id: string; version: number; carrier: string; tracking: string }>(
         `SELECT event_id, order_id, version, carrier, tracking FROM label_events WHERE acked_at IS NULL
           AND NOT EXISTS (SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id AND labels.version = label_events.version
-            AND labels.tracking = label_events.tracking AND labels.status = 'cancel_pending')
+            AND labels.tracking = label_events.tracking AND labels.status IN ('cancel_pending', 'cancelled'))
           ORDER BY seq LIMIT ?`,
         LABELS_PER_LIST).toArray();
       if (isolation(this.env)) for (const row of rows) {

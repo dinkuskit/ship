@@ -319,24 +319,38 @@ function pitneyWords(record: Record<string, unknown>): string[] {
   return [record.message, record.errorDescription, record.additionalInfo].filter((value): value is string => typeof value === "string");
 }
 
+/**
+ * Unambiguous carrier wording showing the shipment was already voided/cancelled.
+ * Generic phrases containing "already" and "void"/"cancel" (such as "Cannot void a
+ * shipment already used" or "already manifested") must NOT match here.
+ */
+const ALREADY_CANCELLED_TEXT = /\balready\s+(?:been\s+)?(?:cancell?ed|voided)\b|\b(?:cancell?ation|refund)\s+(?:has\s+)?already\s+(?:been\s+)?(?:initiated|posted|processed|submitted|requested|completed|approved)\b/i;
+
+/**
+ * Unambiguous carrier wording showing Pitney Bowes found the shipment and its
+ * cancel/void window has passed (so the label is still live). Generic phrases like
+ * "Request time limit has passed" must NOT match here.
+ */
+const STILL_VALID_TEXT = /\b(?:cancel\s*shipment|void(?:\s+shipment)?)\s+(?:time\s+limit|window)\s+has\s+(?:passed|expired)\b/i;
+
 /** PB's words or error code name a label that is already cancelled or voided: a retry after a lost reply. */
 function alreadyCancelled(body: unknown): boolean {
   return pitneyErrors(body).some(record => {
     const code = pitneyCode(record);
     if (code !== null && ALREADY_CANCELLED_CODES.has(code)) return true;
-    return pitneyWords(record).some(text => /already/i.test(text) && /cancel|void/i.test(text));
+    return pitneyWords(record).some(text => ALREADY_CANCELLED_TEXT.test(text));
   });
 }
 
 /**
  * PB found this shipment and showed it is still a live label: the void window
- * has passed. A generic refusal ("can no longer be voided", a missing shipment,
- * an auth error) does not show that.
+ * has passed. A generic refusal ("can no longer be voided", "Request time limit
+ * has passed", a missing shipment, an auth error) does not show that.
  */
 function labelStillValid(body: unknown): boolean {
   return pitneyErrors(body).some(record => {
     if (pitneyCode(record) === STILL_VALID_CODE) return true;
-    return pitneyWords(record).some(text => /time limit has passed/i.test(text));
+    return pitneyWords(record).some(text => STILL_VALID_TEXT.test(text));
   });
 }
 
@@ -366,8 +380,10 @@ export async function voidLabel(config: PbConfig, shipmentId: string): Promise<s
     throw new PitneyError("refused", refusalText(answer));
   }
   if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
-    if (alreadyCancelled(answer)) return "INITIATED";
-    throw new PitneyError("refused", refusalText(answer), null, labelStillValid(answer));
+    const cancelled = alreadyCancelled(answer);
+    const stillValid = labelStillValid(answer);
+    if (cancelled && !stillValid) return "INITIATED";
+    throw new PitneyError("refused", refusalText(answer), null, stillValid && !cancelled);
   }
   const status = answer?.status;
   if (response.ok && (status === "CANCELLED" || status === "CANCELED" || status === "VOIDED")) return "INITIATED";

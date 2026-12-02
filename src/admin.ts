@@ -65,11 +65,17 @@ function labelRequest(version: number, typed: NonNullable<OrderView["typed"]>, b
 
 /** The order as Ship has it right now, with a fresh five-minute print link when it has a live label. */
 async function openOrder(hosted: Ship, orderId: string, extra: Partial<OrderView> = {}, toast?: Toast | ((order: ShipOrder) => Toast)): Promise<BlockResponse> {
-  const { order, settings } = await hosted.order(orderId);
+  let { order, settings } = await hosted.order(orderId);
   if (typeof toast === "function") toast = toast(order);
   let printUrl: string | undefined;
-  if (order.label) {
-    try { printUrl = (await hosted.printLink(order.label.labelId)).url; } catch { /* the page says to open the order again */ }
+  if (order.label?.status === "bought") {
+    try {
+      printUrl = (await hosted.printLink(order.label.labelId)).url;
+    } catch (error) {
+      if (error instanceof ShipError && (error.code === "CANCEL_UNCERTAIN" || error.code === "LABEL_CANCELLED")) {
+        try { ({ order, settings } = await hosted.order(orderId)); } catch { /* render the order we already have */ }
+      }
+    }
   }
   return orderPage({ order, settings, siteId: hosted.siteId, printUrl, ...extra }, toast);
 }

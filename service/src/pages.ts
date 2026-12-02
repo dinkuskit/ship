@@ -68,9 +68,16 @@ function orderName(order: ShipOrder): string {
 }
 
 function liveLabel(summary: OrderSummary): Label | undefined {
-  // An unconfirmed cancellation keeps the label live here, so the order offers Check
-  // cancellation and no replacement until it resolves (ship#119).
-  return summary.labels.find(label => (label.status === "bought" || label.status === "cancel_pending") && label.version === summary.order.version);
+  // Any unresolved label (bought or cancel_pending) stays live even when Commerce
+  // advances the order version, so the order offers Check cancellation / Cancel and
+  // no replacement until it resolves (ship#119).
+  const unresolved = summary.labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
+  return [...unresolved].reverse().find(label => label.status === "cancel_pending")
+    ?? [...unresolved].reverse().find(label => label.version === summary.order.version)
+    ?? (summary.order.status === "completed"
+      ? unresolved.find(label => label.tracking === summary.order.completed?.tracking)
+      : undefined)
+    ?? unresolved.at(-1);
 }
 
 function addressBlock(address: ShipOrder["shipTo"]): string {

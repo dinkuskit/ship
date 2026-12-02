@@ -380,20 +380,59 @@ test("cancelling a label before Commerce polls retires its unacknowledged label 
   expect(pending.json[0]).toMatchObject({ orderId: "order:abc", version: 1, tracking: second.json.label.tracking });
 });
 
-test("a definite Pitney Bowes refusal (422) keeps the label bought and its tracking still reaches Commerce", async () => {
+test("a proving Pitney Bowes refusal (void window passed) returns the label to bought and its tracking still reaches Commerce", async () => {
   await sendOrder();
   const boxId = await setUp();
   const form = { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" };
   const bought = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form });
   expect(bought.status).toBe(201);
 
-  pbCancel = () => Response.json({ errors: [{ message: "This label can no longer be voided." }] }, { status: 422 });
+  pbCancel = () => Response.json({ errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }, { status: 400 });
   const refused = await call("POST", `/v1/admin/labels/${bought.json.label.labelId}/cancel`);
   expect(refused.status).toBe(422);
   expect(refused.json.error.code).toBe("PITNEY_BOWES_REFUSED");
   expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "bought" });
   expect((await call("GET", "/v1/admin/orders")).json.orders[0].labelStatus).toBe("bought");
   expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([expect.objectContaining({ tracking: "SANDBOX-TRACKING-A" })]);
+});
+
+test("while a cancel DELETE is in flight, cancel_pending is already persisted so concurrent Commerce polls and print links withhold tracking and PDF", async () => {
+  await sendOrder();
+  const boxId = await setUp();
+  const form = { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" };
+  const bought = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form });
+  expect(bought.status).toBe(201);
+  const labelId = bought.json.label.labelId as string;
+
+  let enteredDelete: () => void = () => {};
+  let releaseDelete: () => void = () => {};
+  const deleteStarted = new Promise<void>(resolve => { enteredDelete = resolve; });
+  const deleteGate = new Promise<void>(resolve => { releaseDelete = resolve; });
+  pbCancel = async () => {
+    enteredDelete();
+    await deleteGate;
+    return Response.json({ carrier: "USPS", status: "INITIATED", totalCarrierCharge: 9.35 });
+  };
+
+  const cancelPromise = call("POST", `/v1/admin/labels/${labelId}/cancel`);
+  await deleteStarted;
+
+  // Mid-DELETE (even before PB answers, or if the Worker restarts right here):
+  // SQLite already holds cancel_pending, Commerce gets nothing, print-link refuses, and re-buy is blocked.
+  expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "cancel_pending" });
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
+  const printRefused = await call("POST", `/v1/admin/labels/${labelId}/print-link`);
+  expect(printRefused.status).toBe(503);
+  expect(printRefused.json.error.code).toBe("CANCEL_UNCERTAIN");
+  const rebuyRefused = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form });
+  expect(rebuyRefused.status).toBe(409);
+  expect(rebuyRefused.json.error.code).toBe("CANCEL_UNCERTAIN");
+
+  releaseDelete();
+  const completed = await cancelPromise;
+  expect(completed.status).toBe(200);
+  expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "cancelled", refund: "INITIATED" });
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
 });
 
 test("a lost cancel reply (503) holds the label as cancel_pending, suppresses its tracking from Commerce, and a retry that confirms the cancel retires it for good", async () => {
@@ -459,34 +498,82 @@ test("a cancel_pending check that Pitney Bowes refuses without showing the label
   expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
 });
 
-test("HTTP 401 and HTTP 403 on a cancel_pending check keep the label pending and its tracking suppressed", async () => {
+test("HTTP 401, HTTP 403, and ambiguous 400 replies keep the label cancel_pending and its tracking suppressed", async () => {
   await sendOrder();
   const boxId = await setUp();
   const form = { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" };
   const bought = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form });
   expect(bought.status).toBe(201);
+  const labelId = bought.json.label.labelId as string;
 
-  // A first cancel answered 401 was not accepted, so a bought label stays bought.
-  pbCancel = () => Response.json({ errors: [{ errorCode: "1000032", message: "Authentication error occurred." }] }, { status: 401 });
-  const first = await call("POST", `/v1/admin/labels/${bought.json.label.labelId}/cancel`);
-  expect(first.status).toBe(422);
-  expect(first.json.error.code).toBe("PITNEY_BOWES_REFUSED");
-  expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "bought" });
-  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([expect.objectContaining({ tracking: "SANDBOX-TRACKING-A" })]);
-
-  pbCancel = () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 });
-  expect((await call("POST", `/v1/admin/labels/${bought.json.label.labelId}/cancel`)).json.error.code).toBe("CANCEL_UNCERTAIN");
-  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
-
-  for (const httpStatus of [401, 403]) {
-    pbCancel = () => Response.json({ errors: [{ errorCode: "1000033", message: "Unauthorized API Access for given credentials." }] }, { status: httpStatus });
-    const checked = await call("POST", `/v1/admin/labels/${bought.json.label.labelId}/cancel`);
-    expect(checked.status, String(httpStatus)).toBe(503);
-    expect(checked.json.error.code).toBe("CANCEL_UNCERTAIN");
-    expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "cancel_pending" });
-    expect((await call("GET", "/v1/admin/orders")).json.orders[0].labelStatus).toBe("cancel_pending");
-    expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
+  // Once cancel_pending is persisted before calling Pitney Bowes, HTTP 401/403 and ambiguous 400
+  // messages (including already-used and generic request time limit errors) never prove the label
+  // is still valid and never classify it as cancelled; cancel_pending and tracking suppression stay put.
+  for (const [label, reply] of [
+    ["401 auth", () => Response.json({ errors: [{ errorCode: "1000032", message: "Authentication error occurred." }] }, { status: 401 })],
+    ["403 auth", () => Response.json({ errors: [{ errorCode: "1000033", message: "Unauthorized API Access for given credentials." }] }, { status: 403 })],
+    ["400 already used", () => Response.json({ errors: [{ message: "Cannot void a shipment already used" }] }, { status: 400 })],
+    ["400 request time limit", () => Response.json({ errors: [{ message: "Request time limit has passed" }] }, { status: 400 })],
+    ["422 generic", () => Response.json({ errors: [{ message: "This label can no longer be voided." }] }, { status: 422 })],
+  ] as const) {
+    pbCancel = reply;
+    const checked = await call("POST", `/v1/admin/labels/${labelId}/cancel`);
+    expect(checked.status, label).toBe(503);
+    expect(checked.json.error.code, label).toBe("CANCEL_UNCERTAIN");
+    expect((await shipStore().orderSummary("order:abc"))!.labels[0], label).toMatchObject({ status: "cancel_pending" });
+    expect((await call("GET", "/v1/admin/orders")).json.orders[0].labelStatus, label).toBe("cancel_pending");
+    expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json, label).toEqual([]);
   }
+});
+
+test("an order advancing from v1 to v2 keeps an unresolved v1 bought or cancel_pending label visible in admin and blocks a second buy until cancelled", async () => {
+  await sendOrder({ version: 1 });
+  const boxId = await setUp();
+  const bought = await call("POST", "/v1/admin/orders/order%3Aabc/labels", {
+    body: { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" },
+  });
+  expect(bought.status).toBe(201);
+  const v1LabelId = bought.json.label.labelId as string;
+
+  // Commerce advances the still-processing order to v2 (e.g. updated item weight or address edit).
+  await sendOrder({ version: 2, status: "processing" });
+
+  // The v1 bought label MUST still surface on the v2 admin order view and list, and block buying a v2 label.
+  const shownBought = await call("GET", "/v1/admin/orders/order%3Aabc");
+  expect(shownBought.json.order).toMatchObject({ version: 2, status: "processing", label: { labelId: v1LabelId, version: 1, status: "bought" } });
+  expect((await call("GET", "/v1/admin/orders")).json.orders[0]).toMatchObject({ version: 2, labelStatus: "bought" });
+  const v2BuyWhileBought = await call("POST", "/v1/admin/orders/order%3Aabc/labels", {
+    body: { version: 2, boxId, weightOz: 28, service: "PM", by: "staff@example.test" },
+  });
+  expect(v2BuyWhileBought.status).toBe(409);
+  expect(v2BuyWhileBought.json.error.code).toBe("ALREADY_LABELED");
+  const v2QuoteWhileBought = await call("POST", "/v1/admin/orders/order%3Aabc/prices", {
+    body: { version: 2, boxId, weightOz: 28 },
+  });
+  expect(v2QuoteWhileBought.status).toBe(409);
+  expect(v2QuoteWhileBought.json.error.code).toBe("ALREADY_LABELED");
+
+  // Cancelling the v1 label with a lost PB reply puts it into cancel_pending; v2 MUST still surface it and block a second buy.
+  pbCancel = () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 });
+  expect((await call("POST", `/v1/admin/labels/${v1LabelId}/cancel`)).json.error.code).toBe("CANCEL_UNCERTAIN");
+  const shownPending = await call("GET", "/v1/admin/orders/order%3Aabc");
+  expect(shownPending.json.order).toMatchObject({ version: 2, status: "processing", label: { labelId: v1LabelId, version: 1, status: "cancel_pending" } });
+  expect((await call("GET", "/v1/admin/orders")).json.orders[0]).toMatchObject({ version: 2, labelStatus: "cancel_pending" });
+  const v2BuyWhilePending = await call("POST", "/v1/admin/orders/order%3Aabc/labels", {
+    body: { version: 2, boxId, weightOz: 28, service: "PM", by: "staff@example.test" },
+  });
+  expect(v2BuyWhilePending.status).toBe(409);
+  expect(v2BuyWhilePending.json.error.code).toBe("CANCEL_UNCERTAIN");
+
+  // Once the v1 cancellation is confirmed, v2 clears and allows buying a fresh label.
+  pbCancel = null;
+  expect((await call("POST", `/v1/admin/labels/${v1LabelId}/cancel`)).status).toBe(200);
+  expect((await call("GET", "/v1/admin/orders/order%3Aabc")).json.order).toMatchObject({ version: 2, label: null });
+  const v2BuyAfterCancel = await call("POST", "/v1/admin/orders/order%3Aabc/labels", {
+    body: { version: 2, boxId, weightOz: 28, service: "GA", kind: "practice", by: "staff@example.test" },
+  });
+  expect(v2BuyAfterCancel.status).toBe(201);
+  expect(v2BuyAfterCancel.json.label).toMatchObject({ version: 2, status: "bought" });
 });
 
 test("a cancel_pending check that shows the void window has passed makes the label bought again and releases its tracking once", async () => {

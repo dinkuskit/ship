@@ -63,12 +63,18 @@ export interface AdminSettings { shipFrom: boolean; boxes: Box[]; postageConnect
 const outcomeOf = (pending: Promise<unknown>) => pending as Promise<Outcome>;
 
 function orderLabel(order: OrderSummary["order"], labels: Label[]): Label | null {
-  // A label whose cancellation is unconfirmed stays the order's label, so its page offers
-  // Check cancellation instead of a fresh buy (ship#119).
-  const bought = labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
-  const current = bought.find(label => label.version === order.version);
-  if (current || order.status !== "completed") return current ?? null;
-  return bought.find(label => label.tracking === order.completed?.tracking) ?? bought.at(-1) ?? null;
+  // Any unresolved label (bought or cancel_pending) stays the order's label even when
+  // Commerce advances the order version, so Check cancellation / Cancel stay reachable
+  // and no second label is offered until it resolves (ship#119).
+  const unresolved = labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
+  const pending = [...unresolved].reverse().find(label => label.status === "cancel_pending");
+  if (pending) return pending;
+  const current = [...unresolved].reverse().find(label => label.version === order.version);
+  if (current) return current;
+  if (order.status === "completed") {
+    return unresolved.find(label => label.tracking === order.completed?.tracking) ?? unresolved.at(-1) ?? null;
+  }
+  return unresolved.at(-1) ?? null;
 }
 
 function adminOrder(summary: OrderSummary): AdminOrder {

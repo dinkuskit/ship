@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { orderPage } from "../src/pages";
+import { orderPage, ordersPage } from "../src/pages";
 import type { Label, OrderSummary, Settings } from "../src/store";
 
 const box = { boxId: "box-1", name: "Small <box>", lengthIn: 8, widthIn: 6, heightIn: 4, weightOz: 3 };
@@ -85,4 +85,25 @@ test("a label whose cancellation is unconfirmed says so, is not offered for prin
   expect(html).not.toContain("Cancel label</button>");
   // No replacement label can be made until the cancel is resolved.
   expect(html).not.toContain("Make sandbox label");
+});
+
+test("an order advancing to v2 keeps an unresolved v1 bought or cancel_pending label live on owner pages and hides the buy form", () => {
+  for (const status of ["cancel_pending", "bought"] as const) {
+    const v1Label: Label = { ...label, version: 1, status };
+    const v2Order: OrderSummary = {
+      ...summary,
+      order: { ...summary.order, version: 2, status: "processing", completed: null },
+      labels: [v1Label],
+    };
+    const detail = orderPage("site:one", "owner@example.test", v2Order, settings);
+    const list = ordersPage("site:one", "owner@example.test", [v2Order]);
+    expect(detail).not.toContain("Make sandbox label");
+    if (status === "cancel_pending") {
+      expect(detail).toContain("Check cancellation</button>");
+      expect(list).toContain("Cancellation unconfirmed");
+    } else {
+      expect(detail).toContain("This order has a label.");
+      expect(list).toContain("Label bought");
+    }
+  }
 });

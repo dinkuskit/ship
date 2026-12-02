@@ -58,6 +58,20 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
   await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
   answer = () => Response.json({ errors: [{ message: "Cancelshipment time limit has passed." }] }, { status: 400 });
   await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
+  answer = () => Response.json({ errors: [{ message: "Void window has passed." }] }, { status: 400 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
+
+  // Ambiguous 400 messages must NOT be misclassified as cancelled OR as still-valid proof.
+  for (const ambiguous of [
+    "Cannot void a shipment already used",
+    "Cannot cancel a shipment already manifested",
+    "Cannot cancel shipment that has already been scanned",
+    "Request time limit has passed",
+    "Time limit has passed",
+  ]) {
+    answer = () => Response.json({ errors: [{ message: ambiguous }] }, { status: 400 });
+    await expect(voidLabel(config, "shipment-1"), ambiguous).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+  }
 
   // The cancel was sent but no confirmed answer came back: Pitney Bowes may have voided it.
   for (const lost of [
@@ -72,8 +86,14 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
   }
 
   // A retry that finds the label already cancelled/voided is a confirmed cancel, not a refusal.
-  answer = () => Response.json({ errors: [{ message: "Shipment has already been cancelled." }] }, { status: 400 });
-  await expect(voidLabel(config, "shipment-1")).resolves.toBe("INITIATED");
+  for (const cancelledText of [
+    "Shipment has already been cancelled.",
+    "Label is already voided.",
+    "Cancellation already initiated.",
+  ]) {
+    answer = () => Response.json({ errors: [{ message: cancelledText }] }, { status: 400 });
+    await expect(voidLabel(config, "shipment-1"), cancelledText).resolves.toBe("INITIATED");
+  }
   // The documented code counts even when the words do not say cancelled.
   answer = () => Response.json({ errors: [{ errorCode: "1070003", errorDescription: "Refund for transaction already posted!" }] }, { status: 400 });
   await expect(voidLabel(config, "shipment-1")).resolves.toBe("INITIATED");
