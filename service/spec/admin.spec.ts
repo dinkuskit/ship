@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import worker from "../src/worker";
@@ -1120,6 +1120,62 @@ test("a completed order enforces completed.at (with or without tracking), fails 
   expect((await call("GET", "/v1/admin/orders/order%3Ar22-pend-late-ack")).json.order.label).toBeNull();
   expect((await call("GET", "/v1/admin/orders/order%3Ar22-repoll-null")).json.order.label).toBeNull();
 
+  // Case 3h (R23-1, R23-2, R23-3):
+  // (1) Two pre-upgrade NULL-ID bought labels sharing tracking (v1 A re-polled AFTER completed.at,
+  //     v2 B acked BEFORE completed.at): A's pre-upgrade NULL-ID row vetoes B while A is bought AND
+  //     after A transitions bought -> cancel_pending -> 1070001 bought!
+  // (2) Pre-upgrade NULL-ID A retired on cancel with lost ACK (retired = 1, polled_at = NULL,
+  //     acked_at = NULL) + polled replacement B sharing tracking -> A vetoes B (order.label = null)!
+  // (3) Pre-upgrade NULL-ID label created before manual tracking-less completion, first polled AFTER
+  //     completed.at, then moved to cancel_pending -> NOT promoted to order.label (stays null), while
+  //     remaining visible in order.labels and labelStatus = "cancel_pending"!
+  await sendOrder({
+    orderId: "order:r23-repoll-bought", number: 1059, version: 3, status: "completed",
+    completed: { at: "2026-10-19T23:00:00.000Z", carrier: "USPS", tracking: "TRACK-R23-RB" },
+  });
+  await sendOrder({
+    orderId: "order:r23-lost-ack-retire", number: 1060, version: 3, status: "completed",
+    completed: { at: "2026-10-19T23:00:00.000Z", carrier: "USPS", tracking: "TRACK-R23-LA" },
+  });
+  await sendOrder({
+    orderId: "order:r23-manual-postpoll-pend", number: 1061, version: 2, status: "completed",
+    completed: { at: "2026-10-19T23:00:00.000Z" },
+  });
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const sql = state.storage.sql;
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_r23_rb_a', 'order:r23-repoll-bought', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-R23-RB', x'', 'bought', 'staff@example.test', '2026-10-19T22:00:00.000Z', 935, 'SHIP-R23-RBA')`, box);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, polled_at, retired) VALUES ('lbl_r23_rb_a', 'order:r23-repoll-bought', 1, 'USPS', 'TRACK-R23-RB', '2026-10-19T22:00:00.000Z', '2026-10-19T23:05:00.000Z', 0)");
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_r23_rb_b', 'order:r23-repoll-bought', 2, 1, 'PM', ?, 28, 'USPS', 'TRACK-R23-RB', x'', 'bought', 'staff@example.test', '2026-10-19T22:05:00.000Z', 935, 'SHIP-R23-RBB')`, box);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at, retired) VALUES ('lbl_r23_rb_b', 'order:r23-repoll-bought', 2, 'USPS', 'TRACK-R23-RB', '2026-10-19T22:05:00.000Z', '2026-10-19T22:50:00.000Z', 0)");
+
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at, price_cents, shipment_id)
+      VALUES ('label_r23_la_a', 'order:r23-lost-ack-retire', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-R23-LA', x'', 'cancelled', 'staff@example.test', '2026-10-19T22:00:00.000Z', '2026-10-19T22:01:00.000Z', 935, 'SHIP-R23-LAA')`, box);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, retired, polled_at, acked_at) VALUES ('lbl_r23_la_a', 'order:r23-lost-ack-retire', 1, 'USPS', 'TRACK-R23-LA', '2026-10-19T22:00:00.000Z', 1, NULL, NULL)");
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_r23_la_b', 'order:r23-lost-ack-retire', 2, 1, 'PM', ?, 28, 'USPS', 'TRACK-R23-LA', x'', 'bought', 'staff@example.test', '2026-10-19T22:05:00.000Z', 935, 'SHIP-R23-LAB')`, box);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, label_id, polled_at) VALUES ('lbl_r23_la_b', 'order:r23-lost-ack-retire', 2, 'USPS', 'TRACK-R23-LA', '2026-10-19T22:05:00.000Z', 'label_r23_la_b', '2026-10-19T22:50:00.000Z')");
+
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_r23_mp', 'order:r23-manual-postpoll-pend', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-R23-MP', x'', 'cancel_pending', 'staff@example.test', '2026-10-19T22:00:00.000Z', 935, 'SHIP-R23-MP')`, box);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, polled_at, retired) VALUES ('lbl_r23_mp', 'order:r23-manual-postpoll-pend', 1, 'USPS', 'TRACK-R23-MP', '2026-10-19T22:00:00.000Z', '2026-10-19T23:05:00.000Z', 0)");
+  });
+  expect((await call("GET", "/v1/admin/orders/order%3Ar23-repoll-bought")).json.order.label).toBeNull();
+  pbCancel = () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 });
+  expect((await call("POST", "/v1/admin/labels/label_r23_rb_a/cancel")).status).toBe(503);
+  expect((await call("GET", "/v1/admin/orders/order%3Ar23-repoll-bought")).json.order.label).toBeNull();
+  pbCancel = () => Response.json({ errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }, { status: 400 });
+  expect((await call("POST", "/v1/admin/labels/label_r23_rb_a/cancel")).status).toBe(422);
+  pbCancel = null;
+  expect((await call("GET", "/v1/admin/orders/order%3Ar23-repoll-bought")).json.order.label).toBeNull();
+  expect((await call("GET", "/v1/admin/orders/order%3Ar23-lost-ack-retire")).json.order.label).toBeNull();
+  const r23MpDetail = (await call("GET", "/v1/admin/orders/order%3Ar23-manual-postpoll-pend")).json.order;
+  expect(r23MpDetail.label).toBeNull();
+  expect(r23MpDetail.labels).toEqual([expect.objectContaining({ labelId: "label_r23_mp", status: "cancel_pending" })]);
+  const r23MpRow = (await call("GET", "/v1/admin/orders")).json.orders.find((r: { orderId: string }) => r.orderId === "order:r23-manual-postpoll-pend");
+  expect(r23MpRow).toMatchObject({ status: "completed", labelStatus: "cancel_pending" });
+
   // Case 3e (R20-6): Manual tracking-less completion while an unpolled label is cancel_pending keeps
   // order.label = null on detail, retains the pending label in order.labels, and reports labelStatus = "cancel_pending" on the list!
   await sendOrder({
@@ -1961,23 +2017,41 @@ test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed track
   });
   expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json.some((e: { eventId: string }) => e.eventId === "ev_r22_hn")).toBe(true);
 
-  // Chunked backfill: seed 30 candidate orders (> 25 chunk size); first chunk checkpoints at order 25 and
-  // returns true, then ensureBackfill finishes orders 26..30, writes v="6", and deletes cursor!
-  await runInDurableObject(shipStore(), async (instance, state) => {
+  // Incremental bounded chunked backfill (R23-4): seed 60 candidate orders (> 2 chunks of 25).
+  // One GET /v1/labels poll runs AT MOST 1 chunk (orders 1..25), checkpoints the cursor, schedules
+  // a follow-up DO alarm, and immediately serves events; each alarm runs 1 more chunk until done!
+  await runInDurableObject(shipStore(), async (_, state) => {
     const sql = state.storage.sql;
     sql.exec("UPDATE label_events SET acked_at = '2026-10-19T23:59:00.000Z' WHERE acked_at IS NULL");
-    for (let i = 1; i <= 30; i++) {
+    for (let i = 1; i <= 60; i++) {
       const oid = `order:zz-chunk-${String(i).padStart(2, "0")}`;
       sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES (?, ?, 1, 'USPS', ?, '2026-10-19T22:00:00.000Z')",
         `ev_chunk_${i}`, oid, `TRK-CHUNK-${i}`);
     }
     sql.exec("DELETE FROM store_meta WHERE key IN ('legacy_events_backfill_v', 'legacy_events_backfill_cursor')");
-    const hasMore = (instance as unknown as { backfillLegacyChunk(limit?: number): boolean }).backfillLegacyChunk(25);
-    expect(hasMore).toBe(true);
+    await state.storage.deleteAlarm();
+  });
+  const chunkPoll = await call("GET", "/v1/labels", { scope: "ship:orders" });
+  expect(chunkPoll.status).toBe(200);
+  expect(chunkPoll.json.length).toBeGreaterThan(0);
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const sql = state.storage.sql;
     expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'legacy_events_backfill_cursor'").one().value).toBe("order:zz-chunk-25");
     expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'legacy_events_backfill_v'").toArray()).toEqual([]);
-    await (instance as unknown as { ensureBackfill(): Promise<void> }).ensureBackfill();
+    expect(await state.storage.getAlarm()).not.toBeNull();
+  });
+  await runDurableObjectAlarm(shipStore());
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const sql = state.storage.sql;
+    expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'legacy_events_backfill_cursor'").one().value).toBe("order:zz-chunk-50");
+    expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'legacy_events_backfill_v'").toArray()).toEqual([]);
+    expect(await state.storage.getAlarm()).not.toBeNull();
+  });
+  await runDurableObjectAlarm(shipStore());
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const sql = state.storage.sql;
     expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'legacy_events_backfill_v'").one().value).toBe("6");
     expect(sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'legacy_events_backfill_cursor'").toArray()).toEqual([]);
+    expect(await state.storage.getAlarm()).toBeNull();
   });
 });

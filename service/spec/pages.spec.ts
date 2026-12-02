@@ -218,4 +218,24 @@ test("a completed order rejects sole post-completion buys and prefers Commerce's
   }]);
   expect(wrongCarrierNoTrack).toContain("Completed");
   expect(wrongCarrierNoTrack).not.toContain("In transit");
+
+  // Ambiguity veto via labelPossiblyDeliveredAt fails closed (both with tracking and tracking-less),
+  // even when only one label has a proven pre-completion observation in labelDeliveredAt.
+  const vetoWithTrack = ordersPage("site:one", "owner@example.test", [{
+    ...summary,
+    labels: [cancelledCompleted, { ...earlierInTransit, tracking: cancelledCompleted.tracking }],
+    labelDeliveredAt: { "label:early": "2026-11-10T23:00:00Z" },
+    labelPossiblyDeliveredAt: { "label:done": "2026-11-10T22:00:00Z", "label:early": "2026-11-10T23:00:00Z" },
+  }]);
+  expect(vetoWithTrack).toContain("Completed");
+  expect(vetoWithTrack).not.toContain("In transit");
+  const vetoNoTrack = ordersPage("site:one", "owner@example.test", [{
+    ...summary,
+    order: { ...summary.order, completed: { at: "2026-11-11T00:00:00Z" } },
+    labels: [cancelledCompleted, earlierInTransit],
+    labelDeliveredAt: { "label:early": "2026-11-10T23:00:00Z" },
+    labelPossiblyDeliveredAt: { "label:done": "2026-11-10T22:00:00Z", "label:early": "2026-11-10T23:00:00Z" },
+  }]);
+  expect(vetoNoTrack).toContain("Completed");
+  expect(vetoNoTrack).not.toContain("In transit");
 });

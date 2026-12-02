@@ -122,7 +122,15 @@ const EMAILS_PER_ALARM = 25;
 const TRACKING_RETRY_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000, 12 * 3_600_000];
 /** Waiting "open this order" handoffs kept per store, one per admin; the oldest make room. */
 const ADMIN_OPEN_MAX = 50;
-export interface OrderSummary { order: ShipOrder; labels: Label[]; address: LabelAddress; labelDeliveredAt?: Record<string, string> }
+export interface OrderSummary {
+  order: ShipOrder;
+  labels: Label[];
+  address: LabelAddress;
+  /** Earliest proven Commerce observation time (`polled_at` / `acked_at`) per label. */
+  labelDeliveredAt?: Record<string, string>;
+  /** Earliest time Commerce could have observed each label (including pre-upgrade `label_id IS NULL` rows whose poll predated `polled_at`), used solely as an ambiguity veto. */
+  labelPossiblyDeliveredAt?: Record<string, string>;
+}
 
 type Fields = Record<string, unknown>;
 
@@ -201,6 +209,7 @@ const JS_WHITESPACE = " \t\n\v\f\r\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u20
 const SQL_JS_WS = `'${JS_WHITESPACE}'`;
 const MAX_LAZY_RETIRE_PER_POLL = LABELS_PER_LIST;
 const BACKFILL_CHUNK_ORDERS = 25;
+const BACKFILL_ALARM_DELAY_MS = 1_000;
 
 interface LabelMeta {
   labelId: string;
@@ -411,7 +420,7 @@ export class StoreShipping extends DurableObject<Env> {
   /**
    * Processes at most `limit` orders strictly past `legacy_events_backfill_cursor` using the
    * partial index `label_events_backfill_order` (never materializing the full backlog or touching
-   * fully-ACKed historical orders). Returns `true` when more chunks remain for `ensureBackfill()`.
+   * fully-ACKed historical orders). Returns `true` when more chunks remain for `advanceBackfill()`.
    */
   private backfillLegacyChunk(limit = BACKFILL_CHUNK_ORDERS): boolean {
     if (this.meta("legacy_events_backfill_v") === "6") return false;
@@ -505,11 +514,11 @@ export class StoreShipping extends DurableObject<Env> {
     this.backfillLegacyChunk(BACKFILL_CHUNK_ORDERS);
   }
 
-  /** Finishes any remaining backfill chunks across durable per-chunk storage sync boundaries. */
-  private async ensureBackfill(): Promise<void> {
+  /** Processes at most one bounded backfill chunk and schedules a follow-up alarm when more remain. */
+  private async advanceBackfill(): Promise<void> {
     if (this.meta("legacy_events_backfill_v") === "6") return;
-    while (this.backfillLegacyChunk(BACKFILL_CHUNK_ORDERS)) {
-      await this.ctx.storage.sync();
+    if (this.backfillLegacyChunk(BACKFILL_CHUNK_ORDERS)) {
+      await this.wakeAt(Date.now() + BACKFILL_ALARM_DELAY_MS);
     }
   }
 
@@ -972,12 +981,14 @@ export class StoreShipping extends DurableObject<Env> {
   }
 
   /**
-   * Earliest time Commerce observed each label's event (first poll or acknowledgement),
-   * excluding unpolled events retired on cancel (retired = 1 or legacy acked_at = cancelled_at).
-   * Groups unbound labels by createdAt per (version, carrier, tracking) key so attribution runs in
-   * O(E log L + L) and post-cancel replacement polls never falsely credit an earlier cancelled label.
+   * Computes two observation maps per label for completed-order attribution in O(E log L + L):
+   * - `deliveredAt`: earliest *proven* Commerce observation (`polled_at` / `acked_at`, never backdated
+   *   to `created_at`), used as the sole source of promotion eligibility.
+   * - `possiblyDeliveredAt`: earliest time Commerce *could* have observed the label, including
+   *   pre-upgrade `label_id IS NULL` rows whose `origin/main` poll was never recorded in `polled_at`
+   *   (even if re-polled later or retired with a lost ACK), used solely as an ambiguity veto.
    */
-  private deliveredLabelsFor(orderId: string, labels: Label[]): Record<string, string> {
+  private deliveredLabelsFor(orderId: string, labels: Label[]): { deliveredAt: Record<string, string>; possiblyDeliveredAt: Record<string, string> } {
     const rows = this.sql.exec<{ label_id: string | null; version: number; carrier: string; tracking: string; created_at: string; polled_at: string | null; acked_at: string | null; retired: number }>(
       "SELECT label_id, version, carrier, tracking, created_at, polled_at, acked_at, retired FROM label_events WHERE order_id = ? ORDER BY seq ASC", orderId).toArray();
     const byId = new Map<string, Label>();
@@ -985,7 +996,7 @@ export class StoreShipping extends DurableObject<Env> {
     const boundIds = new Set<string>();
     for (const row of rows) if (row.label_id !== null && byId.has(row.label_id)) boundIds.add(row.label_id);
     interface GroupEntry { label: Label; endAt: string | null; endMs: number }
-    interface TimestampGroup { createdAt: string; createdMs: number; entries: GroupEntry[]; suffixMin: (string | null)[]; cancelledSuffixMin: (string | null)[] }
+    interface TimestampGroup { createdAt: string; createdMs: number; entries: GroupEntry[]; provenSuffixMin: (string | null)[]; possibleSuffixMin: (string | null)[] }
     interface GroupIndex { groups: TimestampGroup[]; size: number; maxEnd: number[] }
     const groupsByKey = new Map<string, TimestampGroup[]>();
     const allGroupsByTrack = new Map<string, TimestampGroup[]>();
@@ -1006,7 +1017,7 @@ export class StoreShipping extends DurableObject<Env> {
       if (last && (Number.isFinite(createdMs) && Number.isFinite(last.createdMs) ? last.createdMs === createdMs : last.createdAt === label.createdAt)) {
         last.entries.push(entry);
       } else {
-        groups.push({ createdAt: label.createdAt, createdMs, entries: [entry], suffixMin: [], cancelledSuffixMin: [] });
+        groups.push({ createdAt: label.createdAt, createdMs, entries: [entry], provenSuffixMin: [], possibleSuffixMin: [] });
       }
     };
     for (const label of labels) {
@@ -1031,8 +1042,8 @@ export class StoreShipping extends DurableObject<Env> {
           if (group.entries.length > 1) {
             group.entries.sort((a, b) => a.endMs !== b.endMs ? a.endMs - b.endMs : (a.endAt ?? "\uffff").localeCompare(b.endAt ?? "\uffff"));
           }
-          group.suffixMin = new Array<string | null>(group.entries.length).fill(null);
-          group.cancelledSuffixMin = new Array<string | null>(group.entries.length).fill(null);
+          group.provenSuffixMin = new Array<string | null>(group.entries.length).fill(null);
+          group.possibleSuffixMin = new Array<string | null>(group.entries.length).fill(null);
         }
         let size = 1;
         while (size < groups.length) size <<= 1;
@@ -1049,10 +1060,11 @@ export class StoreShipping extends DurableObject<Env> {
     };
     const indexByKey = buildGroupIndexMap(groupsByKey);
     const allIndexByTrack = buildGroupIndexMap(allGroupsByTrack);
-    const out: Record<string, string> = {};
-    const recordEarliest = (labelId: string, deliveredAt: string) => {
-      const prev = out[labelId];
-      if (!prev || isEarlierTimestamp(deliveredAt, prev)) out[labelId] = deliveredAt;
+    const deliveredAt: Record<string, string> = {};
+    const possiblyDeliveredAt: Record<string, string> = {};
+    const recordEarliest = (target: Record<string, string>, labelId: string, at: string) => {
+      const prev = target[labelId];
+      if (!prev || isEarlierTimestamp(at, prev)) target[labelId] = at;
     };
     const findGroupIdx = (groups: TimestampGroup[], eventCreatedAt: string): number => {
       const eventMs = Date.parse(eventCreatedAt);
@@ -1098,20 +1110,21 @@ export class StoreShipping extends DurableObject<Env> {
       return lo;
     };
     for (const row of rows) {
-      // Ship retirement leaves acked_at = NULL, so ANY row with acked_at IS NOT NULL (even if
-      // retired = 1 and polled_at IS NULL from a late ACK of an origin/main poll) was genuinely observed.
-      // For any non-bought label (cancelled OR cancel_pending), a pre-upgrade NULL-id row may have been
-      // polled on origin/main before completed.at even if a post-upgrade retry stamped polled_at or a late
-      // ACK arrived after completed.at; fail closed with created_at while keeping live bought labels on
-      // polled_at / acked_at (avoiding false adoption on manual completions).
-      if (row.polled_at === null && row.acked_at === null) continue;
-      const liveDeliveredAt = row.polled_at ?? (row.retired !== 0 ? row.created_at : row.acked_at!);
-      const nonBoughtDeliveredAt = row.label_id === null ? row.created_at : (row.polled_at ?? row.created_at);
-      const deliveredFor = (label: Label): string => label.status !== "bought" ? nonBoughtDeliveredAt : liveDeliveredAt;
+      // Promotion eligibility requires a proven Commerce observation (`polled_at` or `acked_at`, never
+      // backdated to `created_at`). Ambiguity veto (`possiblyDeliveredAt`) also includes every pre-upgrade
+      // `label_id IS NULL` row at `created_at` because `origin/main` did not record `polled_at` — so a
+      // pre-upgrade poll followed by a post-completion re-poll, a late ACK, or a lost-ACK retirement can
+      // never be masked to falsely expose another label.
+      const provenAt = row.polled_at !== null
+        ? (row.acked_at !== null && isEarlierTimestamp(row.acked_at, row.polled_at) ? row.acked_at : row.polled_at)
+        : row.acked_at;
+      const possibleAt = row.label_id === null
+        ? row.created_at
+        : (row.polled_at !== null ? provenAt : (row.acked_at !== null ? row.created_at : null));
+      if (provenAt === null && possibleAt === null) continue;
       if (row.label_id !== null && byId.has(row.label_id)) {
-        // Bound row with retired = 0 and acked_at != null counts as observed even if acked_at == cancelled_at
-        // (a pre-upgrade ACK in the cancellation millisecond cannot be distinguished from a cancel retirement).
-        recordEarliest(row.label_id, deliveredFor(byId.get(row.label_id)!));
+        if (provenAt !== null) recordEarliest(deliveredAt, row.label_id, provenAt);
+        if (possibleAt !== null) recordEarliest(possiblyDeliveredAt, row.label_id, possibleAt);
       } else {
         // Both legacy NULL-id rows and synthetic record_* rows (whose label_id names no label row)
         // attribute to unbound labels on matching (version, normalizedCarrier, normalizedTracking),
@@ -1127,18 +1140,21 @@ export class StoreShipping extends DurableObject<Env> {
                 matchedAny = true;
                 // Record regardless of boundIds so an unpolled bound event on cancelled A never hides
                 // A's legacy boundary-time ACK evidence and falsely exposes B as the sole observed label.
-                recordEarliest(label.labelId, deliveredFor(label));
+                if (provenAt !== null) recordEarliest(deliveredAt, label.labelId, provenAt);
+                if (possibleAt !== null) recordEarliest(possiblyDeliveredAt, label.labelId, possibleAt);
               }
             }
             if (matchedAny) continue;
           }
         }
-        for (const ts of [row.created_at, liveDeliveredAt, nonBoughtDeliveredAt]) {
+        for (const ts of [row.created_at, provenAt, possibleAt]) {
+          if (ts === null) continue;
           const boundaryCancelled = cancelledByTrackAt.get(trackKey)?.get(ts);
           if (!boundaryCancelled) continue;
           for (const label of boundaryCancelled) {
             if (!isEarlierTimestamp(row.created_at, label.createdAt)) {
-              recordEarliest(label.labelId, deliveredFor(label));
+              if (provenAt !== null) recordEarliest(deliveredAt, label.labelId, provenAt);
+              if (possibleAt !== null) recordEarliest(possiblyDeliveredAt, label.labelId, possibleAt);
             }
           }
         }
@@ -1151,14 +1167,16 @@ export class StoreShipping extends DurableObject<Env> {
           // row.created_at (O(log L) via maxEnd segment tree), so an expired later group never hides
           // an earlier still-live label (e.g. B bought 22:00, A bought 22:00:01 & cancelled 22:01).
           const target = findRightmostActiveGroup(gi, hiIdx, row.created_at);
-          if (!target || isEarlierTimestamp(liveDeliveredAt, target.createdAt)) return false;
+          if (!target) return false;
           const start = firstActiveIndex(target.entries, row.created_at);
           if (start >= target.entries.length) return false;
-          const prevLive = target.suffixMin[start];
-          if (!prevLive || isEarlierTimestamp(liveDeliveredAt, prevLive)) target.suffixMin[start] = liveDeliveredAt;
-          if (!isEarlierTimestamp(nonBoughtDeliveredAt, target.createdAt)) {
-            const prevCanc = target.cancelledSuffixMin[start];
-            if (!prevCanc || isEarlierTimestamp(nonBoughtDeliveredAt, prevCanc)) target.cancelledSuffixMin[start] = nonBoughtDeliveredAt;
+          if (provenAt !== null && !isEarlierTimestamp(provenAt, target.createdAt)) {
+            const prevProven = target.provenSuffixMin[start];
+            if (!prevProven || isEarlierTimestamp(provenAt, prevProven)) target.provenSuffixMin[start] = provenAt;
+          }
+          if (possibleAt !== null && !isEarlierTimestamp(possibleAt, target.createdAt)) {
+            const prevPossible = target.possibleSuffixMin[start];
+            if (!prevPossible || isEarlierTimestamp(possibleAt, prevPossible)) target.possibleSuffixMin[start] = possibleAt;
           }
           return true;
         };
@@ -1170,21 +1188,21 @@ export class StoreShipping extends DurableObject<Env> {
     for (const map of [groupsByKey, allGroupsByTrack]) {
       for (const groups of map.values()) {
         for (const group of groups) {
-          let runningLive: string | null = null;
-          let runningCancelled: string | null = null;
+          let runningProven: string | null = null;
+          let runningPossible: string | null = null;
           for (let i = 0; i < group.entries.length; i++) {
-            const candLive = group.suffixMin[i];
-            if (candLive && (!runningLive || isEarlierTimestamp(candLive, runningLive))) runningLive = candLive;
-            const candCanc = group.cancelledSuffixMin[i];
-            if (candCanc && (!runningCancelled || isEarlierTimestamp(candCanc, runningCancelled))) runningCancelled = candCanc;
-            const label = group.entries[i]!.label;
-            const chosen = label.status !== "bought" ? runningCancelled : runningLive;
-            if (chosen) recordEarliest(label.labelId, chosen);
+            const candProven = group.provenSuffixMin[i];
+            if (candProven && (!runningProven || isEarlierTimestamp(candProven, runningProven))) runningProven = candProven;
+            const candPossible = group.possibleSuffixMin[i];
+            if (candPossible && (!runningPossible || isEarlierTimestamp(candPossible, runningPossible))) runningPossible = candPossible;
+            const labelId = group.entries[i]!.label.labelId;
+            if (runningProven) recordEarliest(deliveredAt, labelId, runningProven);
+            if (runningPossible) recordEarliest(possiblyDeliveredAt, labelId, runningPossible);
           }
         }
       }
     }
-    return out;
+    return { deliveredAt, possiblyDeliveredAt };
   }
 
   /**
@@ -1247,11 +1265,12 @@ export class StoreShipping extends DurableObject<Env> {
       const order = JSON.parse(row.record) as ShipOrder;
       this.admitStoredOrder(order);
       const labels = this.labelsFor(order.orderId);
+      const delivery = order.status === "completed" ? this.deliveredLabelsFor(order.orderId, labels) : null;
       return {
         order,
         labels,
         address: labelAddress(order.shipTo),
-        ...(order.status === "completed" ? { labelDeliveredAt: this.deliveredLabelsFor(order.orderId, labels) } : {}),
+        ...(delivery ? { labelDeliveredAt: delivery.deliveredAt, labelPossiblyDeliveredAt: delivery.possiblyDeliveredAt } : {}),
       };
     });
   }
@@ -1261,11 +1280,12 @@ export class StoreShipping extends DurableObject<Env> {
     if (!order) return null;
     this.admitStoredOrder(order);
     const labels = this.labelsFor(orderId);
+    const delivery = order.status === "completed" ? this.deliveredLabelsFor(orderId, labels) : null;
     return {
       order,
       labels,
       address: labelAddress(order.shipTo),
-      ...(order.status === "completed" ? { labelDeliveredAt: this.deliveredLabelsFor(orderId, labels) } : {}),
+      ...(delivery ? { labelDeliveredAt: delivery.deliveredAt, labelPossiblyDeliveredAt: delivery.possiblyDeliveredAt } : {}),
     };
   }
 
@@ -1763,7 +1783,7 @@ export class StoreShipping extends DurableObject<Env> {
    */
   override async alarm(): Promise<void> {
     this.checkIsolation();
-    await this.ensureBackfill();
+    await this.advanceBackfill();
     await this.syncTracking();
     const sender = this.emailSender();
     if (!sender) return;
@@ -2076,7 +2096,7 @@ export class StoreShipping extends DurableObject<Env> {
     try {
       assertTuple(this.env, admission);
       this.checkIsolation();
-      await this.ensureBackfill();
+      await this.advanceBackfill();
       await this.wakeForEmails();
       // Select, check isolation admission, lazily retire at most MAX_LAZY_RETIRE_PER_POLL dead
       // rows, stamp polled_at, and return synchronously with zero awaits in between.

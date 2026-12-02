@@ -93,8 +93,9 @@ function liveLabel(summary: OrderSummary): Label | undefined {
   // Any unresolved label (bought or cancel_pending) stays live even when Commerce
   // advances the order version, so the order offers Check cancellation / Cancel and
   // no replacement until it resolves (ship#119). Once completed, restrict to labels
-  // created at or before completed.at, preferring labels whose event Commerce actually
-  // observed (polled or acked) so neither an older duplicate nor a later repurchase is chosen.
+  // created at or before completed.at, promoting a label only when it is the sole
+  // *proven* pre-completion observation and no other candidate was *possibly* observed
+  // before completion (e.g. a pre-upgrade NULL-ID row).
   if (summary.order.status === "completed" && summary.order.completed?.tracking) {
     const completedCarrier = summary.order.completed.carrier?.trim().toUpperCase();
     const matching = summary.labels.filter(label =>
@@ -107,16 +108,23 @@ function liveLabel(summary: OrderSummary): Label | undefined {
     }
     const deliveredBefore = observedAtOrBefore(atOrBefore, summary.order.completed.at, summary.labelDeliveredAt);
     if (deliveredBefore.length !== 1) return undefined;
-    return deliveredBefore[0]!.status !== "cancelled" ? deliveredBefore[0]! : undefined;
+    const sole = deliveredBefore[0]!;
+    const possiblyBefore = observedAtOrBefore(atOrBefore, summary.order.completed.at, summary.labelPossiblyDeliveredAt);
+    if (possiblyBefore.some(label => label.labelId !== sole.labelId)) return undefined;
+    return sole.status !== "cancelled" ? sole : undefined;
   }
   if (summary.order.status === "completed") {
     const completedCarrier = summary.order.completed?.carrier?.trim().toUpperCase();
     const candidates = completedCarrier
       ? summary.labels.filter(label => label.carrier.trim().toUpperCase() === completedCarrier)
       : summary.labels;
-    const eligible = observedAtOrBefore(labelsAtOrBefore(candidates, summary.order.completed?.at), summary.order.completed?.at, summary.labelDeliveredAt);
+    const atOrBefore = labelsAtOrBefore(candidates, summary.order.completed?.at);
+    const eligible = observedAtOrBefore(atOrBefore, summary.order.completed?.at, summary.labelDeliveredAt);
     if (eligible.length !== 1) return undefined;
-    return eligible[0]!.status !== "cancelled" ? eligible[0] : undefined;
+    const sole = eligible[0]!;
+    const possiblyBefore = observedAtOrBefore(atOrBefore, summary.order.completed?.at, summary.labelPossiblyDeliveredAt);
+    if (possiblyBefore.some(label => label.labelId !== sole.labelId)) return undefined;
+    return sole.status !== "cancelled" ? sole : undefined;
   }
   const unresolved = summary.labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
   return [...unresolved].reverse().find(label => label.status === "cancel_pending")
