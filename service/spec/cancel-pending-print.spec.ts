@@ -150,7 +150,7 @@ async function setUp(): Promise<string> {
 }
 
 async function buyLabel(boxId: string) {
-  const bought = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" } });
+  const bought = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: { version: 1, boxId, weightOz: 28, service: "PM", intent: "buy", by: "staff@example.test" } });
   expect(bought.status).toBe(201);
   return (bought.json.label as Record<string, unknown>).labelId as string;
 }
