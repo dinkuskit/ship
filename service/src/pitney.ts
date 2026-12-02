@@ -302,15 +302,27 @@ const ALREADY_CANCELLED_CODES = new Set(["1070003", "1070026", "1090011"]);
  */
 const STILL_VALID_CODE = "1070001";
 
+const KNOWN_ERROR_FIELDS = ["message", "errorDescription", "additionalInfo", "moreInformation", "errorCode"] as const;
+
 function pitneyErrors(body: unknown): Record<string, unknown>[] | null {
   const errors = (body as { errors?: unknown } | undefined)?.errors;
-  if (!Array.isArray(errors)) return [];
+  if (errors === undefined) return [];
+  if (!Array.isArray(errors)) return null;
   const items: unknown[] = errors;
   const parsed: Record<string, unknown>[] = [];
   for (const error of items) {
-    if (typeof error === "string" && error.trim().length > 0) parsed.push({ message: error });
-    else if (typeof error === "object" && error !== null && !Array.isArray(error)) parsed.push(error as Record<string, unknown>);
-    else return null;
+    if (typeof error === "string" && error.trim().length > 0) {
+      parsed.push({ message: error });
+    } else if (typeof error === "object" && error !== null && !Array.isArray(error)) {
+      const record = error as Record<string, unknown>;
+      for (const field of KNOWN_ERROR_FIELDS) {
+        const value = record[field];
+        if (value !== undefined && value !== null && typeof value !== "string") return null;
+      }
+      parsed.push(record);
+    } else {
+      return null;
+    }
   }
   return parsed;
 }
@@ -318,8 +330,24 @@ function pitneyErrors(body: unknown): Record<string, unknown>[] | null {
 function pitneyCode(record: Record<string, unknown>): string | null {
   const code = record.errorCode;
   if (typeof code === "string" && /^[0-9]{7}$/.test(code)) return code;
-  if (typeof code === "number" && Number.isInteger(code) && code >= 1_000_000 && code <= 9_999_999) return String(code);
   return null;
+}
+
+/** True when a 2xx body also carries any errors array/value or error code/message field. */
+function hasErrorPayload(body: unknown): boolean {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return false;
+  const record = body as Record<string, unknown>;
+  if ("errors" in record && record.errors !== undefined && record.errors !== null) {
+    if (!Array.isArray(record.errors) || record.errors.length > 0) return true;
+  }
+  for (const key of ["error", "errorCode", "errorDescription", "message", "additionalInfo", "moreInformation"]) {
+    const value = record[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string" && value.trim().length === 0) continue;
+    if (Array.isArray(value) && value.length === 0) continue;
+    return true;
+  }
+  return false;
 }
 
 /** All carrier error text fields on a record; EVERY non-empty field must agree with the outcome. */
@@ -418,8 +446,9 @@ export async function voidLabel(config: PbConfig, shipmentId: string): Promise<s
     throw new PitneyError("refused", refusalText(answer), null, stillValid && !cancelled);
   }
   const status = answer?.status;
-  if (response.ok && (status === "CANCELLED" || status === "CANCELED" || status === "VOIDED")) return "INITIATED";
-  if (!response.ok || (status !== "INITIATED" && status !== "APPROVED")) {
+  const hasErrors = hasErrorPayload(answer);
+  if (response.ok && !hasErrors && (status === "CANCELLED" || status === "CANCELED" || status === "VOIDED")) return "INITIATED";
+  if (!response.ok || hasErrors || (status !== "INITIATED" && status !== "APPROVED")) {
     console.error("ship pitney cancel unconfirmed", JSON.stringify({ status: response.status }));
     throw new PitneyError("unknown", "Pitney Bowes did not confirm the cancel, so Ship does not know yet whether this label is cancelled.");
   }

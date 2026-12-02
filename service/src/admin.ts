@@ -94,12 +94,13 @@ function orderLabel(summary: OrderSummary): Label | null {
               return !Number.isFinite(delMs) || delMs <= completedMs;
             })
           : delivered;
-        const chosen = (deliveredBefore.length > 0 ? deliveredBefore : delivered).at(-1)!;
-        return chosen.status !== "cancelled" ? chosen : null;
+        const observed = deliveredBefore.length > 0 ? deliveredBefore : delivered;
+        if (observed.length !== 1) return null;
+        return observed[0]!.status !== "cancelled" ? observed[0]! : null;
       }
     }
-    const matched = atOrBefore.at(-1)!;
-    return matched.status !== "cancelled" ? matched : null;
+    if (atOrBefore.length !== 1) return null;
+    return atOrBefore[0]!.status !== "cancelled" ? atOrBefore[0]! : null;
   }
   const unresolved = labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
   if (order.status === "completed") {

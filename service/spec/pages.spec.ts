@@ -140,4 +140,14 @@ test("a completed order rejects sole post-completion buys and prefers Commerce's
   const ackedList = ordersPage("site:one", "owner@example.test", [deliveredA]);
   expect(ackedList).toContain("Completed");
   expect(ackedList).not.toContain("Label bought");
+
+  // Both cancelled A and same-tracking replacement B observed at or before completed.at -> ambiguous, fail closed (Completed, not Label bought).
+  const bothObserved: OrderSummary = {
+    ...summary,
+    labels: [cancelledCompleted, preCompletionReuse],
+    labelDeliveredAt: { "label:done": "2026-11-10T23:59:50Z", "label:reuse": "2026-11-10T23:59:59Z" },
+  };
+  const ambiguousList = ordersPage("site:one", "owner@example.test", [bothObserved]);
+  expect(ambiguousList).toContain("Completed");
+  expect(ambiguousList).not.toContain("Label bought");
 });

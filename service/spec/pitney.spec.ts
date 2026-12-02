@@ -118,12 +118,32 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     await expect(voidLabel(config, "shipment-1"), JSON.stringify(mixedArray)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
   }
 
+  // Non-string known fields (e.g. additionalInfo array) must mark the payload malformed so neither outcome passes.
+  for (const malformed of [
+    { errorCode: "1070001", additionalInfo: ["Shipment could not be found."] },
+    { errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed.", additionalInfo: ["Shipment could not be found."] },
+    { errorCode: "1070003", additionalInfo: ["Shipment is still active."] },
+    { errorCode: "1070003", message: { detail: "Not cancelled" } },
+    { errorCode: "1070001", moreInformation: ["https://example.invalid/not-found"] },
+    { errorCode: 1070001, errorDescription: "Cancelshipment time limit has passed." },
+    { errorCode: ["1070003"], message: "Shipment has already been cancelled." },
+  ]) {
+    answer = () => Response.json({ errors: [malformed] }, { status: 400 });
+    await expect(voidLabel(config, "shipment-1"), JSON.stringify(malformed)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+  }
+
   // The cancel was sent but no confirmed answer came back: Pitney Bowes may have voided it.
   for (const lost of [
     () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 }),
     () => Response.json({}, { status: 408 }),
     () => Response.json({}, { status: 429 }),
     () => Response.json({ carrier: "USPS", status: "SOMETHING_ELSE" }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", errors: [{ errorCode: "1070001" }] }),
+    () => Response.json({ carrier: "USPS", status: "INITIATED", errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }),
+    () => Response.json({ carrier: "USPS", status: "APPROVED", errorCode: "1070001" }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", error: "still active" }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", message: "Shipment is still active." }),
+    () => Response.json({ carrier: "USPS", status: "INITIATED", errors: "malformed" }),
     () => { throw new TypeError("fetch failed"); },
   ]) {
     answer = lost;
