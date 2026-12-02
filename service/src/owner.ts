@@ -114,12 +114,12 @@ async function labelPdf(store: Store, labelId: string, site?: string): Promise<R
   const pdf = await store.labelPdf(labelId);
   if (!pdf) return messagePage("Label not found", "This store has no such label.", undefined, 404);
   if (pdf === "cancel_pending") {
-    const orderId = await store.labelOrder(labelId);
+    const orderId = site ? await store.labelOrder(labelId) : null;
     const back = site && orderId ? { href: `${storePath(site)}/orders/${encodeURIComponent(orderId)}`, text: "Back to the order" } : undefined;
     return messagePage("Cancellation not confirmed", "Ship cannot print this label yet because its cancellation is unconfirmed. The label may already be voided. Press Check cancellation on the order to ask Pitney Bowes again before printing.", back, 503);
   }
   if (pdf === "cancelled") {
-    const orderId = await store.labelOrder(labelId);
+    const orderId = site ? await store.labelOrder(labelId) : null;
     const back = site && orderId ? { href: `${storePath(site)}/orders/${encodeURIComponent(orderId)}`, text: "Back to the order" } : undefined;
     return messagePage("Label cancelled", "This label was cancelled and cannot be printed. Buy a new label on the order if you need one.", back, 409);
   }
@@ -141,7 +141,7 @@ export async function handlePrint(request: Request, env: Env): Promise<Response>
   try {
     const link = await openPrintLink(env, url.pathname.slice("/print/".length));
     if (!link) return messagePage("Print link expired", "This print link has expired or is not one Ship made. Press Print label in your store admin for a new one.", undefined, 410);
-    return await labelPdf(env.SHIP_STORES.get(env.SHIP_STORES.idFromName(link.site)), link.labelId, link.site);
+    return await labelPdf(env.SHIP_STORES.get(env.SHIP_STORES.idFromName(link.site)), link.labelId);
   } catch (error) {
     if (error instanceof ServiceError) return messagePage("Something went wrong", error.message, undefined, error.status);
     console.error("ship print error", error);

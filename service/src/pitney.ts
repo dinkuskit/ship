@@ -302,20 +302,19 @@ const ALREADY_CANCELLED_CODES = new Set(["1070003", "1070026", "1090011"]);
  */
 const STILL_VALID_CODE = "1070001";
 
-const KNOWN_ERROR_FIELDS = ["message", "errorDescription", "additionalInfo", "moreInformation", "errorCode"] as const;
-const ROOT_ERROR_FIELDS = [...KNOWN_ERROR_FIELDS, "error"] as const;
+const KNOWN_TEXT_FIELDS = ["message", "errorDescription", "additionalInfo", "moreInformation", "error"] as const;
+const KNOWN_ERROR_FIELDS = [...KNOWN_TEXT_FIELDS, "errorCode"] as const;
 
 function validateErrorRecord(record: Record<string, unknown>): boolean {
   for (const field of KNOWN_ERROR_FIELDS) {
     const value = record[field];
     if (value !== undefined && value !== null && typeof value !== "string") return false;
   }
-  if ("error" in record && record.error !== undefined && record.error !== null) return false;
   return true;
 }
 
 function hasAnyRootErrorField(record: Record<string, unknown>): boolean {
-  return ROOT_ERROR_FIELDS.some(field => {
+  return KNOWN_ERROR_FIELDS.some(field => {
     const value = record[field];
     if (value === undefined || value === null) return false;
     if (typeof value === "string" && value.trim().length === 0) return false;
@@ -326,20 +325,19 @@ function hasAnyRootErrorField(record: Record<string, unknown>): boolean {
 function pitneyErrors(body: unknown): Record<string, unknown>[] | null {
   if (typeof body !== "object" || body === null || Array.isArray(body)) return [];
   const root = body as Record<string, unknown>;
-  const errors = root.errors;
-  if (errors === undefined) return [];
-  if (!Array.isArray(errors)) return null;
-  const items: unknown[] = errors;
   const parsed: Record<string, unknown>[] = [];
-  for (const error of items) {
-    if (typeof error === "string" && error.trim().length > 0) {
-      parsed.push({ message: error });
-    } else if (typeof error === "object" && error !== null && !Array.isArray(error)) {
-      const record = error as Record<string, unknown>;
-      if (!validateErrorRecord(record)) return null;
-      parsed.push(record);
-    } else {
-      return null;
+  if ("errors" in root && root.errors !== undefined) {
+    if (!Array.isArray(root.errors)) return null;
+    for (const error of root.errors as unknown[]) {
+      if (typeof error === "string" && error.trim().length > 0) {
+        parsed.push({ message: error });
+      } else if (typeof error === "object" && error !== null && !Array.isArray(error)) {
+        const record = error as Record<string, unknown>;
+        if (!validateErrorRecord(record)) return null;
+        parsed.push(record);
+      } else {
+        return null;
+      }
     }
   }
   if (hasAnyRootErrorField(root)) {
@@ -355,6 +353,15 @@ function pitneyCode(record: Record<string, unknown>): string | null {
   return null;
 }
 
+/** True when a 4xx body carries a conflicting or unexpected status/refundStatus field (e.g. VOIDED alongside 1070001). */
+function hasConflictingCancelStatus(body: unknown, httpStatus: number): boolean {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return false;
+  const record = body as Record<string, unknown>;
+  if (record.status !== undefined && record.status !== null && record.status !== httpStatus) return true;
+  if (record.refundStatus !== undefined && record.refundStatus !== null) return true;
+  return false;
+}
+
 /** True when a 2xx body also carries any errors array/value or error code/message field. */
 function hasErrorPayload(body: unknown): boolean {
   if (typeof body !== "object" || body === null || Array.isArray(body)) return false;
@@ -362,7 +369,7 @@ function hasErrorPayload(body: unknown): boolean {
   if ("errors" in record && record.errors !== undefined && record.errors !== null) {
     if (!Array.isArray(record.errors) || record.errors.length > 0) return true;
   }
-  for (const key of ["error", "errorCode", "errorDescription", "message", "additionalInfo", "moreInformation"]) {
+  for (const key of KNOWN_ERROR_FIELDS) {
     const value = record[key];
     if (value === undefined || value === null) continue;
     if (typeof value === "string" && value.trim().length === 0) continue;
@@ -374,7 +381,7 @@ function hasErrorPayload(body: unknown): boolean {
 
 /** All carrier error text fields on a record; EVERY non-empty field must agree with the outcome. */
 function pitneyAllWords(record: Record<string, unknown>): string[] {
-  return [record.message, record.errorDescription, record.additionalInfo, record.moreInformation]
+  return KNOWN_TEXT_FIELDS.map(field => record[field])
     .filter((value): value is string => typeof value === "string" && value.trim().length > 0);
 }
 
@@ -462,6 +469,9 @@ export async function voidLabel(config: PbConfig, shipmentId: string): Promise<s
     throw new PitneyError("refused", refusalText(answer));
   }
   if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+    if (hasConflictingCancelStatus(answer, response.status)) {
+      throw new PitneyError("refused", refusalText(answer), null, false);
+    }
     const cancelled = alreadyCancelled(answer);
     const stillValid = labelStillValid(answer);
     if (cancelled && !stillValid) return "INITIATED";

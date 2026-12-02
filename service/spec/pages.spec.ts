@@ -160,4 +160,35 @@ test("a completed order rejects sole post-completion buys and prefers Commerce's
   const postPollList = ordersPage("site:one", "owner@example.test", [postCompletionPoll]);
   expect(postPollList).toContain("Completed");
   expect(postPollList).not.toContain("Label bought");
+
+  // Tracking-less manual completion does NOT adopt an unpolled earlier bought or cancel_pending label,
+  // and DOES attribute a label observed at or before completed.at.
+  const earlierInTransit: Label = {
+    ...label, labelId: "label:early", version: 1, createdAt: "2026-11-10T22:00:00Z", status: "bought",
+    delivery: { state: "in_transit", at: "2026-11-10T23:30:00Z", note: null },
+  };
+  const earlierPending: Label = { ...label, labelId: "label:early-pending", version: 1, createdAt: "2026-11-10T22:00:00Z", status: "cancel_pending" };
+  const manualNoPollBought = ordersPage("site:one", "owner@example.test", [{
+    ...summary,
+    order: { ...summary.order, completed: { at: "2026-11-11T00:00:00Z" } },
+    labels: [earlierInTransit],
+    labelDeliveredAt: {},
+  }]);
+  expect(manualNoPollBought).toContain("Completed");
+  expect(manualNoPollBought).not.toContain("In transit");
+  const manualNoPollPending = ordersPage("site:one", "owner@example.test", [{
+    ...summary,
+    order: { ...summary.order, completed: { at: "2026-11-11T00:00:00Z" } },
+    labels: [earlierPending],
+    labelDeliveredAt: {},
+  }]);
+  expect(manualNoPollPending).toContain("Completed");
+  expect(manualNoPollPending).not.toContain("Cancellation unconfirmed");
+  const manualWithPoll = ordersPage("site:one", "owner@example.test", [{
+    ...summary,
+    order: { ...summary.order, completed: { at: "2026-11-11T00:00:00Z" } },
+    labels: [earlierInTransit],
+    labelDeliveredAt: { "label:early": "2026-11-10T23:00:00Z" },
+  }]);
+  expect(manualWithPoll).toContain("In transit");
 });

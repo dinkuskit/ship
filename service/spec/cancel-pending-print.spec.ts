@@ -244,15 +244,27 @@ test("a print link issued while its label was bought stops opening the PDF once 
   expect((uncertain.json.error as Record<string, unknown>).code).toBe("CANCEL_UNCERTAIN");
   expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "cancel_pending" });
 
-  // The previously issued link, a fresh link request and the signed-in PDF route all refuse with Check cancellation, and none returns the stored PDF.
-  await expectNoPdf(await openLink(url));
+  // The previously issued public print link refuses without leaking the store's orderId; signed-in route keeps Back to the order.
+  const publicPending = await openLink(url);
+  expect(publicPending.status).toBe(503);
+  expect(publicPending.headers.get("content-type")).toContain("text/html");
+  const publicPendingHtml = await publicPending.text();
+  expect(publicPendingHtml).toContain("Cancellation not confirmed");
+  expect(publicPendingHtml).toContain("Check cancellation");
+  expect(publicPendingHtml).not.toContain("%PDF-");
+  expect(publicPendingHtml).not.toContain("order:abc");
+  expect(publicPendingHtml).not.toContain("order%3Aabc");
+  expect(publicPendingHtml).not.toContain("Back to the order");
   const refused = await call("POST", `/v1/admin/labels/${labelId}/print-link`);
   expect(refused.status).toBe(503);
   expect(refused.json.error).toMatchObject({ code: "CANCEL_UNCERTAIN" });
   expect(String((refused.json.error as Record<string, unknown>).message)).toContain("Check cancellation");
   expect(refused.json.url).toBeUndefined();
   const signedAfter = await request("GET", `/stores/${site}/labels/${labelId}.pdf`, { cookie });
-  await expectNoPdf(signedAfter);
+  expect(signedAfter.status).toBe(503);
+  const signedPendingHtml = await signedAfter.text();
+  expect(signedPendingHtml).toContain("Cancellation not confirmed");
+  expect(signedPendingHtml).toContain("Back to the order");
   expect((await shipStore().labelPdf(labelId))).toBe("cancel_pending");
 
   // The tracking is still held back from Commerce while the cancellation is unconfirmed.
@@ -273,14 +285,20 @@ test("a cancelled label's previously issued print link and signed-in PDF route n
   const reopened = await openLink(url);
   expect(reopened.status).toBe(409);
   expect(reopened.headers.get("content-type")).toContain("text/html");
-  expect(await reopened.text()).toContain("Label cancelled");
+  const reopenedHtml = await reopened.text();
+  expect(reopenedHtml).toContain("Label cancelled");
+  expect(reopenedHtml).not.toContain("order:abc");
+  expect(reopenedHtml).not.toContain("order%3Aabc");
+  expect(reopenedHtml).not.toContain("Back to the order");
   const refused = await call("POST", `/v1/admin/labels/${labelId}/print-link`);
   expect(refused.status).toBe(409);
   expect(refused.json.error).toMatchObject({ code: "LABEL_CANCELLED" });
   expect(refused.json.url).toBeUndefined();
   const signedAfter = await request("GET", `/stores/${site}/labels/${labelId}.pdf`, { cookie });
   expect(signedAfter.status).toBe(409);
-  expect(await signedAfter.text()).toContain("Label cancelled");
+  const signedCancelledHtml = await signedAfter.text();
+  expect(signedCancelledHtml).toContain("Label cancelled");
+  expect(signedCancelledHtml).toContain("Back to the order");
   expect((await shipStore().labelPdf(labelId))).toBe("cancelled");
 });
 
