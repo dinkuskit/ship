@@ -270,6 +270,7 @@ export class StoreShipping extends DurableObject<Env> {
   /** Cancels in progress, by label, so a second press waits for the first. */
   private readonly cancels = new Map<string, Promise<Outcome>>();
   private sidecarsVerified = false;
+  private sidecarsVersionPersisted = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -311,9 +312,11 @@ export class StoreShipping extends DurableObject<Env> {
       checked_at INTEGER NOT NULL, refreshing_until INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`);
 
     // Empty-on-upgrade sidecar tables + triggers (O(1) metadata DDL, zero existing rows scanned on upgrade!).
-    // Pre-upgrade rows are populated incrementally in bounded 50-row chunks via advanceBackfill().
+    // Pre-upgrade rows up to the fixed watermark captured below are populated incrementally in <= 50-row chunks.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS bound_label_events (
       label_id TEXT PRIMARY KEY, event_id TEXT NOT NULL, acked INTEGER NOT NULL DEFAULT 0)`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS bound_label_events_unacked
+      ON bound_label_events (acked) WHERE acked = 0`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS unbound_acked_events (
       event_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL,
       carrier TEXT NOT NULL, tracking TEXT NOT NULL, created_at TEXT NOT NULL)`);
@@ -324,13 +327,20 @@ export class StoreShipping extends DurableObject<Env> {
       carrier TEXT NOT NULL, tracking TEXT NOT NULL, created_at TEXT NOT NULL, is_null INTEGER NOT NULL)`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS pending_unbound_by_track
       ON pending_unbound_events (order_id, carrier, tracking, version, is_null, created_at, seq)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS retired_unbound_events (
+      event_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, order_id TEXT NOT NULL, version INTEGER NOT NULL,
+      carrier TEXT NOT NULL, tracking TEXT NOT NULL, created_at TEXT NOT NULL)`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS retired_unbound_by_track
+      ON retired_unbound_events (order_id, version, carrier, tracking, seq)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS track_labels (
       label_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
       status TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL, cancelled_at TEXT)`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS track_labels_lookup
       ON track_labels (order_id, carrier, tracking, status, version, created_at)`);
-    this.sql.exec(`CREATE INDEX IF NOT EXISTS track_labels_cancelled
-      ON track_labels (order_id, carrier, tracking, status, created_at, cancelled_at)`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS track_labels_cancelled_end
+      ON track_labels (order_id, carrier, tracking, status, cancelled_at DESC, created_at)`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS track_labels_ver_cancelled_end
+      ON track_labels (order_id, carrier, tracking, status, version, cancelled_at DESC, created_at)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS order_event_index (
       order_id TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (order_id, seq))`);
 
@@ -385,135 +395,224 @@ export class StoreShipping extends DurableObject<Env> {
       SELECT NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at, CASE WHEN NEW.label_id IS NULL THEN 1 ELSE 0 END
       WHERE NEW.retired = 0 AND (NEW.acked_at IS NULL OR NEW.acked_at = 'held');
     END`);
+    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_retired_unbound AFTER INSERT ON label_events
+      WHEN (NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_')
+        AND NEW.retired != 0 AND (NEW.acked_at IS NULL OR NEW.acked_at IN ('held', 'retired')) BEGIN
+      INSERT OR REPLACE INTO retired_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at)
+      VALUES (NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at);
+    END`);
+    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_au_retired_unbound AFTER UPDATE OF acked_at, retired, label_id ON label_events
+      WHEN NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_' BEGIN
+      DELETE FROM retired_unbound_events WHERE event_id = NEW.event_id AND (NEW.retired = 0 OR (NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired')));
+      INSERT OR REPLACE INTO retired_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at)
+      SELECT NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at
+      WHERE NEW.retired != 0 AND (NEW.acked_at IS NULL OR NEW.acked_at IN ('held', 'retired'));
+    END`);
     this.sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ad_cleanup AFTER DELETE ON label_events BEGIN
       DELETE FROM order_event_index WHERE order_id = OLD.order_id AND seq = OLD.seq;
       DELETE FROM bound_label_events WHERE event_id = OLD.event_id;
       DELETE FROM unbound_acked_events WHERE event_id = OLD.event_id;
       DELETE FROM pending_unbound_events WHERE event_id = OLD.event_id;
+      DELETE FROM retired_unbound_events WHERE event_id = OLD.event_id;
     END`);
+
+    // Capture a fixed O(1) upgrade watermark (PK rightmost-leaf MAX) BEFORE any post-upgrade
+    // purchase fires triggers, so post-upgrade writes can neither skip historical rows nor stall
+    // backfill indefinitely. Empty stores write nothing to store_meta (preserving isolation startup).
+    if (this.meta("sidecars_v") === SIDECARS_VERSION) {
+      this.sidecarsVerified = true;
+      this.sidecarsVersionPersisted = true;
+    } else if (this.meta("sidecar_targets") === null) {
+      const maxLabelRowid = this.sql.exec<{ m: number }>("SELECT COALESCE(MAX(rowid), 0) AS m FROM labels").one().m;
+      const maxEventSeq = this.sql.exec<{ m: number }>("SELECT COALESCE(MAX(seq), 0) AS m FROM label_events").one().m;
+      if (maxLabelRowid === 0 && maxEventSeq === 0) {
+        this.sidecarsVerified = true;
+      } else {
+        const iso = isolation(this.env);
+        const isoOk = !iso || this.meta("isolation_tuple") === JSON.stringify({ recipient: iso.recipient, generation: iso.generation, site: iso.site });
+        if (isoOk) {
+          this.setMeta("sidecar_targets", JSON.stringify({ labelRowid: maxLabelRowid, eventSeq: maxEventSeq }));
+        }
+      }
+    }
+  }
+
+  /** Records `sidecars_v = "1"` once on brand-new stores after their first admitted write. */
+  private persistSidecarsReady(): void {
+    if (this.sidecarsVersionPersisted || !this.sidecarsVerified) return;
+    this.setMeta("sidecars_v", SIDECARS_VERSION);
+    this.sidecarsVersionPersisted = true;
   }
 
   /**
-   * True when the sidecar tables (`track_labels`, `order_event_index`, `bound_label_events`,
-   * `unbound_acked_events`, `pending_unbound_events`) contain every pre-upgrade row. Always O(1).
+   * True when the sidecar tables contain every pre-upgrade row up to the fixed upgrade watermark.
+   * Always O(1) — never infers completion from non-emptiness (a post-upgrade purchase cannot skip history).
    */
   private sidecarsReady(): boolean {
     if (this.sidecarsVerified) return true;
     if (this.meta("sidecars_v") === SIDECARS_VERSION) {
       this.sidecarsVerified = true;
+      this.sidecarsVersionPersisted = true;
       return true;
     }
-    if (this.meta("sidecar_backfill_cursor") !== null) return false;
-    const hasLabels = this.sql.exec<{ n: number }>("SELECT 1 AS n FROM labels LIMIT 1").toArray().length > 0;
-    const hasTrackLabels = hasLabels && this.sql.exec<{ n: number }>("SELECT 1 AS n FROM track_labels LIMIT 1").toArray().length > 0;
-    if (hasLabels && !hasTrackLabels) return false;
-    const hasEvents = this.sql.exec<{ n: number }>("SELECT 1 AS n FROM label_events LIMIT 1").toArray().length > 0;
-    const hasOrderEvents = hasEvents && this.sql.exec<{ n: number }>("SELECT 1 AS n FROM order_event_index LIMIT 1").toArray().length > 0;
-    if (hasEvents && !hasOrderEvents) return false;
-    this.sidecarsVerified = true;
-    return true;
-  }
-
-  /**
-   * Incrementally populates sidecar tables for pre-upgrade rows in bounded `limit`-row chunks
-   * (`L:<rowid>` over `labels`, then `E:<seq>` over `label_events`). Returns `true` while more
-   * sidecar rows remain so `advanceBackfill()` schedules a follow-up alarm instead of scanning all N rows.
-   */
-  private backfillSidecarsChunk(limit = BACKFILL_CHUNK_ROWS): boolean {
-    if (this.meta("sidecars_v") === SIDECARS_VERSION) return false;
-    const iso = isolation(this.env);
-    if (iso) {
-      const expected = JSON.stringify({ recipient: iso.recipient, generation: iso.generation, site: iso.site });
-      if (this.meta("isolation_tuple") !== expected) return false;
+    if (this.meta("sidecar_targets") !== null || this.meta("sidecar_backfill_cursor") !== null) {
+      return false;
     }
-    const rawCursor = this.meta("sidecar_backfill_cursor");
-    if (rawCursor === null) {
-      if (this.sidecarsReady()) {
-        const hasAny = this.sql.exec<{ n: number }>("SELECT 1 AS n FROM label_events LIMIT 1").toArray().length > 0
-          || this.sql.exec<{ n: number }>("SELECT 1 AS n FROM labels LIMIT 1").toArray().length > 0;
-        if (hasAny) this.setMeta("sidecars_v", SIDECARS_VERSION);
-        return false;
-      }
-    }
-    const phase = rawCursor?.startsWith("E:") ? "E" : "L";
-    const parsedPos = rawCursor ? Number(rawCursor.slice(2)) : 0;
-    const pos = Number.isInteger(parsedPos) && parsedPos >= 0 ? parsedPos : 0;
-    if (phase === "L") {
-      const rows = this.sql.exec<{
-        rowid: number; label_id: string; order_id: string; carrier: string; tracking: string;
-        status: Label["status"]; version: number; created_at: string; cancelled_at: string | null;
-      }>(
-        `SELECT rowid, label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at
-          FROM labels WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`, pos, limit + 1).toArray();
-      const hasMore = rows.length > limit;
-      const chunk = hasMore ? rows.slice(0, limit) : rows;
-      let lastRowid = pos;
-      for (const l of chunk) {
-        this.sql.exec(
-          `INSERT OR IGNORE INTO track_labels (label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          l.label_id, l.order_id, normalizeCarrier(l.carrier), normalizeTracking(l.tracking), l.status, l.version, l.created_at, l.cancelled_at);
-        lastRowid = l.rowid;
-      }
-      if (hasMore) {
-        this.setMeta("sidecar_backfill_cursor", `L:${lastRowid}`);
-        return true;
-      }
-      // Transition to Phase E (label_events) within the remaining budget if any, else next alarm.
-      const rem = limit - chunk.length;
-      if (rem <= 0) {
-        this.setMeta("sidecar_backfill_cursor", "E:0");
-        return true;
-      }
-      this.setMeta("sidecar_backfill_cursor", "E:0");
-      return this.backfillSidecarsChunk(rem);
-    }
-    const events = this.sql.exec<{
-      seq: number; event_id: string; order_id: string; version: number; carrier: string; tracking: string;
-      created_at: string; acked_at: string | null; label_id: string | null; retired: number;
-    }>(
-      `SELECT seq, event_id, order_id, version, carrier, tracking, created_at, acked_at, label_id, retired
-        FROM label_events WHERE seq > ? ORDER BY seq ASC LIMIT ?`, pos, limit + 1).toArray();
-    const hasMore = events.length > limit;
-    const chunk = hasMore ? events.slice(0, limit) : events;
-    let lastSeq = pos;
-    for (const ev of chunk) {
-      this.sql.exec("INSERT OR IGNORE INTO order_event_index (order_id, seq) VALUES (?, ?)", ev.order_id, ev.seq);
-      const isBound = ev.label_id !== null && !ev.label_id.startsWith("record_");
-      const acked = realAckedAt(ev.acked_at);
-      if (isBound) {
-        this.sql.exec("INSERT OR IGNORE INTO bound_label_events (label_id, event_id, acked) VALUES (?, ?, ?)",
-          ev.label_id, ev.event_id, acked !== null ? 1 : 0);
-      } else {
-        const normCarrier = normalizeCarrier(ev.carrier);
-        const normTracking = normalizeTracking(ev.tracking);
-        if (acked !== null) {
-          this.sql.exec(
-            `INSERT OR IGNORE INTO unbound_acked_events (event_id, order_id, version, carrier, tracking, created_at)
-              VALUES (?, ?, ?, ?, ?, ?)`,
-            ev.event_id, ev.order_id, ev.version, normCarrier, normTracking, ev.created_at);
-        } else if (ev.retired === 0 && (ev.acked_at === null || ev.acked_at === ACK_HELD)) {
-          this.sql.exec(
-            `INSERT OR IGNORE INTO pending_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at, is_null)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            ev.event_id, ev.seq, ev.order_id, ev.version, normCarrier, normTracking, ev.created_at, ev.label_id === null ? 1 : 0);
-        }
-      }
-      lastSeq = ev.seq;
-    }
-    if (hasMore) {
-      this.setMeta("sidecar_backfill_cursor", `E:${lastSeq}`);
+    const maxLabelRowid = this.sql.exec<{ m: number }>("SELECT COALESCE(MAX(rowid), 0) AS m FROM labels").one().m;
+    const maxEventSeq = this.sql.exec<{ m: number }>("SELECT COALESCE(MAX(seq), 0) AS m FROM label_events").one().m;
+    if (maxLabelRowid === 0 && maxEventSeq === 0) {
+      this.sidecarsVerified = true;
       return true;
     }
-    this.setMeta("sidecars_v", SIDECARS_VERSION);
-    this.sql.exec("DELETE FROM store_meta WHERE key = 'sidecar_backfill_cursor'");
     return false;
   }
 
+  private sidecarTargets(): { labelRowid: number; eventSeq: number } {
+    const raw = this.meta("sidecar_targets");
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as { labelRowid?: unknown; eventSeq?: unknown };
+        if (typeof parsed.labelRowid === "number" && typeof parsed.eventSeq === "number") {
+          return { labelRowid: parsed.labelRowid, eventSeq: parsed.eventSeq };
+        }
+      } catch {
+        // Fall through to capture fresh watermark.
+      }
+    }
+    const target = {
+      labelRowid: this.sql.exec<{ m: number }>("SELECT COALESCE(MAX(rowid), 0) AS m FROM labels").one().m,
+      eventSeq: this.sql.exec<{ m: number }>("SELECT COALESCE(MAX(seq), 0) AS m FROM label_events").one().m,
+    };
+    this.setMeta("sidecar_targets", JSON.stringify(target));
+    return target;
+  }
+
   /**
-   * Processes at most `limit` pending rows strictly past `legacy_events_backfill_cursor` (`seq`)
-   * using `origin/main`'s existing `label_events_waiting (acked_at, seq)` index and O(1) sidecar
-   * probes (never building new indexes on `label_events` or loading order history into memory).
+   * Incrementally populates sidecar tables for pre-upgrade rows strictly up to the fixed upgrade
+   * watermark (`rowid <= target.labelRowid`, `seq <= target.eventSeq`) in bounded `limit`-row chunks,
+   * checking per-order isolation admission BEFORE writing any sidecar row. Returns `{ hasMore, processed }`
+   * so callers enforce a strict total `<= 50` operation cap per wake.
+   */
+  private backfillSidecarsChunk(limit = BACKFILL_CHUNK_ROWS): { hasMore: boolean; processed: number } {
+    if (this.sidecarsReady()) {
+      this.persistSidecarsReady();
+      return { hasMore: false, processed: 0 };
+    }
+    const iso = isolation(this.env);
+    if (iso) {
+      const expected = JSON.stringify({ recipient: iso.recipient, generation: iso.generation, site: iso.site });
+      if (this.meta("isolation_tuple") !== expected) return { hasMore: false, processed: 0 };
+    }
+    const targets = this.sidecarTargets();
+    let rawCursor = this.meta("sidecar_backfill_cursor");
+    let phase: "L" | "E" = rawCursor?.startsWith("E:") ? "E" : "L";
+    let pos = rawCursor ? Number(rawCursor.slice(2)) : 0;
+    if (!Number.isInteger(pos) || pos < 0) pos = 0;
+    let remaining = limit;
+    let processed = 0;
+    let skippedUnadmitted = false;
+
+    if (phase === "L") {
+      if (targets.labelRowid > pos) {
+        const rows = this.sql.exec<{
+          rowid: number; label_id: string; order_id: string; carrier: string; tracking: string;
+          status: Label["status"]; version: number; created_at: string; cancelled_at: string | null;
+        }>(
+          `SELECT rowid, label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at
+            FROM labels WHERE rowid > ? AND rowid <= ? ORDER BY rowid ASC LIMIT ?`,
+          pos, targets.labelRowid, remaining + 1).toArray();
+        const hasMoreLabels = rows.length > remaining;
+        const chunk = hasMoreLabels ? rows.slice(0, remaining) : rows;
+        let lastRowid = pos;
+        for (const l of chunk) {
+          if (iso) {
+            try { if (!this.readOrder(l.order_id)) { skippedUnadmitted = true; continue; } } catch { skippedUnadmitted = true; continue; }
+          }
+          this.sql.exec(
+            `INSERT OR IGNORE INTO track_labels (label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            l.label_id, l.order_id, normalizeCarrier(l.carrier), normalizeTracking(l.tracking), l.status, l.version, l.created_at, l.cancelled_at);
+          lastRowid = l.rowid;
+          processed++;
+        }
+        remaining -= chunk.length;
+        if (skippedUnadmitted) return { hasMore: false, processed };
+        if (hasMoreLabels) {
+          this.setMeta("sidecar_backfill_cursor", `L:${lastRowid}`);
+          return { hasMore: true, processed };
+        }
+      }
+      phase = "E";
+      pos = 0;
+      rawCursor = "E:0";
+      if (remaining <= 0) {
+        this.setMeta("sidecar_backfill_cursor", "E:0");
+        return { hasMore: targets.eventSeq > 0, processed };
+      }
+    }
+
+    if (targets.eventSeq > pos) {
+      const events = this.sql.exec<{
+        seq: number; event_id: string; order_id: string; version: number; carrier: string; tracking: string;
+        created_at: string; acked_at: string | null; label_id: string | null; retired: number;
+      }>(
+        `SELECT seq, event_id, order_id, version, carrier, tracking, created_at, acked_at, label_id, retired
+          FROM label_events WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?`,
+        pos, targets.eventSeq, remaining + 1).toArray();
+      const hasMoreEvents = events.length > remaining;
+      const chunk = hasMoreEvents ? events.slice(0, remaining) : events;
+      let lastSeq = pos;
+      for (const ev of chunk) {
+        if (iso) {
+          try { if (!this.readOrder(ev.order_id)) { skippedUnadmitted = true; continue; } } catch { skippedUnadmitted = true; continue; }
+        }
+        this.sql.exec("INSERT OR IGNORE INTO order_event_index (order_id, seq) VALUES (?, ?)", ev.order_id, ev.seq);
+        const isBound = ev.label_id !== null && !ev.label_id.startsWith("record_");
+        const acked = realAckedAt(ev.acked_at);
+        if (isBound) {
+          this.sql.exec("INSERT OR IGNORE INTO bound_label_events (label_id, event_id, acked) VALUES (?, ?, ?)",
+            ev.label_id, ev.event_id, acked !== null ? 1 : 0);
+        } else {
+          const normCarrier = normalizeCarrier(ev.carrier);
+          const normTracking = normalizeTracking(ev.tracking);
+          if (acked !== null) {
+            this.sql.exec(
+              `INSERT OR IGNORE INTO unbound_acked_events (event_id, order_id, version, carrier, tracking, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)`,
+              ev.event_id, ev.order_id, ev.version, normCarrier, normTracking, ev.created_at);
+          } else if (ev.retired === 0 && (ev.acked_at === null || ev.acked_at === ACK_HELD)) {
+            this.sql.exec(
+              `INSERT OR IGNORE INTO pending_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at, is_null)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              ev.event_id, ev.seq, ev.order_id, ev.version, normCarrier, normTracking, ev.created_at, ev.label_id === null ? 1 : 0);
+          } else if (ev.retired !== 0 && (ev.acked_at === null || ev.acked_at === ACK_HELD || ev.acked_at === ACK_RETIRED)) {
+            this.sql.exec(
+              `INSERT OR IGNORE INTO retired_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              ev.event_id, ev.seq, ev.order_id, ev.version, normCarrier, normTracking, ev.created_at);
+          }
+        }
+        lastSeq = ev.seq;
+        processed++;
+      }
+      if (skippedUnadmitted) return { hasMore: false, processed };
+      if (hasMoreEvents) {
+        this.setMeta("sidecar_backfill_cursor", `E:${lastSeq}`);
+        return { hasMore: true, processed };
+      }
+    }
+
+    this.setMeta("sidecars_v", SIDECARS_VERSION);
+    this.sql.exec("DELETE FROM store_meta WHERE key IN ('sidecar_backfill_cursor', 'sidecar_targets')");
+    this.sidecarsVerified = true;
+    this.sidecarsVersionPersisted = true;
+    return { hasMore: false, processed };
+  }
+
+  /**
+   * Processes at most `limit` total rows per wake across sidecar backfill and pending-row
+   * classification strictly past `legacy_events_backfill_cursor` (`seq`) using `origin/main`'s
+   * existing `label_events_waiting (acked_at, seq)` index and O(1) sidecar probes.
    */
   private backfillLegacyChunk(limit = BACKFILL_CHUNK_ROWS): boolean {
     if (this.meta("legacy_events_backfill_v") === BACKFILL_VERSION) return false;
@@ -523,7 +622,11 @@ export class StoreShipping extends DurableObject<Env> {
       const expected = JSON.stringify({ recipient: iso.recipient, generation: iso.generation, site: iso.site });
       if (this.meta("isolation_tuple") !== expected) return false;
     }
-    if (this.backfillSidecarsChunk(limit)) return true;
+    const sidecar = this.backfillSidecarsChunk(limit);
+    if (sidecar.hasMore) return true;
+    // Enforce strict total <= limit ops per wake (never start a fresh 50-row pending scan after sidecar work!).
+    const remaining = limit - sidecar.processed;
+    if (remaining <= 0) return true;
     const rawCursor = this.meta("legacy_events_backfill_cursor");
     const parsedCursor = rawCursor !== null ? Number(rawCursor) : 0;
     const cursorSeq = Number.isInteger(parsedCursor) && parsedCursor >= 0 ? parsedCursor : 0;
@@ -535,9 +638,9 @@ export class StoreShipping extends DurableObject<Env> {
         FROM label_events e INDEXED BY label_events_waiting
         LEFT JOIN labels l ON l.label_id = e.label_id
         WHERE e.acked_at IS NULL AND e.seq > ?
-        ORDER BY e.seq ASC LIMIT ?`, cursorSeq, limit + 1).toArray();
-    const hasMore = candidates.length > limit;
-    const chunk = hasMore ? candidates.slice(0, limit) : candidates;
+        ORDER BY e.seq ASC LIMIT ?`, cursorSeq, remaining + 1).toArray();
+    const hasMore = candidates.length > remaining;
+    const chunk = hasMore ? candidates.slice(0, remaining) : candidates;
     const deliveredNullVerKeys = new Set<string>();
     let skippedUnadmitted = false;
     let lastSeq: number | null = null;
@@ -547,7 +650,6 @@ export class StoreShipping extends DurableObject<Env> {
       }
       if (ev.retired !== 0) {
         if (ev.polled_at === null) {
-          // Stamp retired sentinel so label_events_waiting skips this row in O(1) without querying labels.
           this.sql.exec("UPDATE label_events SET acked_at = ?, held = 0 WHERE event_id = ? AND acked_at IS NULL AND retired = 1", ACK_RETIRED, ev.event_id);
         } else if (ev.bound_status === "bought") {
           this.sql.exec("UPDATE label_events SET retired = 0, held = 0, acked_at = NULL WHERE event_id = ? AND retired = 1 AND acked_at IS NULL", ev.event_id);
@@ -821,15 +923,16 @@ export class StoreShipping extends DurableObject<Env> {
    *   (even if re-polled later or retired with a lost ACK), used solely as an ambiguity veto.
    */
   private deliveredLabelsFor(orderId: string, labels: Label[]): { deliveredAt: Record<string, string>; possiblyDeliveredAt: Record<string, string> } {
-    const rows = this.sidecarsReady()
-      ? this.sql.exec<{ label_id: string | null; version: number; carrier: string; tracking: string; created_at: string; polled_at: string | null; acked_at: string | null; retired: number }>(
-          `SELECT e.label_id, e.version, e.carrier, e.tracking, e.created_at, e.polled_at, e.acked_at, e.retired
-            FROM order_event_index idx
-            JOIN label_events e ON e.seq = idx.seq
-            WHERE idx.order_id = ?
-            ORDER BY idx.seq ASC`, orderId).toArray()
-      : this.sql.exec<{ label_id: string | null; version: number; carrier: string; tracking: string; created_at: string; polled_at: string | null; acked_at: string | null; retired: number }>(
-          "SELECT label_id, version, carrier, tracking, created_at, polled_at, acked_at, retired FROM label_events WHERE order_id = ? ORDER BY seq ASC", orderId).toArray();
+    // Before sidecar backfill finishes, fail closed with empty delivery maps instead of scanning
+    // label_events unindexed per completed order (unambiguous single-label completed orders skip
+    // deliveredLabelsFor altogether via needsDeliveryAttribution).
+    if (!this.sidecarsReady()) return { deliveredAt: {}, possiblyDeliveredAt: {} };
+    const rows = this.sql.exec<{ label_id: string | null; version: number; carrier: string; tracking: string; created_at: string; polled_at: string | null; acked_at: string | null; retired: number }>(
+      `SELECT e.label_id, e.version, e.carrier, e.tracking, e.created_at, e.polled_at, e.acked_at, e.retired
+        FROM order_event_index idx
+        JOIN label_events e ON e.seq = idx.seq
+        WHERE idx.order_id = ?
+        ORDER BY idx.seq ASC`, orderId).toArray();
     const byId = new Map<string, Label>();
     for (const label of labels) byId.set(label.labelId, label);
     const boundIds = new Set<string>();
@@ -1096,6 +1199,26 @@ export class StoreShipping extends DurableObject<Env> {
     return delivery.state;
   }
 
+  /** True only when completed-order attribution actually needs delivery history (tracking-less or >1 candidate matching tracking <= completed.at). */
+  private needsDeliveryAttribution(order: ShipOrder, labels: Label[]): boolean {
+    if (order.status !== "completed" || labels.length === 0) return false;
+    const completedTracking = order.completed?.tracking?.trim();
+    if (!completedTracking) return true;
+    const completedCarrier = order.completed?.carrier?.trim().toUpperCase();
+    const completedMs = order.completed?.at ? Date.parse(order.completed.at) : NaN;
+    let matches = 0;
+    for (const l of labels) {
+      if (l.tracking.trim() !== completedTracking) continue;
+      if (completedCarrier && l.carrier.trim().toUpperCase() !== completedCarrier) continue;
+      if (Number.isFinite(completedMs)) {
+        const createdMs = Date.parse(l.createdAt);
+        if (Number.isFinite(createdMs) && createdMs > completedMs) continue;
+      }
+      if (++matches > 1) return true;
+    }
+    return false;
+  }
+
   /** Orders waiting to ship first, then the most recently changed; at most 200. */
   async listOrders(): Promise<OrderSummary[]> {
     this.checkIsolation();
@@ -1105,7 +1228,7 @@ export class StoreShipping extends DurableObject<Env> {
       const order = JSON.parse(row.record) as ShipOrder;
       this.admitStoredOrder(order);
       const labels = this.labelsFor(order.orderId);
-      const delivery = order.status === "completed" ? this.deliveredLabelsFor(order.orderId, labels) : null;
+      const delivery = this.needsDeliveryAttribution(order, labels) ? this.deliveredLabelsFor(order.orderId, labels) : null;
       return {
         order,
         labels,
@@ -1120,7 +1243,7 @@ export class StoreShipping extends DurableObject<Env> {
     if (!order) return null;
     this.admitStoredOrder(order);
     const labels = this.labelsFor(orderId);
-    const delivery = order.status === "completed" ? this.deliveredLabelsFor(orderId, labels) : null;
+    const delivery = this.needsDeliveryAttribution(order, labels) ? this.deliveredLabelsFor(orderId, labels) : null;
     return {
       order,
       labels,
@@ -1461,7 +1584,7 @@ export class StoreShipping extends DurableObject<Env> {
       // event belonging to another live unbound bought or cancel_pending label.
       const voidedCarrier = normalizeCarrier(row.carrier);
       const voidedTracking = normalizeTracking(row.tracking);
-      this.retireDeadUnboundForTrack(row.order_id, voidedCarrier, voidedTracking);
+      this.retireDeadUnboundForTrack(row.order_id, row.version, row.created_at, voidedCarrier, voidedTracking);
       this.releaseTrackUnboundHoldsIfClear(row.order_id, voidedCarrier, voidedTracking);
       if (!row.test) await this.queueTracking(labelId, row.tracking, "remove");
       return ok({ labelId, refund });
@@ -1822,28 +1945,47 @@ export class StoreShipping extends DurableObject<Env> {
 
   private hasSameVerCancelAfter(orderId: string, version: number, normalizedCarrier: string, normalizedTracking: string, createdAt: string): boolean {
     return this.sql.exec<{ n: number }>(
-      `SELECT 1 AS n FROM track_labels
+      `SELECT 1 AS n FROM track_labels INDEXED BY track_labels_ver_cancelled_end
         WHERE order_id = ? AND carrier = ? AND tracking = ? AND status = 'cancelled' AND version = ?
-          AND cancelled_at IS NOT NULL AND cancelled_at > ?
+          AND cancelled_at > ?
         LIMIT 1`,
       orderId, normalizedCarrier, normalizedTracking, version, createdAt).toArray().length > 0;
   }
 
+  /**
+   * O(log N) covering seek via `cancelled_at DESC` index: a replacement created after all earlier
+   * cancellations ended misses on `cancelled_at >= createdAt` immediately without inspecting prior
+   * cancellations, plus an exact-equality `cancelled_at IS NULL` check.
+   */
   private overlapsCancelled(orderId: string, normalizedCarrier: string, normalizedTracking: string, createdAt: string, version?: number): boolean {
     if (version !== undefined) {
-      return this.sql.exec<{ n: number }>(
-        `SELECT 1 AS n FROM track_labels
+      const finite = this.sql.exec<{ n: number }>(
+        `SELECT 1 AS n FROM track_labels INDEXED BY track_labels_ver_cancelled_end
           WHERE order_id = ? AND carrier = ? AND tracking = ? AND status = 'cancelled' AND version = ?
-            AND created_at <= ? AND (cancelled_at IS NULL OR cancelled_at >= ?)
+            AND cancelled_at >= ? AND created_at <= ?
           LIMIT 1`,
-        orderId, normalizedCarrier, normalizedTracking, version, createdAt, createdAt).toArray().length > 0;
+        orderId, normalizedCarrier, normalizedTracking, version, createdAt, createdAt).toArray();
+      if (finite.length > 0) return true;
+      return this.sql.exec<{ n: number }>(
+        `SELECT 1 AS n FROM track_labels INDEXED BY track_labels_ver_cancelled_end
+          WHERE order_id = ? AND carrier = ? AND tracking = ? AND status = 'cancelled' AND version = ?
+            AND cancelled_at IS NULL AND created_at <= ?
+          LIMIT 1`,
+        orderId, normalizedCarrier, normalizedTracking, version, createdAt).toArray().length > 0;
     }
-    return this.sql.exec<{ n: number }>(
-      `SELECT 1 AS n FROM track_labels
+    const finite = this.sql.exec<{ n: number }>(
+      `SELECT 1 AS n FROM track_labels INDEXED BY track_labels_cancelled_end
         WHERE order_id = ? AND carrier = ? AND tracking = ? AND status = 'cancelled'
-          AND created_at <= ? AND (cancelled_at IS NULL OR cancelled_at >= ?)
+          AND cancelled_at >= ? AND created_at <= ?
         LIMIT 1`,
-      orderId, normalizedCarrier, normalizedTracking, createdAt, createdAt).toArray().length > 0;
+      orderId, normalizedCarrier, normalizedTracking, createdAt, createdAt).toArray();
+    if (finite.length > 0) return true;
+    return this.sql.exec<{ n: number }>(
+      `SELECT 1 AS n FROM track_labels INDEXED BY track_labels_cancelled_end
+        WHERE order_id = ? AND carrier = ? AND tracking = ? AND status = 'cancelled'
+          AND cancelled_at IS NULL AND created_at <= ?
+        LIMIT 1`,
+      orderId, normalizedCarrier, normalizedTracking, createdAt).toArray().length > 0;
   }
 
   private getBoundEvent(labelId: string): { eventId: string; acked: boolean } | null {
@@ -1920,18 +2062,18 @@ export class StoreShipping extends DurableObject<Env> {
         WHERE e.order_id = ? AND e.version = ? AND e.carrier = ? AND e.tracking = ?
           AND e.created_at >= ?
           AND NOT EXISTS (
-            SELECT 1 FROM track_labels c
+            SELECT 1 FROM track_labels c INDEXED BY track_labels_cancelled_end
               WHERE c.order_id = e.order_id AND c.carrier = e.carrier AND c.tracking = e.tracking
                 AND c.status = 'cancelled'
+                AND c.cancelled_at >= e.created_at
                 AND c.created_at <= e.created_at
-                AND (c.cancelled_at IS NULL OR c.cancelled_at >= e.created_at)
           )
         LIMIT 1`,
       orderId, version, normalizedCarrier, normalizedTracking, minCreatedAt).toArray().length > 0;
   }
 
   /**
-   * O(1)-memory indexed check (via `pending_unbound_events` + `track_labels`) for whether an
+   * O(1)-memory indexed check (via `pending_unbound_events` + `track_labels_cancelled_end`) for whether an
    * unambiguous unacked NULL-id event exists strictly outside every cancelled interval on the track.
    */
   private hasUnambiguousPendingNull(
@@ -1947,11 +2089,11 @@ export class StoreShipping extends DurableObject<Env> {
         WHERE e.order_id = ? AND e.carrier = ? AND e.tracking = ? AND e.version = ? AND e.is_null = 1
           AND e.created_at >= ?
           AND NOT EXISTS (
-            SELECT 1 FROM track_labels c
+            SELECT 1 FROM track_labels c INDEXED BY track_labels_cancelled_end
               WHERE c.order_id = e.order_id AND c.carrier = e.carrier AND c.tracking = e.tracking
                 AND c.status = 'cancelled'
+                AND c.cancelled_at >= e.created_at
                 AND c.created_at <= e.created_at
-                AND (c.cancelled_at IS NULL OR c.cancelled_at >= e.created_at)
           )
         LIMIT 1`,
       orderId, normalizedCarrier, normalizedTracking, version, minCreatedAt).toArray().length > 0;
@@ -2005,8 +2147,8 @@ export class StoreShipping extends DurableObject<Env> {
   }
 
   /**
-   * Un-retires retired unacked unbound events for an unbound legacy label restored via `1070001`,
-   * scanning ONLY retired unacked rows via `label_events_waiting` (never acknowledged history).
+   * Un-retires retired unacked unbound events for an unbound legacy label restored via `1070001`
+   * in O(1) via `retired_unbound_events` (`retired_unbound_by_track`), never scanning store-wide buckets.
    */
   private recoverUnboundRetiredEvents(orderId: string, version: number, normalizedCarrier: string, normalizedTracking: string): void {
     if (!this.sidecarsReady()) return;
@@ -2016,16 +2158,15 @@ export class StoreShipping extends DurableObject<Env> {
     const hasCancelled = this.hasTrackLabelWithStatus(orderId, normalizedCarrier, normalizedTracking, "cancelled");
     if (this.hasUnboundDeliveryAck(orderId, version, normalizedCarrier, normalizedTracking, unboundBought.createdAt, hasCancelled)) return;
     const requireOutsideSameVer = hasCancelled && this.hasSameVerCancelAfter(orderId, version, normalizedCarrier, normalizedTracking, unboundBought.createdAt);
-    const retiredRows = this.sql.exec<{ event_id: string; version: number; carrier: string; tracking: string; created_at: string; label_id: string | null; polled_at: string | null }>(
-      `SELECT event_id, version, carrier, tracking, created_at, label_id, polled_at FROM label_events
-        WHERE acked_at = ? AND retired = 1 AND order_id = ? AND version = ?
-      UNION ALL
-      SELECT event_id, version, carrier, tracking, created_at, label_id, polled_at FROM label_events
-        WHERE acked_at IS NULL AND retired = 1 AND order_id = ? AND version = ?`,
-      ACK_RETIRED, orderId, version, orderId, version).toArray();
+    const retiredRows = this.sql.exec<{ event_id: string; created_at: string; label_id: string | null; polled_at: string | null }>(
+      `SELECT r.event_id, r.created_at, e.label_id, e.polled_at
+        FROM retired_unbound_events r
+        JOIN label_events e ON e.event_id = r.event_id
+        WHERE r.order_id = ? AND r.version = ? AND r.carrier = ? AND r.tracking = ?
+        ORDER BY r.seq ASC`,
+      orderId, version, normalizedCarrier, normalizedTracking).toArray();
     let unretiredNull = false;
     for (const ev of retiredRows) {
-      if (normalizeCarrier(ev.carrier) !== normalizedCarrier || normalizeTracking(ev.tracking) !== normalizedTracking) continue;
       if (isEarlierTimestamp(ev.created_at, unboundBought.createdAt)) continue;
       if (requireOutsideSameVer && this.overlapsCancelled(orderId, normalizedCarrier, normalizedTracking, ev.created_at, version)) continue;
       if (ev.label_id !== null && ev.label_id.startsWith("record_")) {
@@ -2040,16 +2181,38 @@ export class StoreShipping extends DurableObject<Env> {
   /**
    * Retires dead unacked unbound rows for a newly voided `(orderId, normalizedCarrier, normalizedTracking)`
    * using O(1)-indexed `pending_unbound_events` (0 rows on normal bound purchases, never reading acknowledged events).
+   * During mid-backfill (`!sidecarsReady()`), scopes retirement strictly so still-bought or cancel_pending
+   * events on another version (or an earlier pre-cancel live label on the same version) are never retired.
    */
-  private retireDeadUnboundForTrack(orderId: string, normalizedCarrier: string, normalizedTracking: string): void {
+  private retireDeadUnboundForTrack(
+    orderId: string,
+    voidedVersion: number,
+    voidedCreatedAt: string,
+    normalizedCarrier: string,
+    normalizedTracking: string,
+  ): void {
     if (!this.sidecarsReady()) {
-      const waiting = this.sql.exec<{ event_id: string; label_id: string | null; carrier: string; tracking: string }>(
-        `SELECT event_id, label_id, carrier, tracking FROM label_events
+      const orderLabels = this.sql.exec<{ version: number; carrier: string; tracking: string; status: Label["status"]; created_at: string }>(
+        "SELECT version, carrier, tracking, status, created_at FROM labels WHERE order_id = ? AND status IN ('bought', 'cancel_pending') ORDER BY created_at ASC",
+        orderId).toArray();
+      const liveVersions = new Set<number>();
+      let earliestLiveOnVoidedVer: string | null = null;
+      for (const l of orderLabels) {
+        if (normalizeCarrier(l.carrier) !== normalizedCarrier || normalizeTracking(l.tracking) !== normalizedTracking) continue;
+        liveVersions.add(l.version);
+        if (l.version === voidedVersion && earliestLiveOnVoidedVer === null) {
+          earliestLiveOnVoidedVer = l.created_at;
+        }
+      }
+      const waiting = this.sql.exec<{ event_id: string; version: number; label_id: string | null; carrier: string; tracking: string; created_at: string }>(
+        `SELECT event_id, version, label_id, carrier, tracking, created_at FROM label_events
           WHERE (acked_at IS NULL OR acked_at = ?) AND retired = 0 AND order_id = ?
             AND (label_id IS NULL OR substr(label_id, 1, 7) = 'record_')`,
         ACK_HELD, orderId).toArray();
       for (const ev of waiting) {
         if (normalizeCarrier(ev.carrier) !== normalizedCarrier || normalizeTracking(ev.tracking) !== normalizedTracking) continue;
+        if (ev.version !== voidedVersion && liveVersions.has(ev.version)) continue;
+        if (ev.version === voidedVersion && earliestLiveOnVoidedVer !== null && isEarlierTimestamp(ev.created_at, voidedCreatedAt)) continue;
         this.sql.exec("UPDATE label_events SET retired = 1, held = 0, acked_at = ? WHERE event_id = ? AND (acked_at IS NULL OR acked_at = ?) AND retired = 0",
           ACK_RETIRED, ev.event_id, ACK_HELD);
       }
@@ -2181,17 +2344,18 @@ export class StoreShipping extends DurableObject<Env> {
           WHERE e.acked_at IS NULL
           ORDER BY e.seq`);
       const rows: { event_id: string; order_id: string; version: number; carrier: string; tracking: string; polled_at: string | null }[] = [];
+      const rowEventIds = new Set<string>();
       const deliveredNullVerKeys = new Set<string>();
       const lazyRetire: { eventId: string; orderId: string }[] = [];
       const lazyHold: { eventId: string; orderId: string }[] = [];
-      let deferredCount = 0;
+      const deferredOrderIds: string[] = [];
       const queueRetire = (row: { event_id: string; order_id: string }): boolean => {
         lazyRetire.push({ eventId: row.event_id, orderId: row.order_id });
-        return lazyRetire.length + lazyHold.length + deferredCount >= MAX_LAZY_RETIRE_PER_POLL;
+        return lazyRetire.length + lazyHold.length + deferredOrderIds.length >= MAX_LAZY_RETIRE_PER_POLL;
       };
       const queueHold = (row: { event_id: string; order_id: string }): boolean => {
         lazyHold.push({ eventId: row.event_id, orderId: row.order_id });
-        return lazyRetire.length + lazyHold.length + deferredCount >= MAX_LAZY_RETIRE_PER_POLL;
+        return lazyRetire.length + lazyHold.length + deferredOrderIds.length >= MAX_LAZY_RETIRE_PER_POLL;
       };
       for (const row of cursor) {
         if (row.retired !== 0) {
@@ -2200,11 +2364,12 @@ export class StoreShipping extends DurableObject<Env> {
         }
         if (!ready && row.bound_status === null) {
           if (this.orderHasAnyLabel(row.order_id)) {
-            deferredCount++;
-            if (lazyRetire.length + lazyHold.length + deferredCount >= MAX_LAZY_RETIRE_PER_POLL) break;
+            deferredOrderIds.push(row.order_id);
+            if (lazyRetire.length + lazyHold.length + deferredOrderIds.length >= MAX_LAZY_RETIRE_PER_POLL) break;
             continue;
           }
           rows.push(row);
+          rowEventIds.add(row.event_id);
           if (rows.length >= LABELS_PER_LIST) break;
           continue;
         }
@@ -2218,25 +2383,39 @@ export class StoreShipping extends DurableObject<Env> {
           continue;
         }
         rows.push(row);
+        rowEventIds.add(row.event_id);
         if (rows.length >= LABELS_PER_LIST) break;
+      }
+      // Mid-backfill starvation guard: if a prefix of deferred legacy rows hit MAX_LAZY_RETIRE_PER_POLL,
+      // serve deliverable post-upgrade bound purchases directly via bound_label_events_unacked (O(1)).
+      if (!ready && deferredOrderIds.length > 0 && rows.length < LABELS_PER_LIST) {
+        const remaining = LABELS_PER_LIST - rows.length;
+        const boundDeliverable = this.sql.exec<{ event_id: string; order_id: string; version: number; carrier: string; tracking: string; polled_at: string | null }>(
+          `SELECT e.event_id, e.order_id, e.version, e.carrier, e.tracking, e.polled_at
+            FROM bound_label_events b INDEXED BY bound_label_events_unacked
+            JOIN label_events e ON e.event_id = b.event_id
+            JOIN labels l ON l.label_id = b.label_id
+            WHERE b.acked = 0 AND e.acked_at IS NULL AND e.retired = 0 AND l.status = 'bought'
+            ORDER BY e.seq ASC LIMIT ?`,
+          remaining + rowEventIds.size).toArray();
+        for (const row of boundDeliverable) {
+          if (rowEventIds.has(row.event_id)) continue;
+          rows.push(row);
+          rowEventIds.add(row.event_id);
+          if (rows.length >= LABELS_PER_LIST) break;
+        }
       }
       if (isolation(this.env)) {
         const admitted = new Set<string>();
-        for (const row of rows) {
-          if (admitted.has(row.order_id)) continue;
-          if (!this.readOrder(row.order_id)) throw new ServiceError(403, "FORBIDDEN", "label order is not admitted");
-          admitted.add(row.order_id);
-        }
-        for (const item of lazyRetire) {
-          if (admitted.has(item.orderId)) continue;
-          if (!this.readOrder(item.orderId)) throw new ServiceError(403, "FORBIDDEN", "label order is not admitted");
-          admitted.add(item.orderId);
-        }
-        for (const item of lazyHold) {
-          if (admitted.has(item.orderId)) continue;
-          if (!this.readOrder(item.orderId)) throw new ServiceError(403, "FORBIDDEN", "label order is not admitted");
-          admitted.add(item.orderId);
-        }
+        const checkAdmitted = (orderId: string) => {
+          if (admitted.has(orderId)) return;
+          if (!this.readOrder(orderId)) throw new ServiceError(403, "FORBIDDEN", "label order is not admitted");
+          admitted.add(orderId);
+        };
+        for (const row of rows) checkAdmitted(row.order_id);
+        for (const item of lazyRetire) checkAdmitted(item.orderId);
+        for (const item of lazyHold) checkAdmitted(item.orderId);
+        for (const orderId of deferredOrderIds) checkAdmitted(orderId);
       }
       if (lazyRetire.length > 0) {
         for (const item of lazyRetire) {
@@ -2334,11 +2513,11 @@ export class StoreShipping extends DurableObject<Env> {
               WHERE e.order_id = l.order_id AND e.version = l.version AND e.carrier = l.carrier AND e.tracking = l.tracking
                 AND e.created_at >= l.created_at
                 AND NOT EXISTS (
-                  SELECT 1 FROM track_labels c
+                  SELECT 1 FROM track_labels c INDEXED BY track_labels_cancelled_end
                     WHERE c.order_id = e.order_id AND c.carrier = e.carrier AND c.tracking = e.tracking
                       AND c.status = 'cancelled'
+                      AND c.cancelled_at >= e.created_at
                       AND c.created_at <= e.created_at
-                      AND (c.cancelled_at IS NULL OR c.cancelled_at >= e.created_at)
                 )
           )
         LIMIT 1`,
@@ -2387,6 +2566,7 @@ export class StoreShipping extends DurableObject<Env> {
     const retireReplay = synthetic && this.shouldRetireSyntheticReplay(label.orderId, label.version, normCarrier, tracking);
     const holdReplay = !retireReplay && synthetic && this.sidecarsReady() && this.hasTrackLabelWithStatus(label.orderId, normCarrier, tracking, "cancel_pending");
     const initialAckedAt = retireReplay ? ACK_RETIRED : (holdReplay ? ACK_HELD : null);
+    this.persistSidecarsReady();
     this.sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at, label_id, retired, held) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       event.eventId, event.orderId, event.version, event.carrier, event.tracking, now, initialAckedAt, labelId, retireReplay ? 1 : 0, holdReplay ? 1 : 0);
     return event;
