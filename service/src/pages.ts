@@ -96,20 +96,21 @@ function liveLabel(summary: OrderSummary): Label | undefined {
   // created at or before completed.at, promoting a label only when it is the sole
   // *proven* pre-completion observation and no other candidate was *possibly* observed
   // before completion (e.g. a pre-upgrade NULL-ID row).
-  if (summary.order.status === "completed" && summary.order.completed?.tracking) {
-    const completedCarrier = summary.order.completed.carrier?.trim().toUpperCase();
+  const completedTracking = summary.order.completed?.tracking?.trim();
+  if (summary.order.status === "completed" && completedTracking) {
+    const completedCarrier = summary.order.completed?.carrier?.trim().toUpperCase();
     const matching = summary.labels.filter(label =>
-      label.tracking === summary.order.completed?.tracking
+      label.tracking.trim() === completedTracking
       && (!completedCarrier || label.carrier.trim().toUpperCase() === completedCarrier));
-    const atOrBefore = labelsAtOrBefore(matching, summary.order.completed.at);
+    const atOrBefore = labelsAtOrBefore(matching, summary.order.completed?.at);
     if (atOrBefore.length === 0) return undefined;
     if (atOrBefore.length === 1) {
       return atOrBefore[0]!.status !== "cancelled" ? atOrBefore[0]! : undefined;
     }
-    const deliveredBefore = observedAtOrBefore(atOrBefore, summary.order.completed.at, summary.labelDeliveredAt);
+    const deliveredBefore = observedAtOrBefore(atOrBefore, summary.order.completed?.at, summary.labelDeliveredAt);
     if (deliveredBefore.length !== 1) return undefined;
     const sole = deliveredBefore[0]!;
-    const possiblyBefore = observedAtOrBefore(atOrBefore, summary.order.completed.at, summary.labelPossiblyDeliveredAt);
+    const possiblyBefore = observedAtOrBefore(atOrBefore, summary.order.completed?.at, summary.labelPossiblyDeliveredAt);
     if (possiblyBefore.some(label => label.labelId !== sole.labelId)) return undefined;
     return sole.status !== "cancelled" ? sole : undefined;
   }

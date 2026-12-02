@@ -92,20 +92,21 @@ function orderLabel(summary: OrderSummary): Label | null {
   // completed the order, restrict to labels created at or before completed.at, promoting
   // a label only when it is the sole *proven* pre-completion observation and no other
   // candidate was *possibly* observed before completion (e.g. a pre-upgrade NULL-ID row).
-  if (order.status === "completed" && order.completed?.tracking) {
-    const completedCarrier = order.completed.carrier?.trim().toUpperCase();
+  const completedTracking = order.completed?.tracking?.trim();
+  if (order.status === "completed" && completedTracking) {
+    const completedCarrier = order.completed?.carrier?.trim().toUpperCase();
     const matching = labels.filter(label =>
-      label.tracking === order.completed?.tracking
+      label.tracking.trim() === completedTracking
       && (!completedCarrier || label.carrier.trim().toUpperCase() === completedCarrier));
-    const atOrBefore = labelsAtOrBefore(matching, order.completed.at);
+    const atOrBefore = labelsAtOrBefore(matching, order.completed?.at);
     if (atOrBefore.length === 0) return null;
     if (atOrBefore.length === 1) {
       return atOrBefore[0]!.status !== "cancelled" ? atOrBefore[0]! : null;
     }
-    const deliveredBefore = observedAtOrBefore(atOrBefore, order.completed.at, labelDeliveredAt);
+    const deliveredBefore = observedAtOrBefore(atOrBefore, order.completed?.at, labelDeliveredAt);
     if (deliveredBefore.length !== 1) return null;
     const sole = deliveredBefore[0]!;
-    const possiblyBefore = observedAtOrBefore(atOrBefore, order.completed.at, labelPossiblyDeliveredAt);
+    const possiblyBefore = observedAtOrBefore(atOrBefore, order.completed?.at, labelPossiblyDeliveredAt);
     if (possiblyBefore.some(label => label.labelId !== sole.labelId)) return null;
     return sole.status !== "cancelled" ? sole : null;
   }

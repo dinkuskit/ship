@@ -238,4 +238,18 @@ test("a completed order rejects sole post-completion buys and prefers Commerce's
   }]);
   expect(vetoNoTrack).toContain("Completed");
   expect(vetoNoTrack).not.toContain("In transit");
+
+  // Trimmed tracking match (R24-1): legacy cancelled A stored with trailing whitespace matches trimmed
+  // completed.tracking alongside replacement B, failing closed instead of taking the single-match branch.
+  const trimmedTrackingConflict = ordersPage("site:one", "owner@example.test", [{
+    ...summary,
+    labels: [
+      { ...cancelledCompleted, tracking: `${cancelledCompleted.tracking} ` },
+      { ...earlierInTransit, tracking: cancelledCompleted.tracking },
+    ],
+    labelDeliveredAt: { "label:done": "2026-11-10T22:30:00Z" },
+    labelPossiblyDeliveredAt: { "label:done": "2026-11-10T22:00:00Z" },
+  }]);
+  expect(trimmedTrackingConflict).toContain("Completed");
+  expect(trimmedTrackingConflict).not.toContain("In transit");
 });
