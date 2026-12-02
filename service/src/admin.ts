@@ -52,8 +52,8 @@ export interface AdminOrderRow {
   /** "2 × Demo Mug, 1 × Hat, +3 more", or "No items". */
   items: string;
   itemCount: number;
-  /** The live label's tracking number for this version, a cancelled one's absence, or nothing yet. */
-  labelStatus: "bought" | "cancelled" | null;
+  /** The live label's standing for this order across order versions (`cancel_pending` when its cancellation is unconfirmed, ship#119), a cancelled one's absence, or nothing yet. */
+  labelStatus: "bought" | "cancelled" | "cancel_pending" | null;
   /** Where the carrier says the bought label is (ship-tracking-001); null until a scan, and always for sandbox and practice labels. */
   delivery: Delivery | null;
 }
@@ -62,11 +62,73 @@ export interface AdminSettings { shipFrom: boolean; boxes: Box[]; postageConnect
 
 const outcomeOf = (pending: Promise<unknown>) => pending as Promise<Outcome>;
 
-function orderLabel(order: OrderSummary["order"], labels: Label[]): Label | null {
-  const bought = labels.filter(label => label.status === "bought");
-  const current = bought.find(label => label.version === order.version);
-  if (current || order.status !== "completed") return current ?? null;
-  return bought.find(label => label.tracking === order.completed?.tracking) ?? bought.at(-1) ?? null;
+function labelsAtOrBefore(labels: Label[], completedAt: string | undefined): Label[] {
+  if (!completedAt) return labels;
+  const completedMs = Date.parse(completedAt);
+  if (!Number.isFinite(completedMs)) return labels;
+  return labels.filter(label => {
+    const createdMs = Date.parse(label.createdAt);
+    return !Number.isFinite(createdMs) || createdMs <= completedMs;
+  });
+}
+
+function observedAtOrBefore(candidates: Label[], completedAt: string | undefined, deliveredAt: Record<string, string> | undefined): Label[] {
+  if (!deliveredAt) return [];
+  const completedMs = completedAt ? Date.parse(completedAt) : NaN;
+  return candidates.filter(label => {
+    const observed = deliveredAt[label.labelId];
+    if (!observed) return false;
+    if (!Number.isFinite(completedMs)) return true;
+    const obsMs = Date.parse(observed);
+    return !Number.isFinite(obsMs) || obsMs <= completedMs;
+  });
+}
+
+function orderLabel(summary: OrderSummary): Label | null {
+  const { order, labels, labelDeliveredAt, labelPossiblyDeliveredAt } = summary;
+  // Any unresolved label (bought or cancel_pending) stays the order's label even when
+  // Commerce advances the order version, so Check cancellation / Cancel stay reachable
+  // and no second label is offered until it resolves (ship#119). Once Commerce has
+  // completed the order, restrict to labels created at or before completed.at, promoting
+  // a label only when it is the sole *proven* pre-completion observation and no other
+  // candidate was *possibly* observed before completion (e.g. a pre-upgrade NULL-ID row).
+  const completedTracking = order.completed?.tracking?.trim();
+  if (order.status === "completed" && completedTracking) {
+    const completedCarrier = order.completed?.carrier?.trim().toUpperCase();
+    const matching = labels.filter(label =>
+      label.tracking.trim() === completedTracking
+      && (!completedCarrier || label.carrier.trim().toUpperCase() === completedCarrier));
+    const atOrBefore = labelsAtOrBefore(matching, order.completed?.at);
+    if (atOrBefore.length === 0) return null;
+    if (atOrBefore.length === 1) {
+      return atOrBefore[0]!.status !== "cancelled" ? atOrBefore[0]! : null;
+    }
+    const deliveredBefore = observedAtOrBefore(atOrBefore, order.completed?.at, labelDeliveredAt);
+    if (deliveredBefore.length !== 1) return null;
+    const sole = deliveredBefore[0]!;
+    const possiblyBefore = observedAtOrBefore(atOrBefore, order.completed?.at, labelPossiblyDeliveredAt);
+    if (possiblyBefore.some(label => label.labelId !== sole.labelId)) return null;
+    return sole.status !== "cancelled" ? sole : null;
+  }
+  if (order.status === "completed") {
+    const completedCarrier = order.completed?.carrier?.trim().toUpperCase();
+    const candidates = completedCarrier
+      ? labels.filter(label => label.carrier.trim().toUpperCase() === completedCarrier)
+      : labels;
+    const atOrBefore = labelsAtOrBefore(candidates, order.completed?.at);
+    const eligible = observedAtOrBefore(atOrBefore, order.completed?.at, labelDeliveredAt);
+    if (eligible.length !== 1) return null;
+    const sole = eligible[0]!;
+    const possiblyBefore = observedAtOrBefore(atOrBefore, order.completed?.at, labelPossiblyDeliveredAt);
+    if (possiblyBefore.some(label => label.labelId !== sole.labelId)) return null;
+    return sole.status !== "cancelled" ? sole : null;
+  }
+  const unresolved = labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
+  const pending = [...unresolved].reverse().find(label => label.status === "cancel_pending");
+  if (pending) return pending;
+  const current = [...unresolved].reverse().find(label => label.version === order.version);
+  if (current) return current;
+  return unresolved.at(-1) ?? null;
 }
 
 function adminOrder(summary: OrderSummary): AdminOrder {
@@ -78,7 +140,7 @@ function adminOrder(summary: OrderSummary): AdminOrder {
     addressProblem: address.ok ? null : address.problem,
     lines: order.lines.map(line => ({ name: line.name, options: line.options ?? null, quantity: line.quantity, weightOz: line.weightOz ?? null })),
     itemsWeightOz: order.lines.reduce((total, line) => total + (line.weightOz ?? 0) * line.quantity, 0),
-    label: orderLabel(order, labels),
+    label: orderLabel(summary),
     labels,
   };
 }
@@ -93,8 +155,8 @@ function adminOrderRow(summary: OrderSummary): AdminOrderRow {
     orderId: full.orderId, number: full.number, version: full.version, status: full.status, test: full.test, shipTo: full.shipTo, addressProblem: full.addressProblem,
     items: shown.length === 0 ? "No items" : `${shown.join(", ")}${more > 0 ? `, +${more} more` : ""}`,
     itemCount: full.lines.length,
-    labelStatus: full.label ? "bought" : full.labels.some(label => label.status === "cancelled") ? "cancelled" : null,
-    delivery: full.label?.delivery ?? null,
+    labelStatus: full.label?.status === "cancel_pending" ? "cancel_pending" : full.label ? "bought" : full.labels.some(l => l.status === "cancel_pending") ? "cancel_pending" : full.labels.at(-1)?.status === "cancelled" ? "cancelled" : null,
+    delivery: full.label?.status === "bought" ? full.label.delivery : null,
   };
 }
 
@@ -155,11 +217,24 @@ export async function cancelAdminLabel(store: Store, labelId: string): Promise<O
   return outcomeOf(store.cancelLabel(labelId));
 }
 
+function assertPrintable(status: Label["status"] | null): void {
+  if (status === null) throw new ServiceError(404, "NOT_FOUND", "This store has no such label.");
+  if (status === "cancel_pending") {
+    throw new ServiceError(503, "CANCEL_UNCERTAIN", "This label's cancellation is unconfirmed, so Ship cannot print it yet. Press Check cancellation on the order to ask Pitney Bowes again.");
+  }
+  if (status === "cancelled") {
+    throw new ServiceError(409, "LABEL_CANCELLED", "This label was cancelled and cannot be printed.");
+  }
+}
+
 /** A link that opens this one label's PDF for five minutes, with no Ship sign-in, for the admin's new tab. */
 export async function printLink(env: Env, origin: string, store: Store, site: string, labelId: string): Promise<Outcome> {
   if (!await store.labelOrder(labelId)) throw new ServiceError(404, "NOT_FOUND", "This store has no such label.");
+  assertPrintable(await store.labelStatus(labelId));
   const expiresAt = Math.floor(Date.now() / 1000) + PRINT_LINK_SECONDS;
   const token = await mintPrintLink(env, { site, labelId, exp: expiresAt });
+  // A concurrent cancel may commit during async token signing; re-check before returning HTTP 200.
+  assertPrintable(await store.labelStatus(labelId));
   return ok({ url: `${origin}/print/${token}`, expiresAt: new Date(expiresAt * 1000).toISOString() });
 }
 

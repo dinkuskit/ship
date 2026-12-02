@@ -36,7 +36,8 @@ export interface Delivery { state: "in_transit" | "out_for_delivery" | "delivere
 export interface Box { boxId: string; name: string; lengthIn: number; widthIn: number; heightIn: number; weightOz: number }
 export interface Label {
   labelId: string; orderId: string; version: number; test: boolean; service: ServiceCode; box: Box; weightOz: number;
-  carrier: string; tracking: string; status: "bought" | "cancelled"; createdAt: string; cancelledAt: string | null;
+  /** `cancel_pending`: Ship asked Pitney Bowes to void the label and got no confirmed answer (ship#119); its tracking is held back from Commerce. */
+  carrier: string; tracking: string; status: "bought" | "cancelled" | "cancel_pending"; createdAt: string; cancelledAt: string | null;
   practice: boolean; priceCents: number | null; refund: string | null;
   delivery?: Delivery | null;
 }
@@ -57,7 +58,7 @@ export interface ShipOrderRow {
   addressProblem: string | null;
   items: string;
   itemCount: number;
-  labelStatus: "bought" | "cancelled" | null;
+  labelStatus: "bought" | "cancelled" | "cancel_pending" | null;
   delivery?: Delivery | null;
 }
 export interface ShipSettings { shipFrom: boolean; boxes: Box[]; postageConnected: boolean; testSandbox: boolean }

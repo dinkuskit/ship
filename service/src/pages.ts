@@ -67,8 +67,70 @@ function orderName(order: ShipOrder): string {
   return order.number === null ? order.orderId : `#${order.number}`;
 }
 
+function labelsAtOrBefore(labels: Label[], completedAt: string | undefined): Label[] {
+  if (!completedAt) return labels;
+  const completedMs = Date.parse(completedAt);
+  if (!Number.isFinite(completedMs)) return labels;
+  return labels.filter(label => {
+    const createdMs = Date.parse(label.createdAt);
+    return !Number.isFinite(createdMs) || createdMs <= completedMs;
+  });
+}
+
+function observedAtOrBefore(candidates: Label[], completedAt: string | undefined, deliveredAt: Record<string, string> | undefined): Label[] {
+  if (!deliveredAt) return [];
+  const completedMs = completedAt ? Date.parse(completedAt) : NaN;
+  return candidates.filter(label => {
+    const observed = deliveredAt[label.labelId];
+    if (!observed) return false;
+    if (!Number.isFinite(completedMs)) return true;
+    const obsMs = Date.parse(observed);
+    return !Number.isFinite(obsMs) || obsMs <= completedMs;
+  });
+}
+
 function liveLabel(summary: OrderSummary): Label | undefined {
-  return summary.labels.find(label => label.status === "bought" && label.version === summary.order.version);
+  // Any unresolved label (bought or cancel_pending) stays live even when Commerce
+  // advances the order version, so the order offers Check cancellation / Cancel and
+  // no replacement until it resolves (ship#119). Once completed, restrict to labels
+  // created at or before completed.at, promoting a label only when it is the sole
+  // *proven* pre-completion observation and no other candidate was *possibly* observed
+  // before completion (e.g. a pre-upgrade NULL-ID row).
+  const completedTracking = summary.order.completed?.tracking?.trim();
+  if (summary.order.status === "completed" && completedTracking) {
+    const completedCarrier = summary.order.completed?.carrier?.trim().toUpperCase();
+    const matching = summary.labels.filter(label =>
+      label.tracking.trim() === completedTracking
+      && (!completedCarrier || label.carrier.trim().toUpperCase() === completedCarrier));
+    const atOrBefore = labelsAtOrBefore(matching, summary.order.completed?.at);
+    if (atOrBefore.length === 0) return undefined;
+    if (atOrBefore.length === 1) {
+      return atOrBefore[0]!.status !== "cancelled" ? atOrBefore[0]! : undefined;
+    }
+    const deliveredBefore = observedAtOrBefore(atOrBefore, summary.order.completed?.at, summary.labelDeliveredAt);
+    if (deliveredBefore.length !== 1) return undefined;
+    const sole = deliveredBefore[0]!;
+    const possiblyBefore = observedAtOrBefore(atOrBefore, summary.order.completed?.at, summary.labelPossiblyDeliveredAt);
+    if (possiblyBefore.some(label => label.labelId !== sole.labelId)) return undefined;
+    return sole.status !== "cancelled" ? sole : undefined;
+  }
+  if (summary.order.status === "completed") {
+    const completedCarrier = summary.order.completed?.carrier?.trim().toUpperCase();
+    const candidates = completedCarrier
+      ? summary.labels.filter(label => label.carrier.trim().toUpperCase() === completedCarrier)
+      : summary.labels;
+    const atOrBefore = labelsAtOrBefore(candidates, summary.order.completed?.at);
+    const eligible = observedAtOrBefore(atOrBefore, summary.order.completed?.at, summary.labelDeliveredAt);
+    if (eligible.length !== 1) return undefined;
+    const sole = eligible[0]!;
+    const possiblyBefore = observedAtOrBefore(atOrBefore, summary.order.completed?.at, summary.labelPossiblyDeliveredAt);
+    if (possiblyBefore.some(label => label.labelId !== sole.labelId)) return undefined;
+    return sole.status !== "cancelled" ? sole : undefined;
+  }
+  const unresolved = summary.labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
+  return [...unresolved].reverse().find(label => label.status === "cancel_pending")
+    ?? [...unresolved].reverse().find(label => label.version === summary.order.version)
+    ?? unresolved.at(-1);
 }
 
 function addressBlock(address: ShipOrder["shipTo"]): string {
@@ -80,7 +142,7 @@ export function ordersPage(site: string, email: string, orders: OrderSummary[]):
   const rows = orders.map(summary => {
     const { order } = summary;
     const label = liveLabel(summary);
-    const state = label?.delivery ? deliveryText(label.delivery, false) : order.status === "completed" ? "Completed" : label ? "Label bought" : summary.address.ok ? "Waiting for a label" : "Address needs a fix";
+    const state = label?.status === "cancel_pending" ? "Cancellation unconfirmed" : label?.delivery ? deliveryText(label.delivery, false) : order.status === "completed" ? "Completed" : label ? "Label bought" : summary.address.ok ? "Waiting for a label" : "Address needs a fix";
     return `<tr><td><a href="/stores/${encodeURIComponent(site)}/orders/${encodeURIComponent(order.orderId)}">${esc(orderName(order))}</a>
       ${order.test ? ' <span class="tag test">TEST</span>' : ""}</td><td>${esc(order.shipTo.name)}<br><span class="muted">${esc(order.shipTo.city)}${order.shipTo.region ? `, ${esc(order.shipTo.region)}` : ""}</span></td>
       <td>${order.lines.reduce((sum, line) => sum + line.quantity, 0)}</td><td>${esc(state)}</td></tr>`;
@@ -98,6 +160,9 @@ function labelRow(site: string, label: Label, current: boolean): string {
   const actions = label.status === "bought"
     ? `<div class="label-actions"><a href="${base}.pdf" target="_blank" rel="noopener">Open PDF to print</a>
        <form class="inline" method="post" action="${base}/cancel"><button class="secondary">Cancel label</button></form></div>`
+    : label.status === "cancel_pending"
+    ? `<div class="label-actions"><span class="muted">Cancellation unconfirmed. Ship asked Pitney Bowes to cancel this label and got no confirmed answer, so it may already be voided. Its tracking number is held back from Commerce. Do not mail with it.</span>
+       <form class="inline" method="post" action="${base}/cancel"><button class="secondary">Check cancellation</button></form></div>`
     : `<span class="muted">Cancelled${label.refund && !label.test ? ". USPS refunds your postage account, which can take up to 14 days." : ""}</span>`;
   return `<tr role="row"><td role="cell"><span class="label-field" aria-hidden="true">Service</span>${esc(SERVICES[label.service])}${label.practice ? ' <span class="tag test">PRACTICE</span>' : label.test ? ' <span class="tag test">TEST SANDBOX</span>' : ""}${current ? "" : ' <span class="muted">(older order version)</span>'}</td>
     <td role="cell"><span class="label-field" aria-hidden="true">Tracking</span>${esc(label.tracking)}${label.delivery ? `<br><span class="muted">${esc(deliveryText(label.delivery))}, ${esc(label.delivery.at.replace("T", " ").slice(0, 16))} UTC</span>` : ""}</td><td role="cell"><span class="label-field" aria-hidden="true">Package</span>${esc(label.box.name)}, ${esc(label.weightOz)} oz</td>
@@ -152,6 +217,7 @@ export function orderPage(site: string, email: string, summary: OrderSummary, se
   const form = order.status === "completed"
     ? `<p>This order is Completed in Commerce${order.completed?.tracking ? ` with tracking ${esc(order.completed.tracking)}` : ""}.</p>${
       options.shippedEmail && EMAIL_STATES[options.shippedEmail.state] ? `<p class="muted">${esc(EMAIL_STATES[options.shippedEmail.state])}${order.test ? " TEST orders email you, never the shopper." : ""}</p>` : ""}`
+    : label?.status === "cancel_pending" ? `<p>Ship asked Pitney Bowes to cancel this order's label and got no confirmed answer, so the label may already be voided. Its tracking number is held back from Commerce. Press Check cancellation on the label above to ask Pitney Bowes again.</p>`
     : label ? `<p>This order has a label. Commerce marks it Completed with the tracking number on its next check.</p>`
     : `<form method="post" action="${base}/labels">
       <input type="hidden" name="version" value="${order.version}">

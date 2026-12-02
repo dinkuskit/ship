@@ -105,11 +105,11 @@ the forward below is for.
 | --- | --- |
 | `GET /v1/admin/orders` | `200 { orders: Row[], settings: Settings, open: string \| null }`: every order Ship has for the store, Processing first, newest first, at most 200, as short rows (below) so the answer stays small whatever the orders hold. `open` is the `orderId` Ship just forwarded this same admin here for (below), given once to a call naming that admin's email and then forgotten, and `null` for anyone else; the plugin opens that order instead of the list. |
 | `GET /v1/admin/orders/{orderId}` | `200 { order: Order, settings: Settings }`; `404 NOT_FOUND` when Commerce has not sent the order. |
-| `POST /v1/admin/orders/{orderId}/prices` with `{ version, boxId, weightOz }` | `200 { prices: { GA, PM, EM } }` in cents, `null` for a service Pitney Bowes refused for this package. Refusals as on Ship's page: `409 ORDER_CHANGED`, `ALREADY_COMPLETED`, `ALREADY_LABELED`, `ADDRESS_PROBLEM`, `NO_SHIP_FROM`, `TEST_ORDER`; `503 POSTAGE_NOT_CONNECTED`. |
-| `POST /v1/admin/orders/{orderId}/labels` with `{ version, boxId, weightOz, service, by, kind?: "practice", buyAgain?: true }` | `201 { label: Label }`. `by` is who pressed the button (the admin's email, kept as `admin:<email>` in `createdBy`). The same refusals as prices, plus `409 LABEL_IN_PROGRESS`, `409 CHECK_PITNEY_BOWES` (send `buyAgain: true` after the owner ticks the box), `502 PITNEY_BOWES_NO_ANSWER`. |
-| `POST /v1/admin/labels/{labelId}/cancel` | `200 { labelId, refund }`; `404 NOT_FOUND` for no live label; `503 POSTAGE_NOT_CONNECTED`. Cancelling never changes the Commerce order. |
-| `POST /v1/admin/labels/{labelId}/print-link` | `200 { url, expiresAt }`: `https://ship.dinkuskit.com/print/{token}` opens this one label's PDF for 5 minutes with no sign-in. `404 NOT_FOUND` for a label the store does not have. |
-| `GET /print/{token}` (no pass) | The PDF inline (`application/pdf`, `private, no-store`, `referrer-policy: no-referrer`); `410` for an expired, foreign or altered link; `503` while Pitney Bowes's copy cannot be fetched. |
+| `POST /v1/admin/orders/{orderId}/prices` with `{ version, boxId, weightOz }` | `200 { prices: { GA, PM, EM } }` in cents, `null` for a service Pitney Bowes refused for this package. Refusals as on Ship's page: `409 ORDER_CHANGED`, `ALREADY_COMPLETED`, `ALREADY_LABELED` (any unresolved `bought` label on any version of the order), `CANCEL_UNCERTAIN` (any unresolved `cancel_pending` label on any version of the order), `ADDRESS_PROBLEM`, `NO_SHIP_FROM`, `TEST_ORDER`; `503 POSTAGE_NOT_CONNECTED`. |
+| `POST /v1/admin/orders/{orderId}/labels` with `{ version, boxId, weightOz, service, by, kind?: "practice", buyAgain?: true }` | `201 { label: Label }`. `by` is who pressed the button (the admin's email, kept as `admin:<email>` in `createdBy`). The same refusals as prices (including cross-version `409 ALREADY_LABELED` and `409 CANCEL_UNCERTAIN`), plus `409 LABEL_IN_PROGRESS`, `409 CHECK_PITNEY_BOWES` (send `buyAgain: true` after the owner ticks the box), `502 PITNEY_BOWES_NO_ANSWER`. |
+| `POST /v1/admin/labels/{labelId}/cancel` | `200 { labelId, refund }`; `404 NOT_FOUND` for no live label; `422 PITNEY_BOWES_REFUSED` only when Pitney Bowes proves the shipment is still live (the void window has passed), which returns the label to `bought`; `503 POSTAGE_NOT_CONNECTED` when no cancel was sent; `503 CANCEL_UNCERTAIN` when the cancel was sent and Pitney Bowes gave no confirmed answer, returned 401/403, or returned a refusal that does not prove the label is still live (ship#119) — the label is persisted as `cancel_pending` before contacting Pitney Bowes so concurrent Commerce polls or restarts never leak voided tracking, `GET /v1/labels` holds its unacknowledged event back from Commerce, and calling cancel again ("Check cancellation") asks Pitney Bowes once more: a confirmed or already-cancelled answer finishes the cancel, an answer that proves the label is still live makes it `bought` again, and anything else leaves `cancel_pending` and keeps the event held back. Cancelling never changes the Commerce order, and an event Commerce already acknowledged is never rewritten. |
+| `POST /v1/admin/labels/{labelId}/print-link` | `200 { url, expiresAt }`: `https://ship.dinkuskit.com/print/{token}` opens this one label's PDF for 5 minutes with no sign-in. `404 NOT_FOUND` for a label the store does not have; `503 CANCEL_UNCERTAIN` while the label's cancellation is unconfirmed (ship#119), with a message telling the merchant to press Check cancellation; `409 LABEL_CANCELLED` for a cancelled label. |
+| `GET /print/{token}` (no pass) | The PDF inline (`application/pdf`, `private, no-store`, `referrer-policy: no-referrer`); `410` for an expired, foreign or altered link; `503` while Pitney Bowes's copy cannot be fetched, or while the label's cancellation is unconfirmed — the page says Cancellation not confirmed and tells the merchant to press Check cancellation, even for a link issued before the cancel started; `409` for a cancelled label, whose PDF is never served. |
 | `GET /v1/admin/labels?before=` | `200 { labels: HistoryLabel[], next: string \| null }`: every label the store bought or cancelled, newest first, 50 at a time (ship-settings-in-admin-129). `before` is the previous answer's `next`; anything else is `400 INVALID_INPUT`. `HistoryLabel` is a `Label` with the order's `number`. |
 | `GET /v1/admin/settings` | `200 { settings: SettingsPage }` (below). |
 | `POST /v1/admin/settings/ship-from` with `{ name, company?, line1, line2?, city, region, postalCode }` | `200 { settings: SettingsPage }`, or `400 INVALID_INPUT` with what is wrong, as on Ship's own Settings. |
@@ -124,16 +124,19 @@ and takes each value as a string of at most 300 characters or a number.
 
 `Row`: `orderId`, `number`, `version`, `status`, `test`, `shipTo`, `addressProblem`,
 `items` (one short line, "2 × Demo Mug, 1 × Hat, +3 more") , `itemCount`, `labelStatus`
-(`bought` for a live label on this version, `cancelled` when the last one was, else null)
+(`bought` for an unresolved live label on the order across order versions, `cancel_pending`
+while its cancellation is unconfirmed, `cancelled` when the last one was, else null)
 and `delivery` (the bought label's, below, or null).
 `Order`: `orderId`, `number`, `version`, `status` (`processing` or `completed`),
 `test`, `shipTo { name, lines[], city, region, postalCode }`, `addressProblem`
 (text to show, or null), `lines[] { name, quantity, weightOz }`, `itemsWeightOz`,
-`label` (the bought label for this version; once Commerce has completed the order,
-which bumps its version, the bought label it completed with, so Print and Cancel
-stay available; else null) and `labels[]` (every label, oldest first). `Label` is Ship's label record without the PDF: `labelId`,
+`label` (any unresolved `bought` or `cancel_pending` label for the order across order
+versions, so Print/Cancel or Check cancellation stay available and no second label is
+offered until it is resolved; once Commerce has completed the order, the bought label
+it completed with; else null) and `labels[]` (every label, oldest first). `Label` is Ship's label record without the PDF: `labelId`,
 `orderId`, `version`, `test`, `service` (`GA`, `PM`, `EM`), `box`, `weightOz`,
-`carrier`, `tracking`, `status` (`bought` or `cancelled`), `createdBy`,
+`carrier`, `tracking`, `status` (`bought`, `cancelled`, or `cancel_pending` while a
+cancellation is unconfirmed), `createdBy`,
 `createdAt`, `cancelledAt`, `practice`, `priceCents`, `refund` and `delivery`
 (ship-tracking-001): `null` until the carrier's first scan, and always for sandbox
 and practice labels, which never move; else `{ state, at, note }` with `state` one of

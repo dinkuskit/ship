@@ -61,7 +61,7 @@ const ROUTES: PageRoute[] = [
   },
   {
     method: "GET", pattern: new RegExp(`^/stores/${SEGMENT}/labels/${SEGMENT}\\.pdf$`),
-    handle: async ({ store, params }) => labelPdf(store, params[0]!),
+    handle: async ({ site, store, params }) => labelPdf(store, params[0]!, site),
   },
   {
     method: "POST", pattern: new RegExp(`^/stores/${SEGMENT}/labels/${SEGMENT}/cancel$`),
@@ -69,8 +69,12 @@ const ROUTES: PageRoute[] = [
       const label = await store.labelOrder(params[0]!);
       const outcome = await outcomeOf(store.cancelLabel(params[0]!));
       if (!outcome.ok || !label) {
-        return messagePage("Label not cancelled", outcome.ok ? "This store has no such label." : outcome.message,
-          { href: `${storePath(site)}/orders`, text: "Back to orders" }, outcome.ok ? 404 : errorStatus(outcome));
+        // An unconfirmed cancel (ship#119) is not "not cancelled": Pitney Bowes may have
+        // voided the label. Send the owner back to the order, where Check cancellation is.
+        const uncertain = !outcome.ok && outcome.code === "CANCEL_UNCERTAIN" && label;
+        return messagePage(uncertain ? "Cancellation not confirmed" : "Label not cancelled", outcome.ok ? "This store has no such label." : outcome.message,
+          uncertain ? { href: `${storePath(site)}/orders/${encodeURIComponent(label)}`, text: "Back to the order" }
+            : { href: `${storePath(site)}/orders`, text: "Back to orders" }, outcome.ok ? 404 : errorStatus(outcome));
       }
       return see(`${storePath(site)}/orders/${encodeURIComponent(label)}`);
     },
@@ -106,9 +110,19 @@ const ROUTES: PageRoute[] = [
 ];
 
 /** The label's PDF, for printing; the owner's page and the plugin's print link both end here. */
-async function labelPdf(store: Store, labelId: string): Promise<Response> {
+async function labelPdf(store: Store, labelId: string, site?: string): Promise<Response> {
   const pdf = await store.labelPdf(labelId);
   if (!pdf) return messagePage("Label not found", "This store has no such label.", undefined, 404);
+  if (pdf === "cancel_pending") {
+    const orderId = site ? await store.labelOrder(labelId) : null;
+    const back = site && orderId ? { href: `${storePath(site)}/orders/${encodeURIComponent(orderId)}`, text: "Back to the order" } : undefined;
+    return messagePage("Cancellation not confirmed", "Ship cannot print this label yet because its cancellation is unconfirmed. The label may already be voided. Press Check cancellation on the order to ask Pitney Bowes again before printing.", back, 503);
+  }
+  if (pdf === "cancelled") {
+    const orderId = site ? await store.labelOrder(labelId) : null;
+    const back = site && orderId ? { href: `${storePath(site)}/orders/${encodeURIComponent(orderId)}`, text: "Back to the order" } : undefined;
+    return messagePage("Label cancelled", "This label was cancelled and cannot be printed. Buy a new label on the order if you need one.", back, 409);
+  }
   if (pdf === "not_ready") return messagePage("Label PDF not ready", "The label is bought, but Ship could not download its PDF from Pitney Bowes yet. Try again in a minute.", undefined, 503);
   return new Response(pdf, { headers: {
     "content-type": "application/pdf", "content-disposition": `inline; filename="label-${labelId.replace(/[^A-Za-z0-9_-]/g, "")}.pdf"`,

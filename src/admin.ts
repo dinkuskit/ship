@@ -65,11 +65,52 @@ function labelRequest(version: number, typed: NonNullable<OrderView["typed"]>, b
 
 /** The order as Ship has it right now, with a fresh five-minute print link when it has a live label. */
 async function openOrder(hosted: Ship, orderId: string, extra: Partial<OrderView> = {}, toast?: Toast | ((order: ShipOrder) => Toast)): Promise<BlockResponse> {
-  const { order, settings } = await hosted.order(orderId);
+  let { order, settings } = await hosted.order(orderId);
   if (typeof toast === "function") toast = toast(order);
   let printUrl: string | undefined;
-  if (order.label) {
-    try { printUrl = (await hosted.printLink(order.label.labelId)).url; } catch { /* the page says to open the order again */ }
+  const currentLabel = order.label;
+  if (currentLabel?.status === "bought") {
+    try {
+      printUrl = (await hosted.printLink(currentLabel.labelId)).url;
+    } catch (error) {
+      if (error instanceof ShipError && (error.code === "CANCEL_UNCERTAIN" || error.code === "LABEL_CANCELLED")) {
+        try {
+          ({ order, settings } = await hosted.order(orderId));
+        } catch (refreshError) {
+          if (error.code === "CANCEL_UNCERTAIN") {
+            order = {
+              ...order,
+              label: { ...currentLabel, status: "cancel_pending" },
+              labels: order.labels.map(item => item.labelId === currentLabel.labelId ? { ...item, status: "cancel_pending" } : item),
+            };
+          } else {
+            // Do not fabricate label: null after LABEL_CANCELLED when the refresh fails — an
+            // older unresolved label on the order could still be active on hosted Ship.
+            return problemPage(hosted.siteId, "Order changed while opening",
+              refreshError instanceof ShipError ? refreshError.message : "This label was cancelled, and Ship could not reload the order. Try again to see the latest labels.");
+          }
+        }
+        // If the refreshed order resolved back to a live bought label (e.g. carrier proved
+        // the label is still live), mint one print link so Print label appears immediately.
+        const refreshedLabel = order.label;
+        if (refreshedLabel?.status === "bought") {
+          try {
+            printUrl = (await hosted.printLink(refreshedLabel.labelId)).url;
+          } catch (retryError) {
+            if (retryError instanceof ShipError && retryError.code === "CANCEL_UNCERTAIN") {
+              order = {
+                ...order,
+                label: { ...refreshedLabel, status: "cancel_pending" },
+                labels: order.labels.map(item => item.labelId === refreshedLabel.labelId ? { ...item, status: "cancel_pending" } : item),
+              };
+            } else if (retryError instanceof ShipError && retryError.code === "LABEL_CANCELLED") {
+              return problemPage(hosted.siteId, "Order changed while opening",
+                "This label was cancelled while the order was opening. Try again to see the latest labels.");
+            }
+          }
+        }
+      }
+    }
   }
   return orderPage({ order, settings, siteId: hosted.siteId, printUrl, ...extra }, toast);
 }
