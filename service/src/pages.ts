@@ -96,7 +96,10 @@ function liveLabel(summary: OrderSummary): Label | undefined {
   // created at or before completed.at, preferring labels whose event Commerce actually
   // observed (polled or acked) so neither an older duplicate nor a later repurchase is chosen.
   if (summary.order.status === "completed" && summary.order.completed?.tracking) {
-    const matching = summary.labels.filter(label => label.tracking === summary.order.completed?.tracking);
+    const completedCarrier = summary.order.completed.carrier?.trim().toUpperCase();
+    const matching = summary.labels.filter(label =>
+      label.tracking === summary.order.completed?.tracking
+      && (!completedCarrier || label.carrier.trim().toUpperCase() === completedCarrier));
     const atOrBefore = labelsAtOrBefore(matching, summary.order.completed.at);
     if (atOrBefore.length === 0) return undefined;
     if (atOrBefore.length === 1) {

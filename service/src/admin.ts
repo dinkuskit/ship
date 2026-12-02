@@ -93,7 +93,10 @@ function orderLabel(summary: OrderSummary): Label | null {
   // labels whose event Commerce actually observed (polled or acked) so a later repurchase
   // reusing the same tracking is never wrongly targeted.
   if (order.status === "completed" && order.completed?.tracking) {
-    const matching = labels.filter(label => label.tracking === order.completed?.tracking);
+    const completedCarrier = order.completed.carrier?.trim().toUpperCase();
+    const matching = labels.filter(label =>
+      label.tracking === order.completed?.tracking
+      && (!completedCarrier || label.carrier.trim().toUpperCase() === completedCarrier));
     const atOrBefore = labelsAtOrBefore(matching, order.completed.at);
     if (atOrBefore.length === 0) return null;
     if (atOrBefore.length === 1) {

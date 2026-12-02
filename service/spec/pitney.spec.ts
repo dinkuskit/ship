@@ -150,6 +150,7 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     { errors: [{ errorCode: "1070001", status: "VOIDED" }] },
     { errors: [{ errorCode: "1070001", refundStatus: "INITIATED" }] },
     { errors: [{ errorCode: "1070003", refundStatus: "DENIED" }] },
+    { errors: [{ status: "VOIDED" }] },
     { status: "ACTIVE", errors: [{ errorCode: "1070003" }] },
   ]) {
     answer = () => Response.json(rootMixed, { status: 400 });
@@ -165,6 +166,8 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     () => Response.json({ carrier: "USPS", status: "APPROVED", refundStatus: "DENIED" }),
     () => Response.json({ carrier: "USPS", status: "INITIATED", refundStatus: "REJECTED" }),
     () => Response.json({ carrier: "USPS", status: "VOIDED", refundStatus: ["INITIATED"] }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", errorCode: [] }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", message: [] }),
     () => Response.json({ carrier: "USPS", status: "VOIDED", errors: [{ errorCode: "1070001" }] }),
     () => Response.json({ carrier: "USPS", status: "INITIATED", errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }),
     () => Response.json({ carrier: "USPS", status: "APPROVED", errorCode: "1070001" }),
@@ -194,8 +197,10 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     [400, { errors: [{ errorCode: "1070003" }], error: "Shipment has already been cancelled." }, "INITIATED"],
     [400, { status: "VOIDED", errors: [{ errorCode: "1070003" }] }, "INITIATED"],
     [400, { errors: [{ errorCode: "1070003", status: "VOIDED" }] }, "INITIATED"],
+    [400, { errorCode: "1070003", errors: [{ status: "VOIDED" }] }, "INITIATED"],
     [200, { status: "VOIDED", message: "Shipment has already been cancelled." }, "INITIATED"],
-    [200, { status: "APPROVED", refundStatus: "INITIATED" }, "APPROVED"],
+    [200, { status: "VOIDED", refundStatus: "APPROVED" }, "APPROVED"],
+    [200, { status: "APPROVED", refundStatus: "INITIATED" }, "INITIATED"],
   ] as const) {
     answer = () => Response.json(confirmed, { status: httpStatus });
     await expect(voidLabel(config, "shipment-1"), `${httpStatus} ${JSON.stringify(confirmed)}`).resolves.toBe(expected);

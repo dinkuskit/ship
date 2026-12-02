@@ -397,7 +397,6 @@ function hasErrorPayload(body: unknown): boolean {
     const value = record[key];
     if (value === undefined || value === null) continue;
     if (typeof value === "string" && value.trim().length === 0) continue;
-    if (Array.isArray(value) && value.length === 0) continue;
     return true;
   }
   return false;
@@ -437,15 +436,21 @@ const STILL_VALID_TEXT = /^(?:(?:the\s+|this\s+)?(?:cancel\s*shipment|void(?:\s+
 function alreadyCancelled(body: unknown, httpStatus?: number): boolean {
   const parsed = pitneyErrors(body, httpStatus);
   if (!parsed || parsed.records.length === 0) return false;
-  return parsed.records.every(record => {
+  let hasProof = false;
+  for (const record of parsed.records) {
     const code = pitneyCode(record);
     const words = pitneyAllWords(record);
     const allTextMatches = words.length > 0 && words.every(text => ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text)));
-    if (code !== null && ALREADY_CANCELLED_CODES.has(code)) {
-      return words.length === 0 || allTextMatches;
+    const provesCancelled = (code !== null && ALREADY_CANCELLED_CODES.has(code) && (words.length === 0 || allTextMatches))
+      || (!hasErrorCode(record) && allTextMatches);
+    if (provesCancelled) {
+      hasProof = true;
+      continue;
     }
-    return !hasErrorCode(record) && allTextMatches;
-  });
+    const affirmativeStatusOnly = !hasErrorCode(record) && words.length === 0 && readCancelStatus(record, httpStatus) === "cancelled";
+    if (!affirmativeStatusOnly) return false;
+  }
+  return hasProof;
 }
 
 /**
@@ -499,11 +504,13 @@ export async function voidLabel(config: PbConfig, shipmentId: string): Promise<s
     throw new PitneyError("refused", refusalText(answer), null, stillValid && !cancelled);
   }
   const status = answer?.status;
+  const refundStatus = answer?.refundStatus;
   const topStatusValid = typeof status === "string" && CANCELLED_STATUSES.has(status);
   const rootCancelStatus = answer && typeof answer === "object" && !Array.isArray(answer) ? readCancelStatus(answer) : "conflict";
   const hasErrors = hasErrorPayload(answer);
   const agreeingCancelledPayload = hasErrors && alreadyCancelled(answer) && !labelStillValid(answer);
   if (response.ok && topStatusValid && rootCancelStatus === "cancelled" && (!hasErrors || agreeingCancelledPayload)) {
+    if (refundStatus === "APPROVED" || refundStatus === "INITIATED") return refundStatus;
     return status === "INITIATED" || status === "APPROVED" ? status : "INITIATED";
   }
   console.error("ship pitney cancel unconfirmed", JSON.stringify({ status: response.status }));
