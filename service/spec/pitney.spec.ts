@@ -173,6 +173,7 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     () => Response.json({ carrier: "USPS", status: "APPROVED", errorCode: "1070001" }),
     () => Response.json({ carrier: "USPS", status: "VOIDED", error: "still active" }),
     () => Response.json({ carrier: "USPS", status: "VOIDED", message: "Shipment is still active." }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", errors: [{}] }),
     () => Response.json({ carrier: "USPS", status: "INITIATED", errors: "malformed" }),
     () => { throw new TypeError("fetch failed"); },
   ]) {
@@ -189,15 +190,18 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     answer = () => Response.json({ errors: [{ message: cancelledText }] }, { status: 400 });
     await expect(voidLabel(config, "shipment-1"), cancelledText).resolves.toBe("INITIATED");
   }
-  // Agreeing cancellation signals (400 or 200) confirm cancellation rather than stranding cancel_pending.
+  // Agreeing cancellation signals (400 or 200) confirm cancellation and preserve explicit refundStatus.
   for (const [httpStatus, confirmed, expected] of [
     [400, { errors: [{ errorCode: "1070003", errorDescription: "Refund for transaction already posted!" }] }, "INITIATED"],
     [400, { errorCode: "1070003" }, "INITIATED"],
+    [400, { errorCode: "1070003", refundStatus: "APPROVED" }, "APPROVED"],
+    [400, { errors: [{ errorCode: "1070003", refundStatus: "APPROVED" }] }, "APPROVED"],
     [400, { errorCode: "1070003", errorDescription: "Refund for transaction already posted!" }, "INITIATED"],
     [400, { errors: [{ errorCode: "1070003" }], error: "Shipment has already been cancelled." }, "INITIATED"],
     [400, { status: "VOIDED", errors: [{ errorCode: "1070003" }] }, "INITIATED"],
     [400, { errors: [{ errorCode: "1070003", status: "VOIDED" }] }, "INITIATED"],
     [400, { errorCode: "1070003", errors: [{ status: "VOIDED" }] }, "INITIATED"],
+    [200, { status: "VOIDED", errors: [{ status: "VOIDED" }] }, "INITIATED"],
     [200, { status: "VOIDED", message: "Shipment has already been cancelled." }, "INITIATED"],
     [200, { status: "VOIDED", refundStatus: "APPROVED" }, "APPROVED"],
     [200, { status: "APPROVED", refundStatus: "INITIATED" }, "INITIATED"],

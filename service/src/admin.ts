@@ -107,7 +107,11 @@ function orderLabel(summary: OrderSummary): Label | null {
     return deliveredBefore[0]!.status !== "cancelled" ? deliveredBefore[0]! : null;
   }
   if (order.status === "completed") {
-    const eligible = observedAtOrBefore(labelsAtOrBefore(labels, order.completed?.at), order.completed?.at, labelDeliveredAt);
+    const completedCarrier = order.completed?.carrier?.trim().toUpperCase();
+    const candidates = completedCarrier
+      ? labels.filter(label => label.carrier.trim().toUpperCase() === completedCarrier)
+      : labels;
+    const eligible = observedAtOrBefore(labelsAtOrBefore(candidates, order.completed?.at), order.completed?.at, labelDeliveredAt);
     if (eligible.length !== 1) return null;
     return eligible[0]!.status !== "cancelled" ? eligible[0]! : null;
   }

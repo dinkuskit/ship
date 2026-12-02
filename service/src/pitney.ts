@@ -433,10 +433,10 @@ const ALREADY_CANCELLED_TEXT = /^(?:(?:the\s+|this\s+)?(?:shipment|label|parcel|
 const STILL_VALID_TEXT = /^(?:(?:the\s+|this\s+)?(?:cancel\s*shipment|void(?:\s+shipment)?)\s+(?:time\s+limit|window)\s+has\s+(?:passed|expired))$/i;
 
 /** PB's words or error code name a label that is already cancelled or voided: a retry after a lost reply. */
-function alreadyCancelled(body: unknown, httpStatus?: number): boolean {
+function alreadyCancelled(body: unknown, httpStatus?: number, allowStatusOnly = false): boolean {
   const parsed = pitneyErrors(body, httpStatus);
   if (!parsed || parsed.records.length === 0) return false;
-  let hasProof = false;
+  let hasProof = allowStatusOnly;
   for (const record of parsed.records) {
     const code = pitneyCode(record);
     const words = pitneyAllWords(record);
@@ -451,6 +451,24 @@ function alreadyCancelled(body: unknown, httpStatus?: number): boolean {
     if (!affirmativeStatusOnly) return false;
   }
   return hasProof;
+}
+
+/** Explicit refund status from a confirmed cancel reply, defaulting to INITIATED when only voided/cancelled is stated. */
+function confirmedRefundStatus(body: unknown): string {
+  if (typeof body === "object" && body !== null && !Array.isArray(body)) {
+    const root = body as Record<string, unknown>;
+    if (root.refundStatus === "APPROVED" || root.refundStatus === "INITIATED") return root.refundStatus;
+    if (Array.isArray(root.errors)) {
+      for (const entry of root.errors as unknown[]) {
+        if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+          const rs = (entry as Record<string, unknown>).refundStatus;
+          if (rs === "APPROVED" || rs === "INITIATED") return rs;
+        }
+      }
+    }
+    if (root.status === "APPROVED" || root.status === "INITIATED") return root.status;
+  }
+  return "INITIATED";
 }
 
 /**
@@ -498,20 +516,18 @@ export async function voidLabel(config: PbConfig, shipmentId: string): Promise<s
     throw new PitneyError("refused", refusalText(answer));
   }
   if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
-    const cancelled = alreadyCancelled(answer, response.status);
+    const cancelled = alreadyCancelled(answer, response.status, false);
     const stillValid = labelStillValid(answer, response.status);
-    if (cancelled && !stillValid) return "INITIATED";
+    if (cancelled && !stillValid) return confirmedRefundStatus(answer);
     throw new PitneyError("refused", refusalText(answer), null, stillValid && !cancelled);
   }
   const status = answer?.status;
-  const refundStatus = answer?.refundStatus;
   const topStatusValid = typeof status === "string" && CANCELLED_STATUSES.has(status);
   const rootCancelStatus = answer && typeof answer === "object" && !Array.isArray(answer) ? readCancelStatus(answer) : "conflict";
   const hasErrors = hasErrorPayload(answer);
-  const agreeingCancelledPayload = hasErrors && alreadyCancelled(answer) && !labelStillValid(answer);
+  const agreeingCancelledPayload = hasErrors && alreadyCancelled(answer, response.status, true) && !labelStillValid(answer, response.status);
   if (response.ok && topStatusValid && rootCancelStatus === "cancelled" && (!hasErrors || agreeingCancelledPayload)) {
-    if (refundStatus === "APPROVED" || refundStatus === "INITIATED") return refundStatus;
-    return status === "INITIATED" || status === "APPROVED" ? status : "INITIATED";
+    return confirmedRefundStatus(answer);
   }
   console.error("ship pitney cancel unconfirmed", JSON.stringify({ status: response.status }));
   throw new PitneyError("unknown", "Pitney Bowes did not confirm the cancel, so Ship does not know yet whether this label is cancelled.");

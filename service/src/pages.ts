@@ -110,7 +110,11 @@ function liveLabel(summary: OrderSummary): Label | undefined {
     return deliveredBefore[0]!.status !== "cancelled" ? deliveredBefore[0]! : undefined;
   }
   if (summary.order.status === "completed") {
-    const eligible = observedAtOrBefore(labelsAtOrBefore(summary.labels, summary.order.completed?.at), summary.order.completed?.at, summary.labelDeliveredAt);
+    const completedCarrier = summary.order.completed?.carrier?.trim().toUpperCase();
+    const candidates = completedCarrier
+      ? summary.labels.filter(label => label.carrier.trim().toUpperCase() === completedCarrier)
+      : summary.labels;
+    const eligible = observedAtOrBefore(labelsAtOrBefore(candidates, summary.order.completed?.at), summary.order.completed?.at, summary.labelDeliveredAt);
     if (eligible.length !== 1) return undefined;
     return eligible[0]!.status !== "cancelled" ? eligible[0] : undefined;
   }

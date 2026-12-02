@@ -202,7 +202,7 @@ test("a completed order rejects sole post-completion buys and prefers Commerce's
   expect(manualBothPolled).toContain("Completed");
   expect(manualBothPolled).not.toContain("In transit");
 
-  // Completed order naming another carrier (UPS) must NOT match a USPS label with the same tracking text.
+  // Completed order naming another carrier (UPS) must NOT match a USPS label (with or without tracking).
   const wrongCarrier = ordersPage("site:one", "owner@example.test", [{
     ...summary,
     order: { ...summary.order, completed: { at: "2026-11-11T00:00:00Z", carrier: "UPS", tracking: earlierInTransit.tracking } },
@@ -210,4 +210,12 @@ test("a completed order rejects sole post-completion buys and prefers Commerce's
   }]);
   expect(wrongCarrier).toContain("Completed");
   expect(wrongCarrier).not.toContain("In transit");
+  const wrongCarrierNoTrack = ordersPage("site:one", "owner@example.test", [{
+    ...summary,
+    order: { ...summary.order, completed: { at: "2026-11-11T00:00:00Z", carrier: "UPS" } },
+    labels: [earlierInTransit],
+    labelDeliveredAt: { "label:early": "2026-11-10T23:00:00Z" },
+  }]);
+  expect(wrongCarrierNoTrack).toContain("Completed");
+  expect(wrongCarrierNoTrack).not.toContain("In transit");
 });
