@@ -802,6 +802,14 @@ test("legacy NULL-id label events fail closed on cancel_pending or cancelled tra
           AND created_at > '2026-10-19T22:00:00.000Z'
         LIMIT 1`).toArray().map(r => r.detail).join(" | ");
     expect(nullPendingPlan).toContain("USING INDEX label_events_null_pending");
+    const labelTrackStatusPlan = state.storage.sql.exec<{ detail: string }>(
+      `EXPLAIN QUERY PLAN SELECT 1 AS n FROM labels
+        WHERE order_id = 'order:abc'
+          AND UPPER(TRIM(carrier, ${jsWs})) = 'USPS'
+          AND TRIM(tracking, ${jsWs}) = 'SANDBOX-TRACKING-A'
+          AND status = 'cancel_pending' AND version = 1
+        LIMIT 1`).toArray().map(r => r.detail).join(" | ");
+    expect(labelTrackStatusPlan).toContain("USING COVERING INDEX labels_by_order_track_status");
   });
   const summaries = await shipStore().listOrders();
   expect(summaries.every(s => s.order.status === "processing" && s.labelDeliveredAt === undefined)).toBe(true);
@@ -1040,6 +1048,39 @@ test("a completed order enforces completed.at (with or without tracking), fails 
     sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, label_id, polled_at) VALUES ('lbl_r19_lb', 'order:r19-late-ack-retired', 1, 'USPS', 'TRACK-R19-LATE', '2026-10-19T22:05:00.000Z', 'label_r19_lb', '2026-10-19T22:06:00.000Z')");
   });
   expect((await call("GET", "/v1/admin/orders/order%3Ar19-late-ack-retired")).json.order.label).toBeNull();
+
+  // Case 3d (R20-1): Even when that late ACK on a retired pre-upgrade poll (retired = 1, polled_at = NULL)
+  // arrives AFTER completed.at, observation uses created_at so completed.at does NOT exclude A and expose B!
+  await sendOrder({
+    orderId: "order:r20-postcomp-late-ack", number: 1050, version: 2, status: "completed",
+    completed: { at: "2026-10-19T23:00:00.000Z", carrier: "USPS", tracking: "TRACK-R20-LATE" },
+  });
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const sql = state.storage.sql;
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at, price_cents, shipment_id)
+      VALUES ('label_r20_la', 'order:r20-postcomp-late-ack', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-R20-LATE', x'', 'cancelled', 'staff@example.test', '2026-10-19T22:00:00.000Z', '2026-10-19T22:01:00.000Z', 935, 'SHIP-R20-LA')`, box);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at, retired, polled_at) VALUES ('lbl_r20_la', 'order:r20-postcomp-late-ack', 1, 'USPS', 'TRACK-R20-LATE', '2026-10-19T22:00:00.000Z', '2026-10-19T23:05:00.000Z', 1, NULL)");
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_r20_lb', 'order:r20-postcomp-late-ack', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-R20-LATE', x'', 'bought', 'staff@example.test', '2026-10-19T22:05:00.000Z', 935, 'SHIP-R20-LB')`, box);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, label_id, polled_at) VALUES ('lbl_r20_lb', 'order:r20-postcomp-late-ack', 1, 'USPS', 'TRACK-R20-LATE', '2026-10-19T22:05:00.000Z', 'label_r20_lb', '2026-10-19T22:06:00.000Z')");
+  });
+  expect((await call("GET", "/v1/admin/orders/order%3Ar20-postcomp-late-ack")).json.order.label).toBeNull();
+
+  // Case 3e (R20-6): Manual tracking-less completion while an unpolled label is cancel_pending keeps
+  // order.label = null on detail, retains the pending label in order.labels, and reports labelStatus = "cancel_pending" on the list!
+  await sendOrder({
+    orderId: "order:r20-manual-pend", number: 1051, version: 2, status: "completed",
+    completed: { at: "2026-10-19T23:00:00.000Z" },
+  });
+  await runInDurableObject(shipStore(), async (_, state) => {
+    state.storage.sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_r20_mp', 'order:r20-manual-pend', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-R20-MP', x'', 'cancel_pending', 'staff@example.test', '2026-10-19T22:00:00.000Z', 935, 'SHIP-R20-MP')`, box);
+  });
+  const mpDetail = (await call("GET", "/v1/admin/orders/order%3Ar20-manual-pend")).json.order;
+  expect(mpDetail.label).toBeNull();
+  expect(mpDetail.labels).toEqual([expect.objectContaining({ labelId: "label_r20_mp", status: "cancel_pending" })]);
+  const mpRow = (await call("GET", "/v1/admin/orders")).json.orders.find((r: { orderId: string }) => r.orderId === "order:r20-manual-pend");
+  expect(mpRow).toMatchObject({ status: "completed", labelStatus: "cancel_pending" });
 
   // Case 4 (R9-2 legacy NULL-id polled A + bound polled B): pre-upgrade label A polled after upgrade, cancelled, same-tracking B polled before completion -> both observed -> fail closed (null)!
   await sendOrder({
@@ -1642,27 +1683,42 @@ test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed track
   });
   expect(backfillLabelQueries).toBe(0);
 
-  // 9) R19-4: 9 interleaved held orders x 4 legacy NULL-ID events each (36 interleaved rows) perform
-  // ZERO inner label_events queries on poll (no O(m^2) cache thrashing!).
+  // 9) R19-4 & R20-4: 65 interleaved held orders (each with multiple labels & interleaved legacy NULL-ID
+  // events) execute ZERO inner label_events queries and read at most 1 index entry per labels check (no m^2!).
   let pollEventSelects = 0;
+  let maxLabelRowsPerQuery = 0;
   await runInDurableObject(shipStore(), async (instance, state) => {
     const sql = state.storage.sql;
-    for (let o = 0; o < 9; o++) {
+    for (let o = 0; o < 65; o++) {
       const oid = `order:interleaved-${o}`;
       sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
         VALUES (?, ?, 1, 1, 'PM', ?, 28, 'USPS', ?, x'', 'cancel_pending', 'staff@example.test', '2026-10-19T22:00:00.000Z', 935, ?)`,
         `lbl_il_${o}`, oid, box, `TRK-IL-${o}`, `SHIP-IL-${o}`);
+      for (let extra = 0; extra < 3; extra++) {
+        sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at, price_cents, shipment_id)
+          VALUES (?, ?, 1, 1, 'PM', ?, 28, 'USPS', ?, x'', 'cancelled', 'staff@example.test', '2026-10-19T21:00:00.000Z', '2026-10-19T21:01:00.000Z', 935, ?)`,
+          `lbl_il_x_${o}_${extra}`, oid, box, `TRK-IL-${o}`, `SHIP-IL-X-${o}-${extra}`);
+      }
     }
-    for (let m = 0; m < 4; m++) {
-      for (let o = 0; o < 9; o++) {
+    for (let m = 0; m < 2; m++) {
+      for (let o = 0; o < 65; o++) {
         sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES (?, ?, 1, 'USPS', ?, '2026-10-19T22:00:00.000Z')",
           `ev_il_${m}_${o}`, `order:interleaved-${o}`, `TRK-IL-${o}`);
       }
     }
     const origExec = sql.exec.bind(sql);
     sql.exec = ((query: string, ...bindings: unknown[]) => {
+      const cursor = origExec(query, ...bindings);
       if (query.trim().toUpperCase().startsWith("SELECT") && query.includes("label_events")) pollEventSelects++;
-      return origExec(query, ...bindings);
+      if (query.trim().toUpperCase().startsWith("SELECT") && query.includes("FROM labels")) {
+        const origToArray = cursor.toArray.bind(cursor);
+        cursor.toArray = () => {
+          const arr = origToArray();
+          if (arr.length > maxLabelRowsPerQuery) maxLabelRowsPerQuery = arr.length;
+          return arr;
+        };
+      }
+      return cursor;
     }) as typeof sql.exec;
     try {
       const res = await instance.listLabels();
@@ -1671,8 +1727,61 @@ test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed track
       sql.exec = origExec;
     }
   });
-  // Only the single outer cursor query touches label_events (0 inner label_events queries!).
+  // Only the single outer cursor query touches label_events, and every labels check reads at most 1 row!
   expect(pollEventSelects).toBe(1);
+  expect(maxLabelRowsPerQuery).toBeLessThanOrEqual(1);
+
+  // 10) R20-2: Earlier B (22:00, event 22:00) is cancel_pending while later A (22:00:01) confirms cancel ->
+  // B's pre-A 22:00 event is preserved (not retired), so if B's cancel rolls back to bought it delivers!
+  await sendOrder({ orderId: "order:r20-pend-b", number: 1052, version: 1 });
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const sql = state.storage.sql;
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_r20_pb', 'order:r20-pend-b', 1, 1, 'PM', ?, 28, 'USPS', 'TRK-R20-PB', x'', 'cancel_pending', 'staff@example.test', '2026-10-19T22:00:00.000Z', 935, 'SHIP-R20-PB')`, box);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_r20_pb_ev', 'order:r20-pend-b', 1, 'USPS', 'TRK-R20-PB', '2026-10-19T22:00:00.000Z')");
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_r20_pa', 'order:r20-pend-b', 1, 1, 'PM', ?, 28, 'USPS', 'TRK-R20-PB', x'', 'bought', 'staff@example.test', '2026-10-19T22:00:01.000Z', 935, 'SHIP-R20-PA')`, box);
+  });
+  pbCancel = null;
+  expect((await call("POST", "/v1/admin/labels/label_r20_pa/cancel")).status).toBe(200);
+  await runInDurableObject(shipStore(), async (_, state) => {
+    // B's 22:00 event stayed unretired, and restoring B back to bought makes it immediately deliverable.
+    expect(state.storage.sql.exec<{ retired: number }>("SELECT retired FROM label_events WHERE event_id = 'lbl_r20_pb_ev'").one().retired).toBe(0);
+    state.storage.sql.exec("UPDATE labels SET status = 'bought' WHERE label_id = 'label_r20_pb'");
+  });
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([
+    expect.objectContaining({ eventId: "lbl_r20_pb_ev", tracking: "TRK-R20-PB" }),
+  ]);
+  expect((await call("POST", "/v1/labels/ack", { scope: "ship:orders", body: { eventId: "lbl_r20_pb_ev" } })).status).toBe(200);
+
+  // 11) R20-3a & R20-3b: Disjoint cancelled windows [22:10, 22:11] and [22:20, 22:21] with unbound v2 B
+  // bought at 22:11:
+  // (a) Boundary replay at 22:11 loses to genuine NULL-ID event in the gap at 22:12 (22:12 delivers, 22:11 retired).
+  // (b) Once 22:12 is ACKed, even an ACKed boundary row at 22:20 does not mask 22:12, so a v2 recordLabel replay retires!
+  await sendOrder({ orderId: "order:r20-gap", number: 1053, version: 2 });
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const sql = state.storage.sql;
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at, price_cents, shipment_id)
+      VALUES ('lbl_gap_c1', 'order:r20-gap', 1, 1, 'PM', ?, 28, 'USPS', 'TRK-R20-GAP', x'', 'cancelled', 'staff@example.test', '2026-10-19T22:10:00.000Z', '2026-10-19T22:11:00.000Z', 935, 'SHIP-GAP-1')`, box);
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('lbl_gap_b', 'order:r20-gap', 2, 1, 'PM', ?, 28, 'USPS', 'TRK-R20-GAP', x'', 'bought', 'staff@example.test', '2026-10-19T22:11:00.000Z', 935, 'SHIP-GAP-B')`, box);
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at, price_cents, shipment_id)
+      VALUES ('lbl_gap_c2', 'order:r20-gap', 3, 1, 'PM', ?, 28, 'USPS', 'TRK-R20-GAP', x'', 'cancelled', 'staff@example.test', '2026-10-19T22:20:00.000Z', '2026-10-19T22:21:00.000Z', 935, 'SHIP-GAP-2')`, box);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('ev_gap_bnd11', 'order:r20-gap', 2, 'USPS', 'TRK-R20-GAP', '2026-10-19T22:11:00.000Z')");
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('ev_gap_real12', 'order:r20-gap', 2, 'USPS', 'TRK-R20-GAP', '2026-10-19T22:12:00.000Z')");
+  });
+  const gapPoll = (await call("GET", "/v1/labels", { scope: "ship:orders" })).json;
+  expect(gapPoll).toEqual([expect.objectContaining({ eventId: "ev_gap_real12", tracking: "TRK-R20-GAP" })]);
+  expect((await call("POST", "/v1/labels/ack", { scope: "ship:orders", body: { eventId: "ev_gap_real12" } })).status).toBe(200);
+  await runInDurableObject(shipStore(), async (_, state) => {
+    // Insert a newer ACKed boundary row at 22:20 (inside [22:20, 22:21]) — must NOT mask the definitive ACK at 22:12!
+    state.storage.sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at) VALUES ('ev_gap_bnd20', 'order:r20-gap', 2, 'USPS', 'TRK-R20-GAP', '2026-10-19T22:20:00.000Z', '2026-10-19T22:20:00.000Z')");
+  });
+  const gapReplay = await shipStore().recordLabel({ orderId: "order:r20-gap", version: 2, carrier: "USPS", tracking: "TRK-R20-GAP" });
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
+  await runInDurableObject(shipStore(), async (_, state) => {
+    expect(state.storage.sql.exec<{ retired: number }>("SELECT retired FROM label_events WHERE event_id = ?", gapReplay.eventId).one().retired).toBe(1);
+  });
 
   // 10) R19-5: Deferred retirement is strictly bounded per poll (at most 100 UPDATEs per poll),
   // draining 120 obsolete legacy rows across 2 polls and then delivering the trailing live event.

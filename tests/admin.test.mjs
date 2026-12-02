@@ -643,6 +643,24 @@ test("a label whose cancellation Ship could not confirm shows Cancellation uncon
   assert.ok(retried.blocks.some(block => block.type === "form"), "resolved cancel allows buying a new label");
 });
 
+test("a manually completed order with order.label = null still shows Check cancellation when order.labels has a cancel_pending label", async () => {
+  const pending = label({ status: "cancel_pending" });
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => Response.json({
+      order: order({ status: "completed", label: null, labels: [pending] }),
+      settings,
+    }),
+    "POST /v1/admin/labels/label_1/cancel": () => Response.json({ labelId: "label_1", refund: "INITIATED" }),
+  } });
+  const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  const actions = page.blocks.flatMap(block => block.type === "actions" ? block.elements : []);
+  assert.match(text(page), /Cancellation unconfirmed/);
+  const check = actions.find(element => element.label === "Check cancellation");
+  assert.ok(check, "completed order with unpolled cancel_pending label retains Check cancellation");
+  assert.equal(check.action_id, "cancel:order%3Aabc");
+  assert.equal(check.value, "label_1");
+});
+
 test("when print-link rejects with HTTP 503 CANCEL_UNCERTAIN during order open, the page refreshes to Cancellation unconfirmed with Check cancellation", async () => {
   const bought = label({ status: "bought" });
   const pending = label({ status: "cancel_pending" });

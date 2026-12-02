@@ -147,7 +147,7 @@ function adminOrderRow(summary: OrderSummary): AdminOrderRow {
     orderId: full.orderId, number: full.number, version: full.version, status: full.status, test: full.test, shipTo: full.shipTo, addressProblem: full.addressProblem,
     items: shown.length === 0 ? "No items" : `${shown.join(", ")}${more > 0 ? `, +${more} more` : ""}`,
     itemCount: full.lines.length,
-    labelStatus: full.label?.status === "cancel_pending" ? "cancel_pending" : full.label ? "bought" : full.labels.at(-1)?.status === "cancelled" ? "cancelled" : null,
+    labelStatus: full.label?.status === "cancel_pending" ? "cancel_pending" : full.label ? "bought" : full.labels.some(l => l.status === "cancel_pending") ? "cancel_pending" : full.labels.at(-1)?.status === "cancelled" ? "cancelled" : null,
     delivery: full.label?.status === "bought" ? full.label.delivery : null,
   };
 }
