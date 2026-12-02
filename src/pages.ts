@@ -9,11 +9,19 @@ export const SERVICE_ORDER: readonly ServiceCode[] = ["GA", "PM", "EM"];
 export const MAX_WEIGHT_OZ = 70 * 16;
 const USPS_TRACKING = "https://tools.usps.com/go/TrackConfirmAction?tLabels=";
 
+export function isServiceCode(code: string): code is ServiceCode {
+  return Object.hasOwn(SERVICES, code);
+}
+
+export interface QuotedBuy { allowed: ServiceCode[]; boxId: string; weightOz: number }
+
 export type Toast = BlockResponse["toast"];
 export interface OrderView {
   order: ShipOrder; settings: ShipSettings; siteId: string;
   /** Prices Ship quoted for the typed box and weight, when "See prices" was pressed. */
   prices?: Prices;
+  /** Quoted package and services preserved across a missing-purchase confirmation refusal. */
+  quoted?: QuotedBuy;
   /** What the owner typed, kept across a refusal or a quote. */
   typed?: { boxId?: string; weightOz?: number; service?: string; kind?: string; buyAgain?: boolean };
   /** Why the last press was refused, shown as it came from Ship. */
@@ -266,12 +274,11 @@ export function quotedServices(prices: Prices | undefined): ServiceCode[] {
   return SERVICE_ORDER.filter(code => prices[code] != null);
 }
 
-/** Service to select after a quote: the typed one when it is still quoted, else Ground Advantage when quoted, else the first quoted service. */
+/** Service to select after a quote: Ground Advantage when quoted, else the first quoted service. */
 export function quotedDefault(prices: Prices | undefined, typedService: string | undefined): ServiceCode | undefined {
-  if (prices === undefined) return typedService !== undefined && typedService in SERVICES ? typedService as ServiceCode : "GA";
+  if (prices === undefined) return typedService !== undefined && isServiceCode(typedService) ? typedService : "GA";
   const available = quotedServices(prices);
   if (available.length === 0) return undefined;
-  if (typedService !== undefined && (available as readonly string[]).includes(typedService)) return typedService as ServiceCode;
   return available.includes("GA") ? "GA" : available[0];
 }
 
@@ -279,31 +286,44 @@ export function quotedDefault(prices: Prices | undefined, typedService: string |
  * The label form: box and weight, then once Ship has quoted them, the USPS services Pitney Bowes
  * quoted a price for and "Buy label". A practice label needs no quote (Pitney Bowes is not asked),
  * so picking it goes straight to the buy step; so does Ship's "tick Buy a new label" refusal,
- * which stays on the buy step unless the owner submits an invalid package or service. A quote that
- * prices no service stays on "See prices" with the box and weight editable to recheck.
+ * which keeps the quoted package and services unless the owner submits an invalid package or service.
+ * A quote that prices no service stays on "See prices" with the box and weight editable to recheck.
  */
 function labelForm(view: OrderView): Block[] {
   const { order, settings, typed = {}, prices } = view;
   const box = settings.boxes.find(candidate => candidate.boxId === typed.boxId) ?? settings.boxes[0]!;
   const packed = typed.weightOz ?? Math.round((order.itemsWeightOz + box.weightOz) * 10) / 10;
+  const weightValue = Math.max(0.1, Math.min(MAX_WEIGHT_OZ, packed));
   const id = `${order.version}:${encodeURIComponent(order.orderId)}`;
   const boxOption = (candidate: Box) => ({ label: `${candidate.name}: ${candidate.lengthIn} × ${candidate.widthIn} × ${candidate.heightIn} in, ${weight(candidate.weightOz)} empty`, value: candidate.boxId });
   const practiceOnly = order.test && !settings.testSandbox;
   const practice = practiceOnly || (order.test && typed.kind === "practice");
   // A local refusal ends replacement confirmation. A corrected sandbox or live package needs new prices.
   const buyAgain = !view.labelInputError && (view.askBuyAgain === true || typed.buyAgain === true);
-  // Practice and replacement-confirmation buys need no quote and keep every service; only a real quote filters.
-  const available = practice || buyAgain ? [...SERVICE_ORDER] as ServiceCode[] : quotedServices(prices);
+  // Only practice labels skip quoting; a replacement confirmation retains the quoted services and package.
+  const available = practice ? [...SERVICE_ORDER] as ServiceCode[]
+    : prices !== undefined ? quotedServices(prices)
+    : buyAgain && view.quoted ? view.quoted.allowed
+    : quotedServices(prices);
+  const quotedBuy: QuotedBuy | undefined = practice ? undefined
+    : prices !== undefined && available.length > 0 ? { allowed: available, boxId: typed.boxId ?? box.boxId, weightOz: weightValue }
+    : buyAgain ? view.quoted
+    : undefined;
   const noRate = prices !== undefined && !practice && !buyAgain && available.length === 0;
-  const quoted = !view.labelInputError?.quote && !noRate && (prices !== undefined || practice || buyAgain);
+  const quoted = !view.labelInputError?.quote && !noRate && (prices !== undefined || practice || (buyAgain && quotedBuy !== undefined));
   const form: FormField[] = [
     { type: "select", action_id: "boxId", label: "Box", options: settings.boxes.map(boxOption), initial_value: box.boxId },
     // A text field: the browser's number field rejects most tenths of an ounce as "not a valid value".
-    { type: "text_input", action_id: "weightOz", label: `Package weight in ounces, items plus box (16 oz = 1 lb)`, initial_value: view.labelInputError?.weight ?? String(Math.max(0.1, Math.min(MAX_WEIGHT_OZ, packed))), placeholder: "28.5" },
+    { type: "text_input", action_id: "weightOz", label: `Package weight in ounces, items plus box (16 oz = 1 lb)`, initial_value: view.labelInputError?.weight ?? String(weightValue), placeholder: "28.5" },
   ];
   if (quoted) {
+    const selectedService = prices !== undefined && !practice && !buyAgain
+      ? quotedDefault(prices, typed.service) ?? "GA"
+      : buyAgain && quotedBuy
+        ? (typed.service !== undefined && (available as readonly string[]).includes(typed.service) ? typed.service as ServiceCode : available.includes("GA") ? "GA" : available[0] ?? "GA")
+        : quotedDefault(undefined, typed.service) ?? "GA";
     // Radio choices, as Shopify and WooCommerce Shipping list rates: each quoted service and its price in view.
-    form.push({ type: "radio", action_id: "service", label: prices === undefined ? "USPS service" : "USPS service and price", initial_value: quotedDefault(prices === undefined || practice || buyAgain ? undefined : prices, typed.service) ?? "GA",
+    form.push({ type: "radio", action_id: "service", label: prices === undefined ? "USPS service" : "USPS service and price", initial_value: selectedService,
       options: available.map(code => ({ value: code, label: prices === undefined || practice || buyAgain ? SERVICES[code]
         : `${SERVICES[code]} · ${money(prices[code]!)}` })) });
   }
@@ -314,8 +334,8 @@ function labelForm(view: OrderView): Block[] {
   }
   if (quoted && buyAgain) form.push({ type: "toggle", action_id: "buyAgain", label: "Buy a new label", description: "Pitney Bowes has no record of the last one Ship bought for this order.", initial_value: typed.buyAgain === true });
   const action = (id: string) => orderAction(id, view.historyFrom);
-  // A real quote carries the services it priced on the buy submit, so the submit validates the pick against them.
-  const buyId = prices !== undefined && !practice && !buyAgain ? `${id}:${available.join(",")}` : id;
+  // A real quote carries the quoted services, box and weight on the buy submit so edits cannot bypass See prices.
+  const buyId = quotedBuy ? `${id}:${quotedBuy.allowed.join(",")}:${encodeURIComponent(quotedBuy.boxId)}:${quotedBuy.weightOz}` : id;
   const blocks: Block[] = [
     ...(view.labelInputError && view.failure ? [banner("error", "Check label details", view.failure)] : []),
     ...(noRate ? [banner("alert", "No USPS rate available", "USPS returned no price for this package. Check the box and weight, then press See prices again to recheck.")] : []),

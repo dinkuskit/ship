@@ -1,12 +1,12 @@
 import type { BlockResponse } from "@emdash-cms/blocks/server";
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import {
-  connectPage, finishPage, labelHistoryPage, listPage, pageStart, pendingPage, unconfirmedPage, MAX_WEIGHT_OZ, money, orderPage, problemPage, SERVICES, SETTINGS_PATH,
-  type OrderView, type Toast,
+  connectPage, finishPage, isServiceCode, labelHistoryPage, listPage, pageStart, pendingPage, unconfirmedPage, MAX_WEIGHT_OZ, money, orderPage, problemPage, SETTINGS_PATH,
+  type OrderView, type QuotedBuy, type Toast,
 } from "./pages.js";
 import { settingsAdmin } from "./settings.js";
 import { cancelConnect, connectedTo, connectionState, finishSetup, startConnect, type ConnectView } from "./connect.js";
-import { adminPageFrom, adminUserFrom, ship, ShipError, type LabelRequest, type ServiceCode, type Ship, type ShipOrder } from "./ship.js";
+import { adminPageFrom, adminUserFrom, ship, ShipError, type LabelRequest, type Ship, type ShipOrder } from "./ship.js";
 
 /** EmDash's Editor role; Administrators are above it. Lower roles never see Shipping. */
 const EDITOR = 40;
@@ -30,19 +30,22 @@ function interaction(input: unknown): Interaction | null {
   return null;
 }
 
-/** `verb:<version>:<encoded order id>` from a form's submit action, with the quoted services on a buy submit. */
-function target(actionId: string): { version: number; orderId: string; allowed?: ServiceCode[] } | null {
-  const [, version, encoded, allowedPart] = actionId.split(":");
-  if (!version || !encoded || !/^\d{1,15}$/.test(version)) return null;
+/** `verb:<version>:<encoded order id>` from a form's submit action, with the quoted services, box and weight on a buy submit. */
+function target(actionId: string): { version: number; orderId: string; quoted?: QuotedBuy } | null {
+  const [verb, version, encoded, ...rest] = actionId.split(":");
+  if ((verb !== "prices" && verb !== "buy") || !version || !encoded || !/^\d{1,15}$/.test(version)) return null;
   try {
     const orderId = decodeURIComponent(encoded);
-    let allowed: ServiceCode[] | undefined;
-    if (allowedPart !== undefined) {
-      const codes = allowedPart.split(",").filter(Boolean);
-      if (codes.length === 0 || !codes.every(code => code in SERVICES)) return null;
-      allowed = codes as ServiceCode[];
-    }
-    return { version: Number(version), orderId, ...(allowed ? { allowed } : {}) };
+    if (rest.length === 0) return { version: Number(version), orderId };
+    if (verb !== "buy" || rest.length !== 3) return null;
+    const [allowedPart, encodedBoxId, weightPart] = rest;
+    const codes = allowedPart!.split(",");
+    if (codes.length === 0 || !codes.every(isServiceCode)) return null;
+    const boxId = decodeURIComponent(encodedBoxId!);
+    if (!boxId || !/^\d+(?:\.\d)?$/.test(weightPart!)) return null;
+    const weightOz = Number(weightPart);
+    if (!Number.isFinite(weightOz) || weightOz < 0.1 || weightOz > MAX_WEIGHT_OZ) return null;
+    return { version: Number(version), orderId, quoted: { allowed: codes, boxId, weightOz } };
   } catch {
     return null;
   }
@@ -61,15 +64,21 @@ function labelDraft(values: Record<string, unknown>): NonNullable<OrderView["typ
 }
 
 /** Check the draft before asking Ship for prices or a label. */
-function labelRequest(version: number, typed: NonNullable<OrderView["typed"]>, by: string, allowed?: ServiceCode[]): LabelRequest {
+function labelRequest(version: number, typed: NonNullable<OrderView["typed"]>, by: string, buy: boolean, quoted?: QuotedBuy): LabelRequest {
   const { boxId, weightOz, service, kind, buyAgain } = typed;
   if (!boxId) throw new ShipError("INPUT", "Pick a box.");
   if (weightOz === undefined || weightOz < 0.1 || weightOz > MAX_WEIGHT_OZ) throw new ShipError("INPUT", `Enter the package weight in ounces, from 0.1 to ${MAX_WEIGHT_OZ} (70 lb).`);
-  if (service !== undefined && !(service in SERVICES)) throw new ShipError("INPUT", "Pick a USPS service.");
-  if (allowed !== undefined && service !== undefined && kind !== "practice" && buyAgain !== true && !allowed.includes(service as ServiceCode)) {
-    throw new ShipError("INPUT", "That USPS service is not available for this package. Press See prices again and pick an available service.");
+  if (service !== undefined && !isServiceCode(service)) throw new ShipError("INPUT", "Pick a USPS service.");
+  if (buy && kind !== "practice") {
+    if (!quoted) throw new ShipError("INPUT", "Press See prices before buying a label.");
+    if (boxId !== quoted.boxId || weightOz !== quoted.weightOz) {
+      throw new ShipError("INPUT", "Box or weight changed after checking prices. Press See prices again before buying a label.");
+    }
+    if (service === undefined || !quoted.allowed.includes(service)) {
+      throw new ShipError("INPUT", "That USPS service is not available for this package. Press See prices again and pick an available service.");
+    }
   }
-  return { version, boxId, weightOz, by, ...(service ? { service: service as LabelRequest["service"] } : {}),
+  return { version, boxId, weightOz, by, ...(service ? { service } : {}),
     ...(kind === "practice" ? { kind: "practice" as const } : {}), ...(buyAgain ? { buyAgain: true as const } : {}) };
 }
 
@@ -85,11 +94,11 @@ async function openOrder(hosted: Ship, orderId: string, extra: Partial<OrderView
 }
 
 /** A refusal while on an order's page keeps the page, with Ship's reason and what was typed. */
-async function refused(hosted: Ship, orderId: string, error: ShipError, typed: OrderView["typed"], historyFrom: OrderView["historyFrom"], labelInputError?: OrderView["labelInputError"]): Promise<BlockResponse> {
+async function refused(hosted: Ship, orderId: string, error: ShipError, typed: OrderView["typed"], historyFrom: OrderView["historyFrom"], labelInputError?: OrderView["labelInputError"], quoted?: QuotedBuy): Promise<BlockResponse> {
   if (error.code === "RECONNECT") throw error;
   if (error.code === "NOT_FOUND") return problemPage(hosted.siteId, "Order not at Ship", error.message);
   try {
-    return await openOrder(hosted, orderId, { failure: error.message, typed, labelInputError, askBuyAgain: error.code === "CHECK_PITNEY_BOWES", historyFrom });
+    return await openOrder(hosted, orderId, { failure: error.message, typed, labelInputError, askBuyAgain: error.code === "CHECK_PITNEY_BOWES", ...(error.code === "CHECK_PITNEY_BOWES" && quoted ? { quoted } : {}), historyFrom });
   } catch (again) {
     return problemPage(hosted.siteId, "Ship could not be used", again instanceof ShipError ? again.message : error.message);
   }
@@ -166,7 +175,7 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
       if (!quote && !buy) return { blocks: [] };
       let request: LabelRequest;
       try {
-        request = labelRequest(found.version, typed, by, found.allowed);
+        request = labelRequest(found.version, typed, by, buy, found.quoted);
       } catch (error) {
         if (!(error instanceof ShipError)) throw error;
         const rawWeight = input.values.weightOz;
@@ -187,7 +196,7 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
         const message = label.practice ? "Practice label made." : `Label bought${label.priceCents === null ? "" : `, ${money(label.priceCents)}${label.test ? " sandbox" : ""}`}. Tracking ${label.tracking}.`;
         return await openOrder(hosted, found.orderId, { historyFrom }, { type: "success", message });
       } catch (error) {
-        if (error instanceof ShipError) return await refused(hosted, found.orderId, error, typed, historyFrom);
+        if (error instanceof ShipError) return await refused(hosted, found.orderId, error, typed, historyFrom, undefined, found.quoted);
         throw error;
       }
     }
