@@ -36,7 +36,8 @@ export interface Delivery { state: "in_transit" | "out_for_delivery" | "delivere
 export interface Box { boxId: string; name: string; lengthIn: number; widthIn: number; heightIn: number; weightOz: number }
 export interface Label {
   labelId: string; orderId: string; version: number; test: boolean; service: ServiceCode; box: Box; weightOz: number;
-  carrier: string; tracking: string; status: "bought" | "cancelled"; createdAt: string; cancelledAt: string | null;
+  /** `cancel_pending`: Ship asked Pitney Bowes to void the label and got no confirmed answer (ship#119); its tracking is held back from Commerce. */
+  carrier: string; tracking: string; status: "bought" | "cancelled" | "cancel_pending"; createdAt: string; cancelledAt: string | null;
   practice: boolean; priceCents: number | null; refund: string | null;
   delivery?: Delivery | null;
 }
@@ -57,7 +58,7 @@ export interface ShipOrderRow {
   addressProblem: string | null;
   items: string;
   itemCount: number;
-  labelStatus: "bought" | "cancelled" | null;
+  labelStatus: "bought" | "cancelled" | "cancel_pending" | null;
   delivery?: Delivery | null;
 }
 export interface ShipSettings { shipFrom: boolean; boxes: Box[]; postageConnected: boolean; testSandbox: boolean }
@@ -81,11 +82,11 @@ export type SettingsForm = "ship-from" | "reply-to" | "boxes" | "postage";
 export type HistoryLabel = Label & { number: number | null };
 /** Fifty labels, newest first; `next` asks for the fifty after them. */
 export interface LabelHistory { labels: HistoryLabel[]; next: string | null }
-export interface LabelRequest { version: number; boxId: string; weightOz: number; service?: ServiceCode; kind?: "practice"; buyAgain?: true; by?: string }
+export interface LabelRequest { version: number; boxId: string; weightOz: number; service?: ServiceCode; kind?: "practice" | "sandbox"; intent?: "buy"; buyAgain?: string; retryTransactionId?: string; by?: string }
 
 /** A refusal with a message the page can show as it is. */
 export class ShipError extends Error {
-  constructor(readonly code: string, message: string, readonly status = 0) {
+  constructor(readonly code: string, message: string, readonly status = 0, readonly retryTransactionId?: string) {
     super(message);
     this.name = "ShipError";
   }
@@ -259,9 +260,11 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
       pass = fresh();
       return call(method, path, body, true);
     }
-    const error = typeof answer === "object" && answer !== null ? (answer as { error?: { code?: unknown; message?: unknown } }).error : undefined;
+    const error = typeof answer === "object" && answer !== null ? (answer as { error?: { code?: unknown; message?: unknown; retryTransactionId?: unknown } }).error : undefined;
     const code = typeof error?.code === "string" ? error.code : "SHIP", message = typeof error?.message === "string" ? error.message : `Ship answered ${response.status}.`;
-    throw new ShipError(code, code === "INTERNAL" ? "Ship could not finish that. Try again." : message, response.status);
+    const retry = error?.retryTransactionId;
+    throw new ShipError(code, code === "INTERNAL" ? "Ship could not finish that. Try again." : message, response.status,
+      code === "CHECK_PITNEY_BOWES" && typeof retry === "string" && /^shp[a-z0-9]{22}$/.test(retry) ? retry : undefined);
   }
   const segment = (id: string) => encodeURIComponent(id);
   return {
