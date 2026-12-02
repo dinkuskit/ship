@@ -673,6 +673,20 @@ test("a manually completed order with order.label = null still shows Check cance
   assert.equal(manyChecks.length, 50);
   assert.ok(manyPage.blocks.length < 300);
   assert.match(text(manyPage), /Plus 10 more unconfirmed cancellations/);
+
+  // R22-5: When order.label itself is cancel_pending plus 55 additional cancel_pending labels (56 total),
+  // total Check cancellation controls MUST still cap strictly at 50 (1 primary + 49 extra, never 51)!
+  const manyWithPrimary = Array.from({ length: 56 }, (_, i) => label({ labelId: `label_pp_${i}`, status: "cancel_pending" }));
+  const hPrimary = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => Response.json({
+      order: order({ status: "processing", label: manyWithPrimary[0], labels: manyWithPrimary }),
+      settings,
+    }),
+  } });
+  const primaryPage = await hPrimary.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  const primaryChecks = primaryPage.blocks.flatMap(block => block.type === "actions" ? block.elements : []).filter(el => el.label === "Check cancellation");
+  assert.equal(primaryChecks.length, 50);
+  assert.match(text(primaryPage), /Plus 6 more unconfirmed cancellations/);
 });
 
 test("when print-link rejects with HTTP 503 CANCEL_UNCERTAIN during order open, the page refreshes to Cancellation unconfirmed with Check cancellation", async () => {

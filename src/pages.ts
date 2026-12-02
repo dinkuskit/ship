@@ -368,10 +368,14 @@ export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
   }
   // Keep Check cancellation reachable even when Commerce completed an order without tracking while an
   // unpolled label is still cancel_pending (where order.label is null) or another label is pending,
-  // capped at ROWS_SHOWN so large legacy orders stay well below EmDash's 2,000-part block limit.
+  // capped so primary + extra Check cancellation controls never exceed ROWS_SHOWN (50).
   const extraPending = pendingCancels.filter(pending => pending.labelId !== label?.labelId);
-  for (const pending of extraPending.slice(0, ROWS_SHOWN)) blocks.push(...pendingCancelBlocks(pending));
-  blocks.push(...more(extraPending.length, "unconfirmed cancellation", "unconfirmed cancellations"));
+  const extraLimit = Math.max(0, ROWS_SHOWN - (label?.status === "cancel_pending" ? 1 : 0));
+  for (const pending of extraPending.slice(0, extraLimit)) blocks.push(...pendingCancelBlocks(pending));
+  const hiddenPending = extraPending.length - extraLimit;
+  if (hiddenPending > 0) {
+    blocks.push(context(`Plus ${hiddenPending} more ${hiddenPending === 1 ? "unconfirmed cancellation" : "unconfirmed cancellations"}. Open in Ship lists every unconfirmed cancellation.`));
+  }
   blocks.push({ type: "table", page_action_id: "items", columns: [
     { key: "item", label: "Item" }, ...(order.lines.some(line => line.options) ? [{ key: "options", label: "Options" }] : []),
     { key: "quantity", label: "Qty" }, { key: "each", label: "Weight each" }, { key: "total", label: "Weight" },
