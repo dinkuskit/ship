@@ -68,12 +68,22 @@ async function openOrder(hosted: Ship, orderId: string, extra: Partial<OrderView
   let { order, settings } = await hosted.order(orderId);
   if (typeof toast === "function") toast = toast(order);
   let printUrl: string | undefined;
-  if (order.label?.status === "bought") {
+  const currentLabel = order.label;
+  if (currentLabel?.status === "bought") {
     try {
-      printUrl = (await hosted.printLink(order.label.labelId)).url;
+      printUrl = (await hosted.printLink(currentLabel.labelId)).url;
     } catch (error) {
       if (error instanceof ShipError && (error.code === "CANCEL_UNCERTAIN" || error.code === "LABEL_CANCELLED")) {
-        try { ({ order, settings } = await hosted.order(orderId)); } catch { /* render the order we already have */ }
+        try {
+          ({ order, settings } = await hosted.order(orderId));
+        } catch {
+          const updated = error.code === "CANCEL_UNCERTAIN" ? "cancel_pending" as const : "cancelled" as const;
+          order = {
+            ...order,
+            label: updated === "cancel_pending" ? { ...currentLabel, status: "cancel_pending" } : null,
+            labels: order.labels.map(item => item.labelId === currentLabel.labelId ? { ...item, status: updated } : item),
+          };
+        }
       }
     }
   }

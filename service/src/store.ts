@@ -173,7 +173,10 @@ const LABEL_COLUMNS = { price_cents: "INTEGER", shipment_id: "TEXT", pdf_url: "T
 /** Columns purchases gained when TEST orders got Pitney Bowes sandbox labels. */
 const PURCHASE_COLUMNS = { test: "INTEGER NOT NULL DEFAULT 0" } as const;
 
-function addColumns(sql: SqlStorage, table: "labels" | "purchases", columns: Record<string, string>): void {
+/** Columns label_events gained to bind each Commerce event to its exact label row. */
+const LABEL_EVENT_COLUMNS = { label_id: "TEXT" } as const;
+
+function addColumns(sql: SqlStorage, table: "labels" | "purchases" | "label_events", columns: Record<string, string>): void {
   const present = new Set(sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().map(row => row.name));
   for (const [column, type] of Object.entries(columns)) {
     if (!present.has(column)) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
@@ -186,6 +189,10 @@ export function addLabelColumns(sql: SqlStorage): void {
 
 export function addPurchaseColumns(sql: SqlStorage): void {
   addColumns(sql, "purchases", PURCHASE_COLUMNS);
+}
+
+export function addLabelEventColumns(sql: SqlStorage): void {
+  addColumns(sql, "label_events", LABEL_EVENT_COLUMNS);
 }
 
 /**
@@ -236,7 +243,8 @@ export class StoreShipping extends DurableObject<Env> {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS label_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, order_id TEXT NOT NULL,
       version INTEGER NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
-      created_at TEXT NOT NULL, acked_at TEXT)`);
+      created_at TEXT NOT NULL, acked_at TEXT, label_id TEXT)`);
+    addLabelEventColumns(this.sql);
     this.sql.exec("CREATE INDEX IF NOT EXISTS label_events_waiting ON label_events (acked_at, seq)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS boxes (
@@ -653,7 +661,7 @@ export class StoreShipping extends DurableObject<Env> {
     this.sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at)
       VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'bought', ?, ?)`,
       label.labelId, label.orderId, label.version, label.service, JSON.stringify(box), weightOz, label.carrier, label.tracking, pdf, label.createdBy, now);
-    this.queueLabel({ orderId: order.orderId, version: order.version, carrier: label.carrier, tracking: label.tracking });
+    this.queueLabel({ orderId: order.orderId, version: order.version, carrier: label.carrier, tracking: label.tracking }, label.labelId);
     return ok(label, 201);
   }
 
@@ -726,7 +734,7 @@ export class StoreShipping extends DurableObject<Env> {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bought', ?, ?, ?, ?, ?)`,
       label.labelId, label.orderId, label.version, purchase.test, label.service, purchase.box, label.weightOz, label.carrier, label.tracking, pdf,
       label.createdBy, now, label.priceCents, bought.shipmentId, bought.pdfUrl);
-    this.queueLabel({ orderId: label.orderId, version: label.version, carrier: label.carrier, tracking: label.tracking });
+    this.queueLabel({ orderId: label.orderId, version: label.version, carrier: label.carrier, tracking: label.tracking }, label.labelId);
     // A live label's number goes in the tracking index, so the carrier's updates find this store (ship-tracking-001).
     if (!label.test) await this.queueTracking(label.labelId, label.tracking, "add");
     return label;
@@ -806,7 +814,12 @@ export class StoreShipping extends DurableObject<Env> {
       let currentStatus: Label["status"] = row.status;
       if (row.shipment_id || !row.test) {
         const config = pitneyConfig(this.env);
-        if (!config || !row.shipment_id) refuse("POSTAGE_NOT_CONNECTED", "Pitney Bowes is not connected to Ship right now, so the label cannot be cancelled yet.", 503);
+        if (!config || !row.shipment_id) {
+          if (row.status === "cancel_pending") {
+            refuse("CANCEL_UNCERTAIN", "Pitney Bowes is not connected to Ship right now, so Ship still cannot confirm whether this label was cancelled. The tracking number stays held back from Commerce. Try Check cancellation again once Pitney Bowes is connected.", 503);
+          }
+          refuse("POSTAGE_NOT_CONNECTED", "Pitney Bowes is not connected to Ship right now, so the label cannot be cancelled yet.", 503);
+        }
         // Persist cancel_pending BEFORE awaiting Pitney Bowes's DELETE so a stalled reply,
         // concurrent Commerce poll, or Worker restart can never leak voided tracking.
         if (currentStatus === "bought") {
@@ -845,8 +858,13 @@ export class StoreShipping extends DurableObject<Env> {
         now, refund, labelId);
       // Retire any unacknowledged label event for the voided label so Commerce never completes an order with a cancelled tracking number.
       // An event Commerce already acknowledged is left exactly as it was.
-      this.sql.exec("UPDATE label_events SET acked_at = ? WHERE order_id = ? AND version = ? AND tracking = ? AND acked_at IS NULL",
-        now, row.order_id, row.version, row.tracking);
+      this.sql.exec(
+        `UPDATE label_events SET acked_at = ?
+          WHERE acked_at IS NULL AND (
+            label_id = ?
+            OR (label_id IS NULL AND order_id = ? AND version = ? AND tracking = ?)
+          )`,
+        now, labelId, row.order_id, row.version, row.tracking);
       if (!row.test) await this.queueTracking(labelId, row.tracking, "remove");
       return ok({ labelId, refund });
     } catch (error) {
@@ -1151,8 +1169,24 @@ export class StoreShipping extends DurableObject<Env> {
       await this.wakeForEmails();
       const rows = this.sql.exec<{ event_id: string; order_id: string; version: number; carrier: string; tracking: string }>(
         `SELECT event_id, order_id, version, carrier, tracking FROM label_events WHERE acked_at IS NULL
-          AND NOT EXISTS (SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id AND labels.version = label_events.version
-            AND labels.tracking = label_events.tracking AND labels.status IN ('cancel_pending', 'cancelled'))
+          AND (
+            (label_id IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM labels WHERE labels.label_id = label_events.label_id AND labels.status IN ('cancel_pending', 'cancelled')
+            ))
+            OR (label_id IS NULL AND NOT EXISTS (
+              SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id AND labels.version = label_events.version
+                AND labels.tracking = label_events.tracking AND labels.status = 'cancel_pending'
+            ) AND (
+              NOT EXISTS (
+                SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id AND labels.version = label_events.version
+                  AND labels.tracking = label_events.tracking AND labels.status = 'cancelled'
+              )
+              OR EXISTS (
+                SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id AND labels.version = label_events.version
+                  AND labels.tracking = label_events.tracking AND labels.status = 'bought'
+              )
+            ))
+          )
           ORDER BY seq LIMIT ?`,
         LABELS_PER_LIST).toArray();
       if (isolation(this.env)) for (const row of rows) {
@@ -1199,7 +1233,7 @@ export class StoreShipping extends DurableObject<Env> {
     return this.queueLabel(label);
   }
 
-  private queueLabel(label: Omit<LabelEvent, "eventId">): LabelEvent {
+  private queueLabel(label: Omit<LabelEvent, "eventId">, labelId: string | null = null): LabelEvent {
     this.checkIsolation();
     for (const value of [label.carrier, label.tracking]) {
       if (!value || value.length > 64 || NOT_ONE_LINE.test(value)) throw new Error("carrier and tracking must be one line of at most 64 characters");
@@ -1210,8 +1244,8 @@ export class StoreShipping extends DurableObject<Env> {
       this.admitStoredOrder(JSON.parse(row.record) as ShipOrder);
     }
     const event = { eventId: `lbl_${crypto.randomUUID()}`, ...label, ...tuple(this.env) };
-    this.sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      event.eventId, event.orderId, event.version, event.carrier, event.tracking, new Date().toISOString());
+    this.sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, label_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      event.eventId, event.orderId, event.version, event.carrier, event.tracking, new Date().toISOString(), labelId);
     return event;
   }
 }

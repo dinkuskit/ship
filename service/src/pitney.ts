@@ -319,38 +319,45 @@ function pitneyWords(record: Record<string, unknown>): string[] {
   return [record.message, record.errorDescription, record.additionalInfo].filter((value): value is string => typeof value === "string");
 }
 
-/**
- * Unambiguous carrier wording showing the shipment was already voided/cancelled.
- * Generic phrases containing "already" and "void"/"cancel" (such as "Cannot void a
- * shipment already used" or "already manifested") must NOT match here.
- */
-const ALREADY_CANCELLED_TEXT = /\balready\s+(?:been\s+)?(?:cancell?ed|voided)\b|\b(?:cancell?ation|refund)\s+(?:has\s+)?already\s+(?:been\s+)?(?:initiated|posted|processed|submitted|requested|completed|approved)\b/i;
+/** Normalizes a carrier error string for anchored classification. */
+function normalizeCarrierText(text: string): string {
+  return text.trim().replace(/[.!]+$/, "").replace(/\s+/g, " ");
+}
 
 /**
- * Unambiguous carrier wording showing Pitney Bowes found the shipment and its
- * cancel/void window has passed (so the label is still live). Generic phrases like
- * "Request time limit has passed" must NOT match here.
+ * Anchored full-message carrier wording showing the shipment was already voided/cancelled.
+ * Generic or uncertain phrases ("Cannot void a shipment already used", "Cannot determine
+ * whether the shipment has already been cancelled", "already manifested") must NOT match.
  */
-const STILL_VALID_TEXT = /\b(?:cancel\s*shipment|void(?:\s+shipment)?)\s+(?:time\s+limit|window)\s+has\s+(?:passed|expired)\b/i;
+const ALREADY_CANCELLED_TEXT = /^(?:(?:the\s+|this\s+)?(?:shipment|label|parcel|transaction)\s+(?:has\s+|is\s+|was\s+)?already\s+(?:been\s+)?(?:cancell?ed|voided)|(?:the\s+|this\s+)?(?:cancell?ation|void|refund)(?:\s+for\s+(?:this\s+|the\s+)?(?:shipment|label|transaction))?\s+(?:has\s+|is\s+|was\s+)?already\s+(?:been\s+)?(?:initiated|posted|processed|submitted|requested|completed|approved))$/i;
+
+/**
+ * Anchored full-message carrier wording showing Pitney Bowes found the shipment and its
+ * cancel/void window has passed (so the label is still live). Generic or uncertain phrases
+ * ("Request time limit has passed", "Cannot determine whether the void window has passed")
+ * must NOT match.
+ */
+const STILL_VALID_TEXT = /^(?:(?:the\s+|this\s+)?(?:cancel\s*shipment|void(?:\s+shipment)?)\s+(?:time\s+limit|window)\s+has\s+(?:passed|expired))$/i;
 
 /** PB's words or error code name a label that is already cancelled or voided: a retry after a lost reply. */
 function alreadyCancelled(body: unknown): boolean {
   return pitneyErrors(body).some(record => {
     const code = pitneyCode(record);
     if (code !== null && ALREADY_CANCELLED_CODES.has(code)) return true;
-    return pitneyWords(record).some(text => ALREADY_CANCELLED_TEXT.test(text));
+    return pitneyWords(record).some(text => ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text)));
   });
 }
 
 /**
  * PB found this shipment and showed it is still a live label: the void window
- * has passed. A generic refusal ("can no longer be voided", "Request time limit
- * has passed", a missing shipment, an auth error) does not show that.
+ * has passed. A generic or uncertain refusal ("can no longer be voided",
+ * "Request time limit has passed", "Cannot determine whether...", a missing
+ * shipment, an auth error) does not show that.
  */
 function labelStillValid(body: unknown): boolean {
   return pitneyErrors(body).some(record => {
     if (pitneyCode(record) === STILL_VALID_CODE) return true;
-    return pitneyWords(record).some(text => STILL_VALID_TEXT.test(text));
+    return pitneyWords(record).some(text => STILL_VALID_TEXT.test(normalizeCarrierText(text)));
   });
 }
 

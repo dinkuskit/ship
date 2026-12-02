@@ -17,9 +17,11 @@ let site: string;
 let issuer: string;
 let privateKey: CryptoKey;
 let sessionKey: string;
-let pbCalls: { method: string; path: string; body: any }[];
+let pbCalls: { method: string; path: string; body: unknown }[];
 /** A test's answer to Pitney Bowes's cancel (DELETE), or null for the usual INITIATED. */
 let pbCancel: (() => Response | Promise<Response>) | null;
+/** The shipmentId returned by POST /v1/shipments (override to test repurchase with distinct shipmentId). */
+let pbShipmentId: string;
 
 const configured = () => ({
   ...env, ACCOUNT_ISSUER: issuer, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: `${issuer}/jwks`,
@@ -35,21 +37,32 @@ beforeEach(async () => {
   const jwk = { ...await exportJWK(keys.publicKey), kid: "synthetic", alg: "ES256", use: "sig" };
   pbCalls = [];
   pbCancel = null;
+  pbShipmentId = "SANDBOX-SHIPMENT-A";
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new Request(input, init).url;
     if (url === `${issuer}/jwks`) return Response.json({ keys: [jwk] });
     if (url === LABEL_URL) return new Response("%PDF-1.4 sandbox label", { headers: { "content-type": "application/pdf" } });
     if (!url.startsWith(`${PB}/`)) throw new Error(`unexpected fetch ${url}`);
-    const body = typeof init?.body === "string" && init.body.startsWith("{") ? JSON.parse(init.body) : undefined;
+    const body = typeof init?.body === "string" && init.body.startsWith("{")
+      ? JSON.parse(init.body) as { rates?: { serviceId: string }[] }
+      : undefined;
     const path = new URL(url).pathname, method = init?.method ?? "GET";
     pbCalls.push({ method, path, body });
     if (path === "/oauth/token") return Response.json({ access_token: "synthetic-pb-pass", tokenType: "BearerToken", expiresIn: 36000 });
-    if (path === "/shippingservices/v1/rates") return Response.json({ rates: [{ ...body.rates[0], totalCarrierCharge: PB_PRICES[body.rates[0].serviceId], currencyCode: "USD" }] });
-    if (path === "/shippingservices/v1/shipments" && method === "POST") return Response.json({
-      shipmentId: "SANDBOX-SHIPMENT-A", parcelTrackingNumber: "SANDBOX-TRACKING-A",
-      rates: [{ carrier: "USPS", serviceId: body.rates[0].serviceId, parcelType: "PKG", totalCarrierCharge: PB_PRICES[body.rates[0].serviceId], currencyCode: "USD" }],
-      documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: LABEL_URL }],
-    });
+    if (path === "/shippingservices/v1/rates") {
+      const rate = body?.rates?.[0];
+      if (!rate) throw new Error("missing rate");
+      return Response.json({ rates: [{ ...rate, totalCarrierCharge: PB_PRICES[rate.serviceId], currencyCode: "USD" }] });
+    }
+    if (path === "/shippingservices/v1/shipments" && method === "POST") {
+      const rate = body?.rates?.[0];
+      if (!rate) throw new Error("missing rate");
+      return Response.json({
+        shipmentId: pbShipmentId, parcelTrackingNumber: "SANDBOX-TRACKING-A",
+        rates: [{ carrier: "USPS", serviceId: rate.serviceId, parcelType: "PKG", totalCarrierCharge: PB_PRICES[rate.serviceId], currencyCode: "USD" }],
+        documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: LABEL_URL }],
+      });
+    }
     if (method === "DELETE" && path.startsWith("/shippingservices/v1/shipments/")) return pbCancel ? pbCancel() : Response.json({ carrier: "USPS", status: "INITIATED", totalCarrierCharge: 9.35 });
     throw new Error(`unexpected Pitney Bowes call ${method} ${path}`);
   });
@@ -278,7 +291,7 @@ async function callFrom(adminPage: string | null, siteOrigin: string | null = ST
   if (adminPage !== null) headers["x-ship-admin-page"] = adminPage;
   if (adminUser !== null) headers["x-ship-admin-user"] = adminUser;
   const response = await worker.fetch(new Request(`${ORIGIN}${path}`, { headers }), configured());
-  return { status: response.status, json: await response.json() as any };
+  return { status: response.status, json: await response.json() as { open: string | null } };
 }
 
 test("Ship remembers the store's Shipping page only from a page on the store the pass was signed for", async () => {
@@ -574,6 +587,67 @@ test("an order advancing from v1 to v2 keeps an unresolved v1 bought or cancel_p
   });
   expect(v2BuyAfterCancel.status).toBe(201);
   expect(v2BuyAfterCancel.json.label).toMatchObject({ version: 2, status: "bought" });
+});
+
+test("cancelling and repurchasing on the same order version with the same tracking number still delivers the replacement event to Commerce", async () => {
+  await sendOrder({ version: 1 });
+  const boxId = await setUp();
+  const form = { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" };
+
+  const first = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form });
+  expect(first.status).toBe(201);
+  expect(first.json.label.tracking).toBe("SANDBOX-TRACKING-A");
+  expect((await call("POST", `/v1/admin/labels/${first.json.label.labelId}/cancel`)).status).toBe(200);
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
+
+  // A replacement buy on the same version gets a new shipmentId but the same tracking number.
+  pbShipmentId = "SANDBOX-SHIPMENT-B";
+  const second = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form });
+  expect(second.status).toBe(201);
+  expect(second.json.label.tracking).toBe("SANDBOX-TRACKING-A");
+  expect(second.json.label.labelId).not.toBe(first.json.label.labelId);
+  const events = (await call("GET", "/v1/labels", { scope: "ship:orders" })).json;
+  expect(events).toEqual([expect.objectContaining({ orderId: "order:abc", version: 1, tracking: "SANDBOX-TRACKING-A" })]);
+});
+
+test("a completed order with a legacy older cancel_pending label still selects the completed tracking's label as primary", async () => {
+  await sendOrder({ version: 2, status: "completed", completed: { at: "2026-10-19T23:59:00.000Z", carrier: "USPS", tracking: "TRACK-COMPLETED" } });
+  const box = JSON.stringify({ boxId: "box_old", name: "Small", lengthIn: 8, widthIn: 6, heightIn: 4, weightOz: 3 });
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const sql = state.storage.sql;
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_old_pending', 'order:abc', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-OLD-PENDING', x'', 'cancel_pending', 'staff@example.test', '2026-10-19T22:00:00.000Z', 935, 'SHIP-1')`, box);
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_completed', 'order:abc', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-COMPLETED', x'', 'bought', 'staff@example.test', '2026-10-19T23:00:00.000Z', 935, 'SHIP-2')`, box);
+  });
+  const shown = await call("GET", "/v1/admin/orders/order%3Aabc");
+  expect(shown.json.order.label).toMatchObject({ labelId: "label_completed", tracking: "TRACK-COMPLETED", status: "bought" });
+});
+
+test("unavailable Pitney Bowes cancel pre-flight keeps a bought label bought (POSTAGE_NOT_CONNECTED) but keeps a cancel_pending label CANCEL_UNCERTAIN", async () => {
+  await sendOrder({ test: false });
+  const box = JSON.stringify({ boxId: "box_old", name: "Small", lengthIn: 8, widthIn: 6, heightIn: 4, weightOz: 3 });
+  const at = "2026-10-19T22:00:00.000Z";
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const sql = state.storage.sql;
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_no_pb_bought', 'order:abc', 1, 0, 'PM', ?, 28, 'USPS', 'TRACK-NO-PB-1', x'', 'bought', 'staff@example.test', ?, 935, NULL)`, box, at);
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_no_pb_pending', 'order:abc', 1, 0, 'PM', ?, 28, 'USPS', 'TRACK-NO-PB-2', x'', 'cancel_pending', 'staff@example.test', ?, 935, NULL)`, box, at);
+  });
+
+  // Before PB was ever contacted, pre-flight failure refuses POSTAGE_NOT_CONNECTED without moving to cancel_pending.
+  const preflight = await call("POST", "/v1/admin/labels/label_no_pb_bought/cancel");
+  expect(preflight.status).toBe(503);
+  expect(preflight.json.error.code).toBe("POSTAGE_NOT_CONNECTED");
+  expect((await shipStore().orderSummary("order:abc"))!.labels.find(l => l.labelId === "label_no_pb_bought")).toMatchObject({ status: "bought" });
+
+  // Once cancel_pending, pre-flight unavailability still reports CANCEL_UNCERTAIN (never "not cancelled") and never contacts PB.
+  const pendingPreflight = await call("POST", "/v1/admin/labels/label_no_pb_pending/cancel");
+  expect(pendingPreflight.status).toBe(503);
+  expect(pendingPreflight.json.error.code).toBe("CANCEL_UNCERTAIN");
+  expect((await shipStore().orderSummary("order:abc"))!.labels.find(l => l.labelId === "label_no_pb_pending")).toMatchObject({ status: "cancel_pending" });
+  expect(pbCalls.filter(c => c.method === "DELETE")).toHaveLength(0);
 });
 
 test("a cancel_pending check that shows the void window has passed makes the label bought again and releases its tracking once", async () => {

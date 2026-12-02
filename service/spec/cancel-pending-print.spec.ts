@@ -54,19 +54,29 @@ beforeEach(async () => {
     const nativeRequest = new Request(input, init);
     const url = nativeRequest.url;
     if (url === `${issuer}/jwks`) return Response.json({ keys: [jwk] });
-    if (url === `${issuer}/token`) return tokenAnswer(JSON.parse(String(init?.body)));
+    if (url === `${issuer}/token`) return tokenAnswer(JSON.parse(String(init?.body)) as Record<string, string>);
     if (url === LABEL_URL) return pdfDownload ? pdfDownload() : new Response("%PDF-1.4 sandbox label", { headers: { "content-type": "application/pdf" } });
     if (!url.startsWith(`${PB}/`)) throw new Error(`unexpected fetch ${url}`);
-    const body = typeof init?.body === "string" && init.body.startsWith("{") ? JSON.parse(init.body) : undefined;
+    const body = typeof init?.body === "string" && init.body.startsWith("{")
+      ? JSON.parse(init.body) as { rates?: { serviceId: string }[] }
+      : undefined;
     const path = new URL(url).pathname, method = init?.method ?? "GET";
     pbCalls.push({ method, url: new URL(url) });
     if (path === "/oauth/token") return Response.json({ access_token: "synthetic-pb-pass", tokenType: "BearerToken", expiresIn: 36000 });
-    if (path === "/shippingservices/v1/rates") return Response.json({ rates: [{ ...body.rates[0], totalCarrierCharge: PB_PRICES[body.rates[0].serviceId], currencyCode: "USD" }] });
-    if (path === "/shippingservices/v1/shipments" && method === "POST") return Response.json({
-      shipmentId: "SANDBOX-SHIPMENT-A", parcelTrackingNumber: "SANDBOX-TRACKING-A",
-      rates: [{ carrier: "USPS", serviceId: body.rates[0].serviceId, parcelType: "PKG", totalCarrierCharge: PB_PRICES[body.rates[0].serviceId], currencyCode: "USD" }],
-      documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: LABEL_URL }],
-    });
+    if (path === "/shippingservices/v1/rates") {
+      const rate = body?.rates?.[0];
+      if (!rate) throw new Error("missing rate");
+      return Response.json({ rates: [{ ...rate, totalCarrierCharge: PB_PRICES[rate.serviceId], currencyCode: "USD" }] });
+    }
+    if (path === "/shippingservices/v1/shipments" && method === "POST") {
+      const rate = body?.rates?.[0];
+      if (!rate) throw new Error("missing rate");
+      return Response.json({
+        shipmentId: "SANDBOX-SHIPMENT-A", parcelTrackingNumber: "SANDBOX-TRACKING-A",
+        rates: [{ carrier: "USPS", serviceId: rate.serviceId, parcelType: "PKG", totalCarrierCharge: PB_PRICES[rate.serviceId], currencyCode: "USD" }],
+        documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: LABEL_URL }],
+      });
+    }
     if (method === "DELETE" && path.startsWith("/shippingservices/v1/shipments/")) return pbCancel ? pbCancel() : Response.json({ carrier: "USPS", status: "INITIATED", totalCarrierCharge: 9.35 });
     throw new Error(`unexpected Pitney Bowes call ${method} ${path}`);
   });
@@ -396,4 +406,51 @@ test("a PDF download that fails after a concurrent uncertain cancellation return
   }
   expect(await storedLabel(labelId)).toEqual({ status: "cancel_pending", pdf_len: 0 });
   expect(await shipStore().labelPdf(labelId)).toBe("cancel_pending");
+});
+
+test("print-link rechecks label status after async token signing and refuses if a cancel committed mid-sign", async () => {
+  await sendOrder();
+  const boxId = await setUp();
+  const labelId = await buyLabel(boxId);
+
+  const realSign = crypto.subtle.sign.bind(crypto.subtle);
+  let intercepted = false;
+  vi.spyOn(crypto.subtle, "sign").mockImplementation(async (...args) => {
+    const result = await realSign(...args);
+    if (!intercepted) {
+      intercepted = true;
+      // Simulate a cancel committing while print-link awaits async token signing.
+      await runInDurableObject(shipStore(), async (_, state) => {
+        state.storage.sql.exec("UPDATE labels SET status = 'cancel_pending' WHERE label_id = ?", labelId);
+      });
+    }
+    return result;
+  });
+
+  const refused = await call("POST", `/v1/admin/labels/${labelId}/print-link`);
+  expect(intercepted).toBe(true);
+  expect(refused.status).toBe(503);
+  expect(refused.json.error).toMatchObject({ code: "CANCEL_UNCERTAIN" });
+  expect(refused.json.url).toBeUndefined();
+});
+
+test("owner page cancel check on a cancel_pending label while PB cancel pre-flight is unavailable renders Cancellation not confirmed, not Label not cancelled", async () => {
+  await sendOrder({ test: false });
+  const cookie = await signedIn();
+  const box = JSON.stringify({ boxId: "box_old", name: "Small", lengthIn: 8, widthIn: 6, heightIn: 4, weightOz: 3 });
+  const at = "2026-10-19T22:00:00.000Z";
+  await runInDurableObject(shipStore(), async (_, state) => {
+    state.storage.sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_pending_no_pb', 'order:abc', 1, 0, 'PM', ?, 28, 'USPS', 'TRACK-PENDING-NO-PB', x'', 'cancel_pending', 'staff@example.test', ?, 935, NULL)`, box, at);
+  });
+
+  // pbCancel is null (would succeed if PB were called), proving pre-flight refused before PB without saying "Label not cancelled".
+  pbCancel = null;
+  const response = await request("POST", `/stores/${site}/labels/label_pending_no_pb/cancel`, { cookie });
+  expect(response.status).toBe(503);
+  const body = await response.text();
+  expect(body).toContain("Cancellation not confirmed");
+  expect(body).toContain("Back to the order");
+  expect(body).not.toContain("Label not cancelled");
+  expect(pbCalls.filter(call => call.method === "DELETE")).toHaveLength(0);
 });

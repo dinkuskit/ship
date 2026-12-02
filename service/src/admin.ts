@@ -52,7 +52,7 @@ export interface AdminOrderRow {
   /** "2 × Demo Mug, 1 × Hat, +3 more", or "No items". */
   items: string;
   itemCount: number;
-  /** The live label's standing for this version (`cancel_pending` when its cancellation is unconfirmed, ship#119), a cancelled one's absence, or nothing yet. */
+  /** The live label's standing for this order across order versions (`cancel_pending` when its cancellation is unconfirmed, ship#119), a cancelled one's absence, or nothing yet. */
   labelStatus: "bought" | "cancelled" | "cancel_pending" | null;
   /** Where the carrier says the bought label is (ship-tracking-001); null until a scan, and always for sandbox and practice labels. */
   delivery: Delivery | null;
@@ -65,15 +65,17 @@ const outcomeOf = (pending: Promise<unknown>) => pending as Promise<Outcome>;
 function orderLabel(order: OrderSummary["order"], labels: Label[]): Label | null {
   // Any unresolved label (bought or cancel_pending) stays the order's label even when
   // Commerce advances the order version, so Check cancellation / Cancel stay reachable
-  // and no second label is offered until it resolves (ship#119).
+  // and no second label is offered until it resolves (ship#119). Once Commerce has
+  // completed the order with a specific tracking number, that label takes precedence.
   const unresolved = labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
+  if (order.status === "completed" && order.completed?.tracking) {
+    const completed = [...unresolved].reverse().find(label => label.tracking === order.completed?.tracking);
+    if (completed) return completed;
+  }
   const pending = [...unresolved].reverse().find(label => label.status === "cancel_pending");
   if (pending) return pending;
   const current = [...unresolved].reverse().find(label => label.version === order.version);
   if (current) return current;
-  if (order.status === "completed") {
-    return unresolved.find(label => label.tracking === order.completed?.tracking) ?? unresolved.at(-1) ?? null;
-  }
   return unresolved.at(-1) ?? null;
 }
 
@@ -163,18 +165,24 @@ export async function cancelAdminLabel(store: Store, labelId: string): Promise<O
   return outcomeOf(store.cancelLabel(labelId));
 }
 
-/** A link that opens this one label's PDF for five minutes, with no Ship sign-in, for the admin's new tab. */
-export async function printLink(env: Env, origin: string, store: Store, site: string, labelId: string): Promise<Outcome> {
-  if (!await store.labelOrder(labelId)) throw new ServiceError(404, "NOT_FOUND", "This store has no such label.");
-  const status = await store.labelStatus(labelId);
+function assertPrintable(status: Label["status"] | null): void {
+  if (status === null) throw new ServiceError(404, "NOT_FOUND", "This store has no such label.");
   if (status === "cancel_pending") {
     throw new ServiceError(503, "CANCEL_UNCERTAIN", "This label's cancellation is unconfirmed, so Ship cannot print it yet. Press Check cancellation on the order to ask Pitney Bowes again.");
   }
   if (status === "cancelled") {
     throw new ServiceError(409, "LABEL_CANCELLED", "This label was cancelled and cannot be printed.");
   }
+}
+
+/** A link that opens this one label's PDF for five minutes, with no Ship sign-in, for the admin's new tab. */
+export async function printLink(env: Env, origin: string, store: Store, site: string, labelId: string): Promise<Outcome> {
+  if (!await store.labelOrder(labelId)) throw new ServiceError(404, "NOT_FOUND", "This store has no such label.");
+  assertPrintable(await store.labelStatus(labelId));
   const expiresAt = Math.floor(Date.now() / 1000) + PRINT_LINK_SECONDS;
   const token = await mintPrintLink(env, { site, labelId, exp: expiresAt });
+  // A concurrent cancel may commit during async token signing; re-check before returning HTTP 200.
+  assertPrintable(await store.labelStatus(labelId));
   return ok({ url: `${origin}/print/${token}`, expiresAt: new Date(expiresAt * 1000).toISOString() });
 }
 

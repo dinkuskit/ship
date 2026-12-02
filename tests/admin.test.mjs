@@ -662,6 +662,31 @@ test("when print-link rejects with HTTP 503 CANCEL_UNCERTAIN during order open, 
   assert.equal(retried.toast.message, "Label cancelled.");
 });
 
+test("when print-link rejects with HTTP 503 CANCEL_UNCERTAIN and the follow-up order refresh fails, the page still renders Do not mail and Check cancellation", async () => {
+  const bought = label({ status: "bought" });
+  let orderReads = 0;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => orderReads++ === 0
+      ? Response.json({ order: order({ label: bought, labels: [bought] }), settings })
+      : Response.json({ error: { code: "INTERNAL", message: "transient" } }, { status: 500 }),
+    "POST /v1/admin/labels/label_1/print-link": () => Response.json(
+      { error: { code: "CANCEL_UNCERTAIN", message: "This label's cancellation is unconfirmed, so Ship cannot print it yet. Press Check cancellation on the order to ask Pitney Bowes again." } },
+      { status: 503 },
+    ),
+  } });
+
+  const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  assert.equal(orderReads, 2);
+  const actions = page.blocks.flatMap(block => block.type === "actions" ? block.elements : block.type === "section" && block.accessory ? [block.accessory] : []);
+  assert.match(text(page), /Cancellation unconfirmed/);
+  assert.match(text(page), /Do not mail with this label/);
+  assert.ok(!actions.some(element => element.label === "Print label"));
+  assert.ok(!actions.some(element => element.label === "Cancel label"));
+  const check = actions.find(element => element.label === "Check cancellation");
+  assert.equal(check.action_id, "cancel:order%3Aabc");
+  assert.equal(check.value, "label_1");
+});
+
 test("cancelling a live label promises the USPS refund; a cancelled sandbox label never mentions one", async () => {
   const live = label({ labelId: "label_2", test: false, tracking: "9400100000000000000002" });
   const sandboxCancelled = label({ status: "cancelled", cancelledAt: "2026-10-19T22:30:00.000Z", refund: "INITIATED" });

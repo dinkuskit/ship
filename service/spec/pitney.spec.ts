@@ -61,13 +61,19 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
   answer = () => Response.json({ errors: [{ message: "Void window has passed." }] }, { status: 400 });
   await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
 
-  // Ambiguous 400 messages must NOT be misclassified as cancelled OR as still-valid proof.
+  // Ambiguous or uncertain 400 messages must NOT be misclassified as cancelled OR as still-valid proof.
   for (const ambiguous of [
     "Cannot void a shipment already used",
     "Cannot cancel a shipment already manifested",
     "Cannot cancel shipment that has already been scanned",
+    "Cannot determine whether the shipment has already been cancelled",
+    "Unable to confirm if the label is already voided",
+    "Shipment may have already been cancelled",
     "Request time limit has passed",
     "Time limit has passed",
+    "Cannot determine whether the void window has passed",
+    "Unable to tell if cancelshipment time limit has passed",
+    "Void window has not passed",
   ]) {
     answer = () => Response.json({ errors: [{ message: ambiguous }] }, { status: 400 });
     await expect(voidLabel(config, "shipment-1"), ambiguous).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
