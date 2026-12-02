@@ -380,3 +380,26 @@ test("isolated storage refuses pre-populated legacy boxes, sessions and tracking
     await expect(instance.getSettings()).rejects.toThrow("isolated storage must start empty");
   });
 });
+
+test("isolated GET /v1/labels refuses and never lazily retires a protected order's suppressed replay", async () => {
+  expect((await call("POST", "/v1/orders", order())).status).toBe(200);
+  const box = JSON.stringify({ boxId: "box_1", name: "Small", lengthIn: 6, widthIn: 4, heightIn: 3, weightOz: 1 });
+  const at = "2026-10-19T22:00:00.000Z";
+  await runInDurableObject(store(), async (_, state) => {
+    const sql = state.storage.sql;
+    // Inject an unadmitted/protected legacy order with a cancelled label and suppressed replay.
+    sql.exec("INSERT INTO orders (order_id, version, record, first_received_at, updated_at) VALUES ('order:protected', 1, ?, ?, ?)",
+      JSON.stringify(order({ orderId: "order:protected", number: 1001 })), at, at);
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at, price_cents, shipment_id)
+      VALUES ('label_prot_c', 'order:protected', 1, 1, 'PM', ?, 8, 'USPS', 'PROT-TRK', x'', 'cancelled', 'staff@example.test', ?, ?, 935, 'SHIP-PROT-1')`, box, at, at);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, label_id) VALUES ('lbl_prot_replay', 'order:protected', 2, 'USPS', 'PROT-TRK', ?, 'record_prot_1')", at);
+  });
+
+  const polled = await call("GET", "/v1/labels");
+  expect(polled.status).toBe(403);
+  await runInDurableObject(store(), async (_, state) => {
+    const row = state.storage.sql.exec<{ retired: number; acked_at: string | null; polled_at: string | null }>(
+      "SELECT retired, acked_at, polled_at FROM label_events WHERE event_id = 'lbl_prot_replay'").one();
+    expect(row).toEqual({ retired: 0, acked_at: null, polled_at: null });
+  });
+});

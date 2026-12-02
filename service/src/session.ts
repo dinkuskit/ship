@@ -119,10 +119,12 @@ async function askToken(env: Env, body: object, site: string, fetcher: typeof fe
     });
     if (answer.status === 400 || answer.status === 401 || answer.status === 403) return { kind: "refused" };
     if (!answer.ok) return { kind: "unavailable" };
-    const token = await answer.json() as { access_token?: unknown; refresh_token?: unknown };
-    if (typeof token.access_token !== "string" || typeof token.refresh_token !== "string" ||
-        token.refresh_token.length < 32 || token.refresh_token.length > 512) return { kind: "unavailable" };
-    refreshToken = token.refresh_token;
+    const token = await answer.json() as { access_token?: unknown; refresh_token?: unknown } | null;
+    if (typeof token !== "object" || token === null) return { kind: "unavailable" };
+    if (typeof token.refresh_token === "string" && token.refresh_token.length >= 32 && token.refresh_token.length <= 512) {
+      refreshToken = token.refresh_token;
+    }
+    if (!refreshToken || typeof token.access_token !== "string" || !token.access_token) return { kind: "unavailable", refreshToken };
     return { kind: "pass", pass: await verifyOwnerPass(env, token.access_token, site), refreshToken };
   } catch (error) {
     return error instanceof PassRefused ? { kind: "refused" } : { kind: "unavailable", refreshToken };
@@ -146,15 +148,17 @@ export async function readSession(request: Request, env: Env, site: string, fetc
   if (!found.refreshToken) return { session };
   const answer = await askToken(env, { grant_type: "refresh_token", refresh_token: found.refreshToken }, site, fetcher);
   if (answer.kind === "pass" && answer.pass.uid === found.uid) {
-    await store.refreshedSession(session.sessionId, answer.refreshToken, answer.pass.email);
+    const active = await store.refreshedSession(session.sessionId, answer.refreshToken, answer.pass.email, found.refreshToken, found.refreshLock);
+    if (!active) return null;
     return { session: { ...session, email: answer.pass.email }, setCookie: await sessionCookie(env, site, session.sessionId) };
   }
   if (answer.kind === "unavailable") {
     // A replacement refresh token may have been issued even though its pass could not be verified:
     // keep it, or the next check would present the spent token and end the session.
-    if (answer.refreshToken) await store.preserveRefreshToken(session.sessionId, answer.refreshToken);
-    else await store.refreshFailed(session.sessionId);
-    return found.withinGrace ? { session } : null;
+    const active = answer.refreshToken
+      ? await store.preserveRefreshToken(session.sessionId, answer.refreshToken, found.refreshToken, found.refreshLock)
+      : await store.refreshFailed(session.sessionId, found.refreshLock);
+    return active && found.withinGrace ? { session } : null;
   }
   // Signed out of DinkusKit.com, removed, suspended, cut off, or the token was reused.
   await store.endSession(session.sessionId);

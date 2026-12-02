@@ -38,7 +38,8 @@ export interface Delivery { state: "in_transit" | "out_for_delivery" | "delivere
 export interface Box { boxId: string; name: string; lengthIn: number; widthIn: number; heightIn: number; weightOz: number }
 export interface Label {
   labelId: string; orderId: string; version: number; test: boolean; service: ServiceCode; box: Box; weightOz: number;
-  carrier: string; tracking: string; status: "bought" | "cancelled"; createdAt: string; cancelledAt: string | null;
+  /** `cancel_pending`: Ship asked Pitney Bowes to void the label and got no confirmed answer (ship#119); its tracking is held back from Commerce. */
+  carrier: string; tracking: string; status: "bought" | "cancelled" | "cancel_pending"; createdAt: string; cancelledAt: string | null;
   practice: boolean; priceCents: number | null; refund: string | null;
   delivery?: Delivery | null;
 }
@@ -59,7 +60,7 @@ export interface ShipOrderRow {
   addressProblem: string | null;
   items: string;
   itemCount: number;
-  labelStatus: "bought" | "cancelled" | null;
+  labelStatus: "bought" | "cancelled" | "cancel_pending" | null;
   delivery?: Delivery | null;
 }
 export interface ShipSettings { shipFrom: boolean; boxes: Box[]; postageConnected: boolean; testSandbox: boolean }
@@ -83,11 +84,11 @@ export type SettingsForm = "ship-from" | "reply-to" | "boxes" | "postage";
 export type HistoryLabel = Label & { number: number | null };
 /** Fifty labels, newest first; `next` asks for the fifty after them. */
 export interface LabelHistory { labels: HistoryLabel[]; next: string | null }
-export interface LabelRequest { version: number; boxId: string; weightOz: number; service?: ServiceCode; kind?: "practice"; buyAgain?: true; by?: string }
+export interface LabelRequest { version: number; boxId: string; weightOz: number; service?: ServiceCode; kind?: "practice" | "sandbox"; intent?: "buy"; buyAgain?: string; retryTransactionId?: string; by?: string }
 
 /** A refusal with a message the page can show as it is. */
 export class ShipError extends Error {
-  constructor(readonly code: string, message: string, readonly status = 0) {
+  constructor(readonly code: string, message: string, readonly status = 0, readonly retryTransactionId?: string) {
     super(message);
     this.name = "ShipError";
   }
@@ -235,6 +236,14 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
     } catch { /* traded per click until the KV answers */ }
     return { token, kept: false };
   };
+  const dropKeptPass = async (rejectedToken: string): Promise<void> => {
+    try {
+      if (typeof ctx.kv?.getVersioned === "function" && typeof ctx.kv?.compareAndDelete === "function") {
+        const stored = await ctx.kv.getVersioned<Partial<KeptPass> | null>(cacheKey);
+        if (stored?.value?.token === rejectedToken) await ctx.kv.compareAndDelete(cacheKey, stored.revision);
+      }
+    } catch { /* the KV is a convenience: a retry never fails because the cache could not be read or dropped */ }
+  };
   const kept = async (): Promise<Credential> => {
     try {
       const stored = await ctx.kv?.get<Partial<KeptPass> | null>(cacheKey);
@@ -300,18 +309,24 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
     } catch {
       throw new ShipError("NETWORK", "Ship could not be reached. Try again in a moment, or open Ship's own page.");
     }
-    // The status counts however the body reads: a 401 retries on a fresh pass. The fresh trade
-    // overwrites the kept pass in the KV; the old entry is never deleted here, since reading it
-    // back and deleting it could race the fresh write and remove the replacement instead.
-    if (response.status === 401 && reused && !retried) {
-      if (pass === used) pass = fresh();
-      return call(method, path, body, true);
+    // The status counts however the body reads: a 401 drops only the exact rejected pass from the KV
+    // (atomically via revision check when available, so a delayed 401 never wipes a newer pass) and,
+    // when the call used a kept pass, retries once on a fresh one.
+    if (response.status === 401) {
+      await dropKeptPass(token);
+      if (reused && !retried) {
+        if (pass === used) pass = fresh();
+        return call(method, path, body, true);
+      }
+      if (pass === used) pass = undefined;
     }
     const answer = await readJson(response);
     if (response.ok) return answer;
-    const error = typeof answer === "object" && answer !== null ? (answer as { error?: { code?: unknown; message?: unknown } }).error : undefined;
+    const error = typeof answer === "object" && answer !== null ? (answer as { error?: { code?: unknown; message?: unknown; retryTransactionId?: unknown } }).error : undefined;
     const code = typeof error?.code === "string" ? error.code : "SHIP", message = typeof error?.message === "string" ? error.message : `Ship answered ${response.status}.`;
-    throw new ShipError(code, code === "INTERNAL" ? "Ship could not finish that. Try again." : message, response.status);
+    const retry = error?.retryTransactionId;
+    throw new ShipError(code, code === "INTERNAL" ? "Ship could not finish that. Try again." : message, response.status,
+      code === "CHECK_PITNEY_BOWES" && typeof retry === "string" && /^shp[a-z0-9]{22}$/.test(retry) ? retry : undefined);
   }
   const segment = (id: string) => encodeURIComponent(id);
   return {

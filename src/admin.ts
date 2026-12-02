@@ -30,12 +30,13 @@ function interaction(input: unknown): Interaction | null {
   return null;
 }
 
-/** `verb:<version>:<encoded order id>` from a form's submit action. */
-function target(actionId: string): { version: number; orderId: string } | null {
-  const [, version, encoded] = actionId.split(":", 3);
-  if (!version || !encoded || !/^\d{1,15}$/.test(version)) return null;
+/** `verb:<version>:<encoded order id>[:fresh|:<replacement approval>]` from a form. */
+function target(actionId: string): { version: number; orderId: string; fresh: boolean; transactionId?: string } | null {
+  const [verb, version, encoded, intent, extra] = actionId.split(":", 5);
+  if (!version || !encoded || !/^\d{1,15}$/.test(version) || extra !== undefined ||
+      intent !== undefined && (verb !== "buy" || intent !== "fresh" && !/^shp[a-z0-9]{22}$/.test(intent))) return null;
   try {
-    return { version: Number(version), orderId: decodeURIComponent(encoded) };
+    return { version: Number(version), orderId: decodeURIComponent(encoded), fresh: intent === "fresh", transactionId: intent === "fresh" ? undefined : intent };
   } catch {
     return null;
   }
@@ -50,36 +51,80 @@ function labelDraft(values: Record<string, unknown>): NonNullable<OrderView["typ
   const weight = typeof values.weightOz === "number" ? values.weightOz : typeof values.weightOz === "string" ? Number(values.weightOz.trim().replace(/\s*oz\.?$/i, "") || NaN) : NaN;
   const weightOz = Math.round(weight * 10) / 10;
   return { boxId: text(values.boxId), weightOz: Number.isFinite(weightOz) ? weightOz : undefined,
-    service: text(values.service), kind: text(values.kind), buyAgain: values.buyAgain === true };
+    service: text(values.service), kind: text(values.kind) };
 }
 
 /** Check the draft before asking Ship for prices or a label. */
 function labelRequest(version: number, typed: NonNullable<OrderView["typed"]>, by: string): LabelRequest {
-  const { boxId, weightOz, service, kind, buyAgain } = typed;
+  const { boxId, weightOz, service, kind } = typed;
   if (!boxId) throw new ShipError("INPUT", "Pick a box.");
   if (weightOz === undefined || weightOz < 0.1 || weightOz > MAX_WEIGHT_OZ) throw new ShipError("INPUT", `Enter the package weight in ounces, from 0.1 to ${MAX_WEIGHT_OZ} (70 lb).`);
   if (service !== undefined && !(service in SERVICES)) throw new ShipError("INPUT", "Pick a USPS service.");
   return { version, boxId, weightOz, by, ...(service ? { service: service as LabelRequest["service"] } : {}),
-    ...(kind === "practice" ? { kind: "practice" as const } : {}), ...(buyAgain ? { buyAgain: true as const } : {}) };
+    ...(kind === "practice" ? { kind: "practice" as const } : {}) };
 }
 
 /** The order as Ship has it right now, with a fresh five-minute print link when it has a live label. */
 async function openOrder(hosted: Ship, orderId: string, extra: Partial<OrderView> = {}, toast?: Toast | ((order: ShipOrder) => Toast)): Promise<BlockResponse> {
-  const { order, settings } = await hosted.order(orderId);
+  let { order, settings } = await hosted.order(orderId);
   if (typeof toast === "function") toast = toast(order);
   let printUrl: string | undefined;
-  if (order.label) {
-    try { printUrl = (await hosted.printLink(order.label.labelId)).url; } catch { /* the page says to open the order again */ }
+  const currentLabel = order.label;
+  if (currentLabel?.status === "bought") {
+    try {
+      printUrl = (await hosted.printLink(currentLabel.labelId)).url;
+    } catch (error) {
+      if (error instanceof ShipError && (error.code === "CANCEL_UNCERTAIN" || error.code === "LABEL_CANCELLED")) {
+        try {
+          ({ order, settings } = await hosted.order(orderId));
+        } catch (refreshError) {
+          if (error.code === "CANCEL_UNCERTAIN") {
+            order = {
+              ...order,
+              label: { ...currentLabel, status: "cancel_pending" },
+              labels: order.labels.map(item => item.labelId === currentLabel.labelId ? { ...item, status: "cancel_pending" } : item),
+            };
+          } else {
+            // Do not fabricate label: null after LABEL_CANCELLED when the refresh fails — an
+            // older unresolved label on the order could still be active on hosted Ship.
+            return problemPage(hosted.siteId, "Order changed while opening",
+              refreshError instanceof ShipError ? refreshError.message : "This label was cancelled, and Ship could not reload the order. Try again to see the latest labels.");
+          }
+        }
+        // If the refreshed order resolved back to a live bought label (e.g. carrier proved
+        // the label is still live), mint one print link so Print label appears immediately.
+        const refreshedLabel = order.label;
+        if (refreshedLabel?.status === "bought") {
+          try {
+            printUrl = (await hosted.printLink(refreshedLabel.labelId)).url;
+          } catch (retryError) {
+            if (retryError instanceof ShipError && retryError.code === "CANCEL_UNCERTAIN") {
+              order = {
+                ...order,
+                label: { ...refreshedLabel, status: "cancel_pending" },
+                labels: order.labels.map(item => item.labelId === refreshedLabel.labelId ? { ...item, status: "cancel_pending" } : item),
+              };
+            } else if (retryError instanceof ShipError && retryError.code === "LABEL_CANCELLED") {
+              return problemPage(hosted.siteId, "Order changed while opening",
+                "This label was cancelled while the order was opening. Try again to see the latest labels.");
+            }
+          }
+        }
+      }
+    }
   }
   return orderPage({ order, settings, siteId: hosted.siteId, printUrl, ...extra }, toast);
 }
 
 /** A refusal while on an order's page keeps the page, with Ship's reason and what was typed. */
-async function refused(hosted: Ship, orderId: string, error: ShipError, typed: OrderView["typed"], historyFrom: OrderView["historyFrom"], labelInputError?: OrderView["labelInputError"]): Promise<BlockResponse> {
+async function refused(hosted: Ship, orderId: string, error: ShipError, typed: OrderView["typed"], historyFrom: OrderView["historyFrom"], labelInputError?: OrderView["labelInputError"], version?: number): Promise<BlockResponse> {
   if (error.code === "RECONNECT") throw error;
   if (error.code === "NOT_FOUND") return problemPage(hosted.siteId, "Order not at Ship", error.message);
   try {
-    return await openOrder(hosted, orderId, { failure: error.message, typed, labelInputError, askBuyAgain: error.code === "CHECK_PITNEY_BOWES", historyFrom });
+    const replacement = error.retryTransactionId && version !== undefined ? { transactionId: error.retryTransactionId, version } : undefined;
+    const failure = error.code === "CHECK_PITNEY_BOWES" && !replacement
+      ? "Open in Ship to check the last label and confirm a replacement there." : error.message;
+    return await openOrder(hosted, orderId, { failure, typed, labelInputError, replacement, historyFrom });
   } catch (again) {
     return problemPage(hosted.siteId, "Ship could not be used", again instanceof ShipError ? again.message : error.message);
   }
@@ -154,6 +199,9 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
       const quote = input.action_id.startsWith("prices:");
       const buy = input.action_id.startsWith("buy:");
       if (!quote && !buy) return { blocks: [] };
+      if (buy && Object.hasOwn(input.values, "buyAgain") && !found.transactionId) {
+        return await refused(hosted, found.orderId, new ShipError("LABEL_ATTEMPT_CHANGED", "This confirmation no longer applies. Check the label again, or open Ship to confirm a replacement there."), typed, historyFrom);
+      }
       let request: LabelRequest;
       try {
         request = labelRequest(found.version, typed, by);
@@ -173,11 +221,23 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
           const prices = await hosted.prices(found.orderId, request);
           return await openOrder(hosted, found.orderId, { prices, typed, historyFrom });
         }
+        if (typed.kind === "sandbox") request.kind = "sandbox";
+        if (found.transactionId) {
+          if (input.values.buyAgain === true) request.buyAgain = found.transactionId;
+          else request.retryTransactionId = found.transactionId;
+        } else if (found.fresh) {
+          request.intent = "buy";
+        }
         const label = await hosted.buy(found.orderId, request);
-        const message = label.practice ? "Practice label made." : `Label bought${label.priceCents === null ? "" : `, ${money(label.priceCents)}${label.test ? " sandbox" : ""}`}. Tracking ${label.tracking}.`;
-        return await openOrder(hosted, found.orderId, { historyFrom }, { type: "success", message });
+        return await openOrder(hosted, found.orderId, { historyFrom }, current => {
+          const revision = Math.max(found.version, current.version);
+          const message = label.version !== revision
+            ? `Label found for ${label.version < revision ? "an earlier" : "a different"} order revision. Check the label history before shipping. Tracking ${label.tracking}.`
+            : label.practice ? "Practice label made." : `Label bought${label.priceCents === null ? "" : `, ${money(label.priceCents)}${label.test ? " sandbox" : ""}`}. Tracking ${label.tracking}.`;
+          return { type: "success", message };
+        });
       } catch (error) {
-        if (error instanceof ShipError) return await refused(hosted, found.orderId, error, typed, historyFrom);
+        if (error instanceof ShipError) return await refused(hosted, found.orderId, error, typed, historyFrom, undefined, found.version);
         throw error;
       }
     }

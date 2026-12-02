@@ -13,13 +13,13 @@ export interface OrderView {
   /** Prices Ship quoted for the typed box and weight, when "See prices" was pressed. */
   prices?: Prices;
   /** What the owner typed, kept across a refusal or a quote. */
-  typed?: { boxId?: string; weightOz?: number; service?: string; kind?: string; buyAgain?: boolean };
+  typed?: { boxId?: string; weightOz?: number; service?: string; kind?: string };
   /** Why the last press was refused, shown as it came from Ship. */
   failure?: string;
   /** A local validation error keeps the editable weight and cannot advance a quote. */
   labelInputError?: { quote: boolean; weight?: string };
-  /** Ship has no record of its last purchase for this order: offer to buy a new label. */
-  askBuyAgain?: boolean;
+  /** Accept a replacement only for the attempt and order version that Ship checked. */
+  replacement?: { transactionId: string; version: number };
   /** The five-minute link that opens the live label's PDF in a new tab. */
   printUrl?: string;
   /** undefined: opened from Shipments; null: opened from the newest Label history page. */
@@ -80,8 +80,9 @@ function deliveryText(delivery: Delivery, withNote = false): string {
 }
 
 function status(order: ShipOrder | ShipOrderRow): string {
-  const labelStatus = "labelStatus" in order ? order.labelStatus : order.label ? "bought" : order.labels.some(label => label.status === "cancelled") ? "cancelled" : null;
+  const labelStatus = "labelStatus" in order ? order.labelStatus : order.label ? order.label.status : order.labels.some(item => item.status === "cancel_pending") ? "cancel_pending" : order.labels.at(-1)?.status === "cancelled" ? "cancelled" : null;
   const delivery = "labelStatus" in order ? order.delivery : order.label?.delivery;
+  if (labelStatus === "cancel_pending") return "Cancellation unconfirmed";
   if (labelStatus === "bought" && delivery) return deliveryText(delivery);
   if (labelStatus === "bought") return "Label bought";
   if (order.addressProblem && order.status === "processing") return "Fix address";
@@ -95,7 +96,7 @@ function status(order: ShipOrder | ShipOrderRow): string {
  * travels in the text until EmDash lets a table badge pick a colour.
  */
 function dotted(text: string): string {
-  const dot = /^Needs label/.test(text) ? "🟡" : /^(Fix address|Delivery problem|Label cancelled|Cancelled)/.test(text) ? "🔴"
+  const dot = /^Needs label/.test(text) ? "🟡" : /^(Fix address|Delivery problem|Label cancelled|Cancelled|Cancellation unconfirmed)/.test(text) ? "🔴"
     : /^Delivered/.test(text) ? "🟢" : /^(Label bought|Bought|In transit|Out for delivery)/.test(text) ? "🔵" : "⚪";
   return `${dot} ${text}`;
 }
@@ -188,8 +189,8 @@ export function pageStart(value: unknown): number {
   return typeof cursor === "string" && /^\d{1,4}$/.test(cursor) ? Number(cursor) : 0;
 }
 
-/** Waiting for a label: paid, still Processing, no live label and an address USPS takes. */
-const toShip = (order: ShipOrderRow) => order.status === "processing" && order.labelStatus !== "bought" && !order.addressProblem;
+/** Waiting for a label: paid, still Processing, no live or unconfirmed-cancel label and an address USPS takes. */
+const toShip = (order: ShipOrderRow) => order.status === "processing" && order.labelStatus !== "bought" && order.labelStatus !== "cancel_pending" && !order.addressProblem;
 
 /**
  * The orders Ship has, laid out like Shopify's and WooCommerce's order lists: counts first, then one
@@ -209,7 +210,7 @@ export function listPage(siteId: string, orders: ShipOrderRow[], settings: ShipS
   if (orders.length) {
     blocks.push({ type: "stats", items: [
       { label: "To ship", value: orders.filter(toShip).length },
-      { label: "Fix address", value: orders.filter(order => order.status === "processing" && order.labelStatus !== "bought" && order.addressProblem).length },
+      { label: "Fix address", value: orders.filter(order => order.status === "processing" && order.labelStatus !== "bought" && order.labelStatus !== "cancel_pending" && order.addressProblem).length },
       { label: "On the way", value: orders.filter(order => order.labelStatus === "bought" && order.delivery?.state !== "delivered").length },
     ] });
   }
@@ -234,6 +235,7 @@ export function listPage(siteId: string, orders: ShipOrderRow[], settings: ShipS
 
 /** A label's status in the Labels table: its delivery, or Bought, or Cancelled with the refund. */
 function labelStatus(label: Label): string {
+  if (label.status === "cancel_pending") return "Cancellation unconfirmed";
   if (label.status === "cancelled") return label.refund && !label.test ? `Cancelled, refund ${label.refund.toLowerCase()}` : "Cancelled";
   return label.delivery ? deliveryText(label.delivery) : label.practice ? "Practice" : "Bought";
 }
@@ -273,8 +275,8 @@ function labelForm(view: OrderView): Block[] {
   const practiceOnly = order.test && !settings.testSandbox;
   const practice = practiceOnly || (order.test && typed.kind === "practice");
   // A local refusal ends replacement confirmation. A corrected sandbox or live package needs new prices.
-  const buyAgain = !view.labelInputError && (view.askBuyAgain === true || typed.buyAgain === true);
-  const quoted = !view.labelInputError?.quote && (prices !== undefined || practice || buyAgain);
+  const buyAgain = !view.labelInputError && !practice && view.replacement?.version === order.version ? view.replacement.transactionId : undefined;
+  const quoted = !view.labelInputError?.quote && (prices !== undefined || practice || buyAgain !== undefined);
   const form: FormField[] = [
     { type: "select", action_id: "boxId", label: "Box", options: settings.boxes.map(boxOption), initial_value: box.boxId },
     // A text field: the browser's number field rejects most tenths of an ounce as "not a valid value".
@@ -286,17 +288,17 @@ function labelForm(view: OrderView): Block[] {
       options: (Object.keys(SERVICES) as ServiceCode[]).map(code => ({ value: code, label: prices === undefined ? SERVICES[code]
         : `${SERVICES[code]} · ${prices[code] == null ? "not available for this package" : money(prices[code]!)}` })) });
   }
-  if (order.test) {
+  if (order.test && !buyAgain) {
     form.push({ type: "select", action_id: "kind", label: "Label kind", initial_value: practiceOnly || typed.kind === "practice" ? "practice" : "sandbox",
       options: [...(practiceOnly ? [] : [{ label: "Pitney Bowes sandbox (no charge)", value: "sandbox" }]),
         { label: "Practice label (no postage)", value: "practice" }] });
   }
-  if (quoted && buyAgain) form.push({ type: "toggle", action_id: "buyAgain", label: "Buy a new label", description: "Pitney Bowes has no record of the last one Ship bought for this order.", initial_value: typed.buyAgain === true });
+  if (quoted && buyAgain) form.push({ type: "toggle", action_id: "buyAgain", label: "Buy a new label", description: "Pitney Bowes has no record of the last one Ship bought for this order.", initial_value: false });
   const action = (id: string) => orderAction(id, view.historyFrom);
   const blocks: Block[] = [
     ...(view.labelInputError && view.failure ? [banner("error", "Check label details", view.failure)] : []),
     { type: "form", block_id: `label-${order.orderId}-${quoted ? "buy" : "prices"}`, fields: form,
-    submit: quoted ? { label: practice ? "Make practice label" : "Buy label", action_id: action(`buy:${id}`) } : { label: "See prices", action_id: action(`prices:${id}`) } }];
+    submit: quoted ? { label: practice ? "Make practice label" : "Buy label", action_id: action(`buy:${id}:${buyAgain ?? "fresh"}`) } : { label: "See prices", action_id: action(`prices:${id}`) } }];
   if (prices !== undefined) blocks.push(context("Prices are for the box and weight above. Changed them? Press See prices again."));
   else if (quoted && practice && !practiceOnly) blocks.push(context("A practice label is free and asks Pitney Bowes nothing, so there are no prices to see. Want a sandbox label instead? Press See prices."));
   else if (quoted && buyAgain) blocks.push(context("Pitney Bowes has no record of the last label Ship bought for this order. Tick Buy a new label and press Buy label to buy one, with the service you chose."));
@@ -311,18 +313,21 @@ function labelForm(view: OrderView): Block[] {
 export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
   const { order, settings, siteId } = view;
   const pages = shipPages(siteId), label = order.label;
+  const pendingCancels = order.labels.filter(item => item.status === "cancel_pending");
   const quantity = order.lines.reduce((sum, line) => sum + line.quantity, 0);
   const missing = order.lines.filter(line => line.weightOz === null).length;
-  const next = label ? status(order) : order.status === "completed" ? "Completed in Commerce" : order.addressProblem ? "Fix address" : "ready to ship · No label yet";
+  const next = label || pendingCancels.length > 0 ? status(order) : order.status === "completed" ? "Completed in Commerce" : order.addressProblem ? "Fix address" : "ready to ship · No label yet";
   const back = view.historyFrom === undefined
     ? { type: "button" as const, label: "Back to Shipments", action_id: "list" }
     : { type: "button" as const, label: "Back to Label history", action_id: "history", value: { cursor: view.historyFrom } };
   const blocks: Block[] = [header("Shipments"), { type: "actions", elements: [back] },
-    header(`Order ${orderName(order)}`), context(`${count(quantity)}${label || order.status === "completed" || order.addressProblem ? " · " : " "}${next}`)];
+    header(`Order ${orderName(order)}`), context(`${count(quantity)}${label || pendingCancels.length > 0 || order.status === "completed" || order.addressProblem ? " · " : " "}${next}`)];
   if (order.test) blocks.push(banner("alert", "TEST order", "Nothing ships and nothing is charged. A TEST order gets a free Pitney Bowes sandbox label, or a practice label, never live postage."));
   const canEnterLabel = !label && order.status === "processing" && !order.addressProblem && settings.shipFrom
     && settings.boxes.length > 0 && (order.test || settings.postageConnected);
-  if (view.failure && !(view.labelInputError && canEnterLabel)) blocks.push(banner("error", label ? "Not done" : "No label bought", view.failure));
+  const failure = view.replacement && view.replacement.version !== order.version
+    ? "The order changed in Commerce. Check the updated details before buying a label." : view.failure;
+  if (failure && !(view.labelInputError && canEnterLabel)) blocks.push(banner("error", label ? "Not done" : "No label bought", failure));
   if (order.addressProblem && !label) {
     blocks.push(banner("error", "This address cannot take a label yet", `${order.addressProblem} Correct it on the order in Commerce; Commerce sends Ship the corrected address.`));
   }
@@ -335,7 +340,20 @@ export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
       : [header("Package"), section(count(quantity)), section(missing === order.lines.length ? "No item weights in Commerce" : `Items weigh ${weight(order.itemsWeightOz)}`),
         section(missing ? `${missing === 1 ? "1 item has" : `${missing} items have`} no weight: weigh the package` : "Plus the box, added when you buy")],
   ] }, { type: "divider" });
-  if (label) {
+  const pendingCancelBlocks = (pending: Label): Block[] => [
+    banner("alert", "Cancellation unconfirmed",
+      "Ship asked Pitney Bowes to cancel this label but did not get a confirmed answer, so Ship does not know yet whether it is cancelled. The tracking number is held back from Commerce until this is resolved. Do not mail with this label."),
+    { type: "section", text: `Label bought ${when(pending.createdAt)} · ${price(pending)}` },
+    { type: "actions", elements: [{ type: "button", label: "Check cancellation", action_id: orderAction(`cancel:${encodeURIComponent(order.orderId)}`, view.historyFrom), value: pending.labelId, style: "primary",
+      confirm: { title: "Check this cancellation?", text: "Ship asks Pitney Bowes to cancel the label again. If Pitney Bowes confirms, or says it is already cancelled, the label is cancelled. If Pitney Bowes shows the label is still a live shipment, it is valid again and Commerce gets its tracking number. Otherwise the cancellation stays unconfirmed and the tracking number stays held back. The order stays as it is in Commerce either way.", confirm: "Check cancellation", deny: "Not yet" } }] },
+    context("Until the cancellation is confirmed one way or the other, Ship makes no replacement label for this order."),
+  ];
+  if (label?.status === "cancel_pending") {
+    // A cancel Pitney Bowes never confirmed (ship#119): the label may already be voided, so
+    // there is nothing to print and no replacement yet — only checking the cancellation,
+    // which asks Pitney Bowes again through the same cancel action.
+    blocks.push(...pendingCancelBlocks(label));
+  } else if (label) {
     // Print label is the one main button, beside the line saying what was bought, as Complete order sits on Commerce's page.
     const bought: Block = { type: "section", text: `Label bought ${when(label.createdAt)} · ${price(label)}`, ...(view.printUrl ? { accessory: link("Print label", view.printUrl, "primary") } : {}) };
     const actions: Block & { type: "actions" } = { type: "actions", elements: [] };
@@ -349,6 +367,16 @@ export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
         : "Ship could not make a print link just now. Open the order again, or print from Ship's own page."));
   } else if (order.status === "completed") {
     blocks.push(section("This order is Completed in Commerce, so Ship makes no label for it. Move it back to Processing in Commerce's Orders page first."));
+  }
+  // Keep Check cancellation reachable even when Commerce completed an order without tracking while an
+  // unpolled label is still cancel_pending (where order.label is null) or another label is pending,
+  // capped so primary + extra Check cancellation controls never exceed ROWS_SHOWN (50).
+  const extraPending = pendingCancels.filter(pending => pending.labelId !== label?.labelId);
+  const extraLimit = Math.max(0, ROWS_SHOWN - (label?.status === "cancel_pending" ? 1 : 0));
+  for (const pending of extraPending.slice(0, extraLimit)) blocks.push(...pendingCancelBlocks(pending));
+  const hiddenPending = extraPending.length - extraLimit;
+  if (hiddenPending > 0) {
+    blocks.push(context(`Plus ${hiddenPending} more ${hiddenPending === 1 ? "unconfirmed cancellation" : "unconfirmed cancellations"}. Open in Ship lists every unconfirmed cancellation.`));
   }
   blocks.push({ type: "table", page_action_id: "items", columns: [
     { key: "item", label: "Item" }, ...(order.lines.some(line => line.options) ? [{ key: "options", label: "Options" }] : []),
