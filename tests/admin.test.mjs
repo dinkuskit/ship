@@ -659,6 +659,20 @@ test("a manually completed order with order.label = null still shows Check cance
   assert.ok(check, "completed order with unpolled cancel_pending label retains Check cancellation");
   assert.equal(check.action_id, "cancel:order%3Aabc");
   assert.equal(check.value, "label_1");
+
+  // Cap extra pending-label control blocks at 50 (matching the table display cap) so large legacy orders stay under EmDash's 2,000-part limit.
+  const manyPending = Array.from({ length: 60 }, (_, i) => label({ labelId: `label_p_${i}`, status: "cancel_pending" }));
+  const hMany = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => Response.json({
+      order: order({ status: "completed", label: null, labels: manyPending }),
+      settings,
+    }),
+  } });
+  const manyPage = await hMany.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  const manyChecks = manyPage.blocks.flatMap(block => block.type === "actions" ? block.elements : []).filter(el => el.label === "Check cancellation");
+  assert.equal(manyChecks.length, 50);
+  assert.ok(manyPage.blocks.length < 300);
+  assert.match(text(manyPage), /Plus 10 more unconfirmed cancellations/);
 });
 
 test("when print-link rejects with HTTP 503 CANCEL_UNCERTAIN during order open, the page refreshes to Cancellation unconfirmed with Check cancellation", async () => {

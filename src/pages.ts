@@ -367,10 +367,11 @@ export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
     blocks.push(section("This order is Completed in Commerce, so Ship makes no label for it. Move it back to Processing in Commerce's Orders page first."));
   }
   // Keep Check cancellation reachable even when Commerce completed an order without tracking while an
-  // unpolled label is still cancel_pending (where order.label is null) or another label is pending.
-  for (const pending of pendingCancels) {
-    if (pending.labelId !== label?.labelId) blocks.push(...pendingCancelBlocks(pending));
-  }
+  // unpolled label is still cancel_pending (where order.label is null) or another label is pending,
+  // capped at ROWS_SHOWN so large legacy orders stay well below EmDash's 2,000-part block limit.
+  const extraPending = pendingCancels.filter(pending => pending.labelId !== label?.labelId);
+  for (const pending of extraPending.slice(0, ROWS_SHOWN)) blocks.push(...pendingCancelBlocks(pending));
+  blocks.push(...more(extraPending.length, "unconfirmed cancellation", "unconfirmed cancellations"));
   blocks.push({ type: "table", page_action_id: "items", columns: [
     { key: "item", label: "Item" }, ...(order.lines.some(line => line.options) ? [{ key: "options", label: "Options" }] : []),
     { key: "quantity", label: "Qty" }, { key: "each", label: "Weight each" }, { key: "total", label: "Weight" },
