@@ -333,7 +333,8 @@ function readCancelStatus(record: Record<string, unknown>, httpStatus?: number):
   return sawCancelled ? "cancelled" : "none";
 }
 
-function validateErrorRecord(record: Record<string, unknown>, httpStatus?: number): boolean {
+function validateErrorRecord(record: Record<string, unknown>, httpStatus?: number, nested = false): boolean {
+  if (nested && "errors" in record && record.errors !== undefined) return false;
   for (const field of KNOWN_ERROR_FIELDS) {
     const value = record[field];
     if (value !== undefined && value !== null && typeof value !== "string") return false;
@@ -365,7 +366,7 @@ function pitneyErrors(body: unknown, httpStatus?: number): { records: Record<str
         parsed.push({ message: error });
       } else if (typeof error === "object" && error !== null && !Array.isArray(error)) {
         const record = error as Record<string, unknown>;
-        if (!validateErrorRecord(record, httpStatus)) return null;
+        if (!validateErrorRecord(record, httpStatus, true)) return null;
         if (readCancelStatus(record, httpStatus) === "cancelled") sawCancelledStatus = true;
         parsed.push(record);
       } else {
@@ -374,7 +375,7 @@ function pitneyErrors(body: unknown, httpStatus?: number): { records: Record<str
     }
   }
   if (hasAnyRootErrorField(root)) {
-    if (!validateErrorRecord(root, httpStatus)) return null;
+    if (!validateErrorRecord(root, httpStatus, false)) return null;
     parsed.push(root);
   }
   return { records: parsed, sawCancelledStatus };
@@ -458,15 +459,16 @@ function confirmedRefundStatus(body: unknown): string {
   if (typeof body === "object" && body !== null && !Array.isArray(body)) {
     const root = body as Record<string, unknown>;
     if (root.refundStatus === "APPROVED" || root.refundStatus === "INITIATED") return root.refundStatus;
-    if (Array.isArray(root.errors)) {
-      for (const entry of root.errors as unknown[]) {
-        if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
-          const rs = (entry as Record<string, unknown>).refundStatus;
-          if (rs === "APPROVED" || rs === "INITIATED") return rs;
-        }
-      }
+    const entries = Array.isArray(root.errors)
+      ? (root.errors as unknown[]).filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null && !Array.isArray(e))
+      : [];
+    for (const entry of entries) {
+      if (entry.refundStatus === "APPROVED" || entry.refundStatus === "INITIATED") return entry.refundStatus;
     }
     if (root.status === "APPROVED" || root.status === "INITIATED") return root.status;
+    for (const entry of entries) {
+      if (entry.status === "APPROVED" || entry.status === "INITIATED") return entry.status;
+    }
   }
   return "INITIATED";
 }
@@ -525,9 +527,11 @@ export async function voidLabel(config: PbConfig, shipmentId: string): Promise<s
   const topStatusValid = typeof status === "string" && CANCELLED_STATUSES.has(status);
   const rootCancelStatus = answer && typeof answer === "object" && !Array.isArray(answer) ? readCancelStatus(answer) : "conflict";
   const hasErrors = hasErrorPayload(answer);
-  const agreeingCancelledPayload = hasErrors && alreadyCancelled(answer, response.status, true) && !labelStillValid(answer, response.status);
-  if (response.ok && topStatusValid && rootCancelStatus === "cancelled" && (!hasErrors || agreeingCancelledPayload)) {
-    return confirmedRefundStatus(answer);
+  if (response.ok && rootCancelStatus !== "conflict") {
+    if (topStatusValid && !hasErrors) return confirmedRefundStatus(answer);
+    if (hasErrors && alreadyCancelled(answer, response.status, topStatusValid) && !labelStillValid(answer, response.status)) {
+      return confirmedRefundStatus(answer);
+    }
   }
   console.error("ship pitney cancel unconfirmed", JSON.stringify({ status: response.status }));
   throw new PitneyError("unknown", "Pitney Bowes did not confirm the cancel, so Ship does not know yet whether this label is cancelled.");

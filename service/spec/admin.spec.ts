@@ -636,9 +636,20 @@ test("cancelling and repurchasing with the same tracking delivers the real repla
   expect(events).toHaveLength(1);
   expect(events[0]).toMatchObject({ orderId: "order:abc", version: 1, tracking: "SANDBOX-TRACKING-A" });
 
-  // While second is cancel_pending, re-recording its tracking at v1 OR v2 stays withheld.
+  // While second (reusing cancelled first's tracking!) is cancel_pending, a v2 recordLabel stays held back AND unretired,
+  // so if 1070001 restores second to bought, the v2 event is NOT lost!
   pbCancel = () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 });
   expect((await call("POST", `/v1/admin/labels/${second.json.label.labelId}/cancel`)).status).toBe(503);
+  const v2ReusedPending = await shipStore().recordLabel({ orderId: "order:abc", version: 2, carrier: "USPS", tracking: "SANDBOX-TRACKING-A" });
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
+  pbCancel = () => Response.json({ errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }, { status: 400 });
+  expect((await call("POST", `/v1/admin/labels/${second.json.label.labelId}/cancel`)).status).toBe(422);
+  const restoredReused = (await call("GET", "/v1/labels", { scope: "ship:orders" })).json;
+  expect(restoredReused.some((e: { eventId: string }) => e.eventId === v2ReusedPending.eventId)).toBe(true);
+  // Acknowledge restored events so subsequent tests in this block see a clean queue.
+  for (const ev of restoredReused) {
+    expect((await call("POST", "/v1/labels/ack", { scope: "ship:orders", body: { eventId: ev.eventId } })).status).toBe(200);
+  }
   // R12-2: a v2 recordLabel arriving while v1 is ONLY cancel_pending (never cancelled) stays unretired,
   // is held back while cancel_pending, and IS delivered once 1070001 restores v1 to bought.
   await sendOrder({ orderId: "order:pending-rec", number: 1024, version: 1 });
@@ -736,6 +747,8 @@ test("legacy NULL-id label events fail closed on cancel_pending or cancelled tra
       VALUES ('label_v1_only_cancelled', 'order:v2replay', 1, 1, 'PM', ?, 28, 'USPS', 'VOIDED-REPLAY', x'', 'cancelled', 'staff@example.test', '2026-10-19T22:00:00.000Z', '2026-10-19T22:01:00.000Z', 935, 'SHIP-V1R')`, box);
     sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_null_v2_replay', 'order:v2replay', 2, 'USPS', 'VOIDED-REPLAY', '2026-10-19T22:02:00.000Z')");
     sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_null_v1_postcancel', 'order:v2replay', 1, 'USPS', 'VOIDED-REPLAY', '2026-10-19T22:02:00.000Z')");
+    // R13-4: Unicode NBSP whitespace ("USPS\u00A0") on a legacy NULL-ID event must still match cancelled "USPS" and stay suppressed!
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_null_nbsp', 'order:v2replay', 1, 'USPS\u00A0', 'VOIDED-REPLAY', '2026-10-19T22:02:00.000Z')");
     sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, retired) VALUES ('lbl_retired_unacked', 'order:def', 1, 'USPS', 'RETIRED-UNACKED', ?, 1)", t1);
   });
   const withLegacyV2 = (await call("GET", "/v1/labels", { scope: "ship:orders" })).json;
@@ -743,31 +756,43 @@ test("legacy NULL-id label events fail closed on cancel_pending or cancelled tra
   expect(withLegacyV2.some((e: { eventId: string }) => e.eventId === "lbl_v2_leg_dup")).toBe(false);
   expect(withLegacyV2.some((e: { eventId: string }) => e.eventId === "lbl_null_v2_replay")).toBe(false);
   expect(withLegacyV2.some((e: { eventId: string }) => e.eventId === "lbl_null_v1_postcancel")).toBe(false);
+  expect(withLegacyV2.some((e: { eventId: string }) => e.eventId === "lbl_null_nbsp")).toBe(false);
   expect(withLegacyV2.some((e: { eventId: string }) => e.eventId === "lbl_retired_unacked")).toBe(false);
   await runInDurableObject(shipStore(), async (_, state) => {
     const suppressed = state.storage.sql.exec<{ event_id: string; polled_at: string | null }>(
-      "SELECT event_id, polled_at FROM label_events WHERE event_id IN ('lbl_retired_unacked', 'lbl_v2_leg_dup', 'lbl_null_v2_replay', 'lbl_null_v1_postcancel') ORDER BY event_id").toArray();
+      "SELECT event_id, polled_at FROM label_events WHERE event_id IN ('lbl_retired_unacked', 'lbl_v2_leg_dup', 'lbl_null_v2_replay', 'lbl_null_v1_postcancel', 'lbl_null_nbsp') ORDER BY event_id").toArray();
     expect(suppressed.every(r => r.polled_at === null)).toBe(true);
   });
 
-  // R12-5: same-ms unbound replacement (b.created_at = c.cancelled_at) with an earlier acked unpolled replay in that same ms STILL delivers B's genuine event!
+  // R12-5 & R13-2: same-ms unbound replacement (b.created_at = c.cancelled_at) with an earlier polled+acked replay
+  // at c.cancelled_at STILL delivers B's genuine event; conversely, a pre-upgrade ACK of B (acked_at > c.cancelled_at,
+  // polled_at = NULL) suppresses later duplicates of B!
   await sendOrder({ orderId: "order:samems", number: 1025, version: 1 });
+  await sendOrder({ orderId: "order:preupg-ack", number: 1029, version: 1 });
   await runInDurableObject(shipStore(), async (_, state) => {
     const sql = state.storage.sql;
     sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at, price_cents, shipment_id)
       VALUES ('label_sm_a', 'order:samems', 1, 1, 'PM', ?, 28, 'USPS', 'SAME-MS-TRK', x'', 'cancelled', 'staff@example.test', '2026-10-19T22:00:00.000Z', '2026-10-19T22:01:00.000Z', 935, 'SHIP-SM-1')`, box);
-    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at) VALUES ('lbl_sm_old_acked', 'order:samems', 1, 'USPS', 'SAME-MS-TRK', '2026-10-19T22:01:00.000Z', '2026-10-19T22:01:00.000Z')");
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, polled_at, acked_at) VALUES ('lbl_sm_old_acked', 'order:samems', 1, 'USPS', 'SAME-MS-TRK', '2026-10-19T22:01:00.000Z', '2026-10-19T22:01:00.000Z', '2026-10-19T22:01:00.000Z')");
     sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
       VALUES ('label_sm_b', 'order:samems', 1, 1, 'PM', ?, 28, 'USPS', 'SAME-MS-TRK', x'', 'bought', 'staff@example.test', '2026-10-19T22:01:00.000Z', 935, 'SHIP-SM-2')`, box);
     sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_sm_b_real', 'order:samems', 1, 'USPS', 'SAME-MS-TRK', '2026-10-19T22:01:00.001Z')");
+
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at, price_cents, shipment_id)
+      VALUES ('label_pa_a', 'order:preupg-ack', 1, 1, 'PM', ?, 28, 'USPS', 'PREUPG-ACK-TRK', x'', 'cancelled', 'staff@example.test', '2026-10-19T22:00:00.000Z', '2026-10-19T22:01:00.000Z', 935, 'SHIP-PA-1')`, box);
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_pa_b', 'order:preupg-ack', 1, 1, 'PM', ?, 28, 'USPS', 'PREUPG-ACK-TRK', x'', 'bought', 'staff@example.test', '2026-10-19T22:02:00.000Z', 935, 'SHIP-PA-2')`, box);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at) VALUES ('lbl_pa_b_acked', 'order:preupg-ack', 1, 'USPS', 'PREUPG-ACK-TRK', '2026-10-19T22:02:00.000Z', '2026-10-19T22:03:00.000Z')");
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_pa_b_dup', 'order:preupg-ack', 1, 'USPS', 'PREUPG-ACK-TRK', '2026-10-19T22:04:00.000Z')");
   });
   const withSameMs = (await call("GET", "/v1/labels", { scope: "ship:orders" })).json;
   expect(withSameMs.some((e: { eventId: string }) => e.eventId === "lbl_sm_b_real")).toBe(true);
+  expect(withSameMs.some((e: { eventId: string }) => e.eventId === "lbl_pa_b_dup")).toBe(false);
 
   // Retrying GET /v1/labels before ACK preserves polled_at on all delivered events and issues 0 UPDATEs.
   const firstPolled = await runInDurableObject(shipStore(), async (_, state) =>
     state.storage.sql.exec<{ event_id: string; polled_at: string | null }>(
-      "SELECT event_id, polled_at FROM label_events WHERE acked_at IS NULL AND retired = 0 AND event_id NOT IN ('lbl_v2_leg_dup', 'lbl_null_v2_replay', 'lbl_null_v1_postcancel') ORDER BY seq").toArray());
+      "SELECT event_id, polled_at FROM label_events WHERE acked_at IS NULL AND retired = 0 AND event_id NOT IN ('lbl_v2_leg_dup', 'lbl_null_v2_replay', 'lbl_null_v1_postcancel', 'lbl_null_nbsp', 'lbl_pa_b_dup') ORDER BY seq").toArray());
   expect(firstPolled.every(r => typeof r.polled_at === "string")).toBe(true);
   let retryUpdates = 0;
   await runInDurableObject(shipStore(), async (instance, state) => {
@@ -847,21 +872,35 @@ test("a completed order enforces completed.at (with or without tracking), fails 
   const postPollRow = (await call("GET", "/v1/admin/orders")).json.orders.find((r: { orderId: string }) => r.orderId === "order:post-poll");
   expect(postPollRow).toMatchObject({ status: "completed", labelStatus: null });
 
-  // Case 3 (R7 already-bound legacy retired row): cancelled A has label_id bound with acked_at = cancelled_at, polled_at = NULL, retired = 0 -> NOT mistaken for Commerce ACK; selects live B observed before completed.at!
+  // Case 3 (R13-5): explicit retired = 1 (unpolled cancel) selects live B, whereas a pre-upgrade
+  // acked_at = cancelled_at with retired = 0 (indistinguishable from same-ms Commerce ACK) fails closed (null) when B is also observed!
   await sendOrder({
     orderId: "order:leg-retire", number: 1012, version: 2, status: "completed",
     completed: { at: "2026-10-19T23:00:00.000Z", carrier: "USPS", tracking: "TRACK-LEG-REUSE" },
+  });
+  await sendOrder({
+    orderId: "order:same-ms-ack", number: 1030, version: 2, status: "completed",
+    completed: { at: "2026-10-19T23:00:00.000Z", carrier: "USPS", tracking: "TRACK-SAME-MS-ACK" },
   });
   await runInDurableObject(shipStore(), async (_, state) => {
     const sql = state.storage.sql;
     sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at, price_cents, shipment_id)
       VALUES ('label_leg_retired', 'order:leg-retire', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-LEG-REUSE', x'', 'cancelled', 'staff@example.test', '2026-10-19T22:00:00.000Z', '2026-10-19T22:01:00.000Z', 935, 'SHIP-LR-1')`, box);
-    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at, label_id, retired) VALUES ('lbl_lr_1', 'order:leg-retire', 1, 'USPS', 'TRACK-LEG-REUSE', '2026-10-19T22:00:00.000Z', '2026-10-19T22:01:00.000Z', 'label_leg_retired', 0)");
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at, label_id, retired) VALUES ('lbl_lr_1', 'order:leg-retire', 1, 'USPS', 'TRACK-LEG-REUSE', '2026-10-19T22:00:00.000Z', '2026-10-19T22:01:00.000Z', 'label_leg_retired', 1)");
     sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
       VALUES ('label_leg_live_b', 'order:leg-retire', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-LEG-REUSE', x'', 'bought', 'staff@example.test', '2026-10-19T22:55:00.000Z', 935, 'SHIP-LR-2')`, box);
     sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at, label_id) VALUES ('lbl_lr_2', 'order:leg-retire', 1, 'USPS', 'TRACK-LEG-REUSE', '2026-10-19T22:55:00.000Z', '2026-10-19T22:59:55.000Z', 'label_leg_live_b')");
+
+    // Pre-upgrade ambiguous ACK at cancelled_at (retired = 0, polled_at = NULL) + polled replacement B -> fail closed (null)!
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at, price_cents, shipment_id)
+      VALUES ('label_sma_a', 'order:same-ms-ack', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-SAME-MS-ACK', x'', 'cancelled', 'staff@example.test', '2026-10-19T22:00:00.000Z', '2026-10-19T22:01:00.000Z', 935, 'SHIP-SMA-1')`, box);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at, retired) VALUES ('lbl_sma_1', 'order:same-ms-ack', 1, 'USPS', 'TRACK-SAME-MS-ACK', '2026-10-19T22:00:00.000Z', '2026-10-19T22:01:00.000Z', 0)");
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_sma_b', 'order:same-ms-ack', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-SAME-MS-ACK', x'', 'bought', 'staff@example.test', '2026-10-19T22:55:00.000Z', 935, 'SHIP-SMA-2')`, box);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, polled_at, label_id) VALUES ('lbl_sma_2', 'order:same-ms-ack', 1, 'USPS', 'TRACK-SAME-MS-ACK', '2026-10-19T22:55:00.000Z', '2026-10-19T22:59:55.000Z', 'label_sma_b')");
   });
   expect((await call("GET", "/v1/admin/orders/order%3Aleg-retire")).json.order.label).toMatchObject({ labelId: "label_leg_live_b", status: "bought" });
+  expect((await call("GET", "/v1/admin/orders/order%3Asame-ms-ack")).json.order.label).toBeNull();
 
   // Case 4 (R9-2 legacy NULL-id polled A + bound polled B): pre-upgrade label A polled after upgrade, cancelled, same-tracking B polled before completion -> both observed -> fail closed (null)!
   await sendOrder({
