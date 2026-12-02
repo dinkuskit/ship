@@ -199,7 +199,26 @@ export function addPurchaseColumns(sql: SqlStorage): void {
 /** Complete ECMA-262 WhiteSpace + LineTerminator set so SQLite TRIM matches JS String.prototype.trim(). */
 const JS_WHITESPACE = " \t\n\v\f\r\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF";
 const SQL_JS_WS = `'${JS_WHITESPACE}'`;
-const MAX_POLL_ORDER_CACHE = 8;
+const MAX_POLL_ORDER_CACHE = 64;
+const MAX_LAZY_RETIRE_PER_POLL = LABELS_PER_LIST;
+
+interface LabelMeta {
+  labelId: string;
+  version: number;
+  carrier: string;
+  tracking: string;
+  status: Label["status"];
+  createdAt: string;
+  cancelledAt: string | null;
+}
+
+const overlapsCancelledWindow = (
+  createdAt: string,
+  cancelled: readonly Pick<LabelMeta, "createdAt" | "cancelledAt">[],
+): boolean => cancelled.some(c =>
+  !isEarlierTimestamp(createdAt, c.createdAt)
+  && (c.cancelledAt === null || !isEarlierTimestamp(c.cancelledAt, createdAt)),
+);
 
 const normalizeCarrier = (carrier: string): string => carrier.trim().toUpperCase();
 
@@ -270,7 +289,10 @@ export class StoreShipping extends DurableObject<Env> {
     this.sql.exec("CREATE INDEX IF NOT EXISTS label_events_order_id ON label_events (order_id)");
     this.sql.exec(`CREATE INDEX IF NOT EXISTS label_events_unbound_acked ON label_events
       (order_id, version, UPPER(TRIM(carrier, ${SQL_JS_WS})), TRIM(tracking, ${SQL_JS_WS}), created_at)
-      WHERE acked_at IS NOT NULL AND (retired = 0 OR polled_at IS NOT NULL) AND (label_id IS NULL OR substr(label_id, 1, 7) = 'record_')`);
+      WHERE acked_at IS NOT NULL AND (label_id IS NULL OR substr(label_id, 1, 7) = 'record_')`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS label_events_null_pending ON label_events
+      (order_id, version, UPPER(TRIM(carrier, ${SQL_JS_WS})), TRIM(tracking, ${SQL_JS_WS}), created_at)
+      WHERE retired = 0 AND acked_at IS NULL AND label_id IS NULL`);
     this.sql.exec("CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS boxes (
       box_id TEXT PRIMARY KEY, name TEXT NOT NULL, length_in REAL NOT NULL, width_in REAL NOT NULL,
@@ -309,19 +331,17 @@ export class StoreShipping extends DurableObject<Env> {
    *    unbound `bought` label. Never clears acked_at or overwrites already-acked rows.
    */
   private backfillLegacyLabelEvents(): void {
-    if (this.meta("legacy_events_backfill_v") === "4") return;
+    if (this.meta("legacy_events_backfill_v") === "5") return;
     if (this.sql.exec<{ n: number }>("SELECT 1 AS n FROM label_events LIMIT 1").toArray().length === 0) return;
     const iso = isolation(this.env);
     if (iso) {
       const expected = JSON.stringify({ recipient: iso.recipient, generation: iso.generation, site: iso.site });
       if (this.meta("isolation_tuple") !== expected) return;
     }
+    // Only visit orders that actually have at least one unacknowledged event (via label_events_waiting),
+    // so fully-acknowledged historical orders incur zero per-order queries on upgrade startup.
     const candidateOrders = this.sql.exec<{ order_id: string }>(
-      `SELECT DISTINCT order_id FROM (
-        SELECT order_id FROM label_events WHERE retired = 0 AND acked_at IS NULL AND label_id IS NULL
-        UNION
-        SELECT order_id FROM labels WHERE status = 'bought'
-      )`).toArray();
+      "SELECT DISTINCT order_id FROM label_events WHERE acked_at IS NULL").toArray();
     let skippedUnadmitted = false;
     for (const { order_id } of candidateOrders) {
       if (iso) {
@@ -357,7 +377,7 @@ export class StoreShipping extends DurableObject<Env> {
         }
       }
     }
-    if (!skippedUnadmitted) this.setMeta("legacy_events_backfill_v", "4");
+    if (!skippedUnadmitted) this.setMeta("legacy_events_backfill_v", "5");
   }
 
   private orderLabelEvents(orderId: string) {
@@ -384,7 +404,7 @@ export class StoreShipping extends DurableObject<Env> {
     const hasCancelPendingByTrack = new Set<string>();
     const hasCancelPendingByVerKey = new Set<string>();
     const hasNullCancelByTrack = new Set<string>();
-    const maxCancelledAtByTrack = new Map<string, string>();
+    const cancelledByTrack = new Map<string, Label[]>();
     const labelsByVerKey = new Map<string, Label[]>();
     const nullEventsByVerKey = new Map<string, typeof events>();
     const synthEventsByVerKey = new Map<string, typeof events>();
@@ -392,7 +412,7 @@ export class StoreShipping extends DurableObject<Env> {
     for (const ev of events) {
       if (ev.label_id !== null && labelIds.has(ev.label_id)) {
         boundIds.add(ev.label_id);
-        if (ev.acked_at !== null && (ev.retired === 0 || ev.polled_at !== null)) {
+        if (ev.acked_at !== null) {
           boundAckedIds.add(ev.label_id);
         }
       } else {
@@ -417,14 +437,10 @@ export class StoreShipping extends DurableObject<Env> {
       verList.push(label);
       if (label.status === "cancelled") {
         hasCancelledByTrack.add(trackKey);
-        if (label.cancelledAt === null) {
-          hasNullCancelByTrack.add(trackKey);
-        } else {
-          const prev = maxCancelledAtByTrack.get(trackKey);
-          if (!prev || isEarlierTimestamp(prev, label.cancelledAt)) {
-            maxCancelledAtByTrack.set(trackKey, label.cancelledAt);
-          }
-        }
+        if (label.cancelledAt === null) hasNullCancelByTrack.add(trackKey);
+        let cList = cancelledByTrack.get(trackKey);
+        if (!cList) { cList = []; cancelledByTrack.set(trackKey, cList); }
+        cList.push(label);
       } else if (label.status === "cancel_pending") {
         hasCancelPendingByTrack.add(trackKey);
         hasCancelPendingByVerKey.add(verKey);
@@ -439,19 +455,21 @@ export class StoreShipping extends DurableObject<Env> {
     const unretiredUnboundVerKeys = new Set<string>();
     const polledRetiredForUnboundByVerKey = new Map<string, string[]>();
     const earliestRetiredForUnboundByVerKey = new Map<string, string>();
-    const minSameVerStrictCancelByVerKey = new Map<string, string>();
+    const sameVerCancelledByVerKey = new Map<string, Label[]>();
 
     for (const [verKey, verLabels] of labelsByVerKey.entries()) {
       const sep = verKey.indexOf("\0");
       const trackKey = verKey.slice(sep + 1);
       let hasNullCancelSameVersion = false;
       let maxSameVersionCancelledAt: string | null = null;
+      const sameVerCancelled: Label[] = [];
       let hasBoughtOnVer = false;
       let hasCancelPendingOnVer = false;
       let hasUnboundLiveOnVer = false;
       let allBoughtBoundAcked = true;
       for (const l of verLabels) {
         if (l.status === "cancelled") {
+          sameVerCancelled.push(l);
           if (l.cancelledAt === null) hasNullCancelSameVersion = true;
           else if (maxSameVersionCancelledAt === null || isEarlierTimestamp(maxSameVersionCancelledAt, l.cancelledAt)) {
             maxSameVersionCancelledAt = l.cancelledAt;
@@ -481,35 +499,37 @@ export class StoreShipping extends DurableObject<Env> {
         continue;
       }
       unboundBoughtByVerKey.set(verKey, unboundBought);
-      const requireStrictlyAfterSameVerCancel = maxSameVersionCancelledAt !== null
+      const requireOutsideSameVerCancel = maxSameVersionCancelledAt !== null
         && isEarlierTimestamp(unboundBought.createdAt, maxSameVersionCancelledAt);
-      if (requireStrictlyAfterSameVerCancel) {
-        minSameVerStrictCancelByVerKey.set(verKey, maxSameVersionCancelledAt!);
+      if (requireOutsideSameVerCancel) {
+        sameVerCancelledByVerKey.set(verKey, sameVerCancelled);
       }
       const trackHasNullCancel = hasNullCancelByTrack.has(trackKey);
-      const maxTrackCancelledAt = maxCancelledAtByTrack.get(trackKey) ?? null;
+      const trackCancelled = cancelledByTrack.get(trackKey) ?? [];
       const verNullEvents = nullEventsByVerKey.get(verKey) ?? [];
       const verSynthEvents = synthEventsByVerKey.get(verKey) ?? [];
+      // When B predates a later same-version cancel A, exclude events overlapping any same-version
+      // cancelled label's active window [c.createdAt, c.cancelledAt] while preserving both pre-A
+      // events (created before A existed) and post-A events (created after A was cancelled).
       const eventMatchesUnbound = (createdAt: string): boolean => {
         if (isEarlierTimestamp(createdAt, unboundBought.createdAt)) return false;
-        if (requireStrictlyAfterSameVerCancel && !isEarlierTimestamp(maxSameVersionCancelledAt!, createdAt)) return false;
+        if (requireOutsideSameVerCancel && overlapsCancelledWindow(createdAt, sameVerCancelled)) return false;
         return true;
       };
-      // An unbound ACK definitively proves B was already delivered ONLY when created strictly after
-      // every cancellation on this tracking (never from an ambiguous same-ms replay created at T,
-      // even if ACKed at T+1 ms or repeated).
-      const isDefinitiveDeliveryAck = (ev: { created_at: string; acked_at: string | null; retired: number; polled_at: string | null }): boolean => {
+      // Any acked_at IS NOT NULL (even if retired = 1 and polled_at IS NULL, from a late ACK on an
+      // origin/main polled event) is a genuine Commerce ACK; it definitively proves B was delivered
+      // when created outside every cancelled label's active window on trackKey.
+      const isDefinitiveDeliveryAck = (ev: { created_at: string; acked_at: string | null }): boolean => {
         if (ev.acked_at === null) return false;
-        if (ev.retired !== 0 && ev.polled_at === null) return false;
         if (!eventMatchesUnbound(ev.created_at)) return false;
         if (trackHasNullCancel) return false;
-        if (maxTrackCancelledAt !== null && !isEarlierTimestamp(maxTrackCancelledAt, ev.created_at)) return false;
+        if (overlapsCancelledWindow(ev.created_at, trackCancelled)) return false;
         return true;
       };
 
       let alreadyDelivered = false;
       let firstBoundaryUnackedSeq: number | null = null;
-      let firstPostCancelUnackedSeq: number | null = null;
+      let firstUnambiguousUnackedSeq: number | null = null;
       const recordRetiredUnacked = (ev: { event_id: string; polled_at: string | null }) => {
         if (!earliestRetiredForUnboundByVerKey.has(verKey)) earliestRetiredForUnboundByVerKey.set(verKey, ev.event_id);
         if (ev.polled_at !== null) {
@@ -530,17 +550,17 @@ export class StoreShipping extends DurableObject<Env> {
         }
         if (ev.acked_at !== null) continue;
         unretiredUnboundVerKeys.add(verKey);
-        // Prefer an unambiguously post-cancel event (created_at > maxTrackCancelledAt) over an
-        // ambiguous boundary-time replay (created_at <= maxTrackCancelledAt) so a poll before A's
-        // boundary replay is ACKed can never retire B's genuine post-cancel replacement event.
-        const isPostCancel = !trackHasNullCancel && (maxTrackCancelledAt === null || isEarlierTimestamp(maxTrackCancelledAt, ev.created_at));
-        if (isPostCancel) {
-          if (firstPostCancelUnackedSeq === null) firstPostCancelUnackedSeq = ev.seq;
+        // Prefer an event outside every cancelled label's active window (pre-A or post-cancel)
+        // over an ambiguous boundary-time replay so a poll before A's boundary replay is ACKed
+        // can never retire B's genuine replacement event.
+        const isUnambiguous = !trackHasNullCancel && !overlapsCancelledWindow(ev.created_at, trackCancelled);
+        if (isUnambiguous) {
+          if (firstUnambiguousUnackedSeq === null) firstUnambiguousUnackedSeq = ev.seq;
         } else if (firstBoundaryUnackedSeq === null) {
           firstBoundaryUnackedSeq = ev.seq;
         }
       }
-      const firstUnackedSeq = firstPostCancelUnackedSeq ?? firstBoundaryUnackedSeq;
+      const firstUnackedSeq = firstUnambiguousUnackedSeq ?? firstBoundaryUnackedSeq;
       for (const ev of verSynthEvents) {
         if (!eventMatchesUnbound(ev.created_at)) continue;
         if (isDefinitiveDeliveryAck(ev)) {
@@ -562,8 +582,8 @@ export class StoreShipping extends DurableObject<Env> {
     const isEventForUnbound = (verKey: string, createdAt: string): boolean => {
       const unboundBought = unboundBoughtByVerKey.get(verKey);
       if (!unboundBought || isEarlierTimestamp(createdAt, unboundBought.createdAt)) return false;
-      const strictCancelAt = minSameVerStrictCancelByVerKey.get(verKey);
-      if (strictCancelAt !== undefined && !isEarlierTimestamp(strictCancelAt, createdAt)) return false;
+      const sameVerCancelled = sameVerCancelledByVerKey.get(verKey);
+      if (sameVerCancelled !== undefined && overlapsCancelledWindow(createdAt, sameVerCancelled)) return false;
       return true;
     };
 
@@ -929,7 +949,9 @@ export class StoreShipping extends DurableObject<Env> {
       return lo;
     };
     for (const row of rows) {
-      if (row.polled_at === null && (row.acked_at === null || row.retired !== 0)) continue;
+      // Ship retirement leaves acked_at = NULL, so ANY row with acked_at IS NOT NULL (even if
+      // retired = 1 and polled_at IS NULL from a late ACK of an origin/main poll) was genuinely observed.
+      if (row.polled_at === null && row.acked_at === null) continue;
       const deliveredAt = row.polled_at ?? row.acked_at!;
       if (row.label_id !== null && byId.has(row.label_id)) {
         // Bound row with retired = 0 and acked_at != null counts as observed even if acked_at == cancelled_at
@@ -1425,7 +1447,8 @@ export class StoreShipping extends DurableObject<Env> {
         const verKey = `${ev.version}\0${trackKey}`;
         const liveUnboundOnEventVersion = index.liveUnboundByVerKey.has(verKey) && !index.deliveredUnboundVerKeys.has(verKey);
         if (ev.label_id !== null && ev.label_id.startsWith("record_")) {
-          if (ev.version === row.version || !liveUnboundOnEventVersion) {
+          const keepSameVerPreCancel = ev.version === row.version && liveUnboundOnEventVersion && index.isEventForUnbound(verKey, ev.created_at);
+          if (!keepSameVerPreCancel && (ev.version === row.version || !liveUnboundOnEventVersion)) {
             this.sql.exec("UPDATE label_events SET retired = 1 WHERE event_id = ? AND acked_at IS NULL AND retired = 0", ev.event_id);
           }
         } else if (ev.label_id === null) {
@@ -1724,6 +1747,122 @@ export class StoreShipping extends DurableObject<Env> {
     return row ? { state: row.state, sentAt: row.sent_at } : null;
   }
 
+  private labelMetaFor(orderId: string): LabelMeta[] {
+    return this.sql.exec<{ label_id: string; version: number; carrier: string; tracking: string; status: Label["status"]; created_at: string; cancelled_at: string | null }>(
+      "SELECT label_id, version, carrier, tracking, status, created_at, cancelled_at FROM labels WHERE order_id = ? ORDER BY created_at", orderId)
+      .toArray().map(r => ({
+        labelId: r.label_id, version: r.version, carrier: r.carrier, tracking: r.tracking,
+        status: r.status, createdAt: r.created_at, cancelledAt: r.cancelled_at,
+      }));
+  }
+
+  private hasBoundEvent(labelId: string): { acked: boolean } | null {
+    const row = this.sql.exec<{ acked_at: string | null }>(
+      "SELECT acked_at FROM label_events WHERE label_id = ? LIMIT 1", labelId).toArray()[0];
+    return row ? { acked: row.acked_at !== null } : null;
+  }
+
+  /**
+   * O(1) indexed check (via `label_events_unbound_acked`) for whether an unbound label `b` has
+   * already been definitively acknowledged by Commerce outside every cancelled label's active window.
+   */
+  private hasUnboundDeliveryAck(
+    orderId: string,
+    version: number,
+    normalizedCarrier: string,
+    normalizedTracking: string,
+    b: Pick<LabelMeta, "createdAt">,
+    trackCancelled: readonly Pick<LabelMeta, "createdAt" | "cancelledAt">[],
+    sameVerCancelled: readonly Pick<LabelMeta, "createdAt" | "cancelledAt">[],
+  ): boolean {
+    if (trackCancelled.some(c => c.cancelledAt === null)) return false;
+    const latestRow = this.sql.exec<{ created_at: string }>(
+      `SELECT created_at FROM label_events
+        WHERE order_id = ? AND version = ?
+          AND UPPER(TRIM(carrier, ${SQL_JS_WS})) = ?
+          AND TRIM(tracking, ${SQL_JS_WS}) = ?
+          AND acked_at IS NOT NULL
+          AND (label_id IS NULL OR substr(label_id, 1, 7) = 'record_')
+        ORDER BY created_at DESC LIMIT 1`,
+      orderId, version, normalizedCarrier, normalizedTracking).toArray()[0];
+    if (!latestRow) return false;
+    const requireOutsideSameVer = sameVerCancelled.some(c => c.cancelledAt !== null && isEarlierTimestamp(b.createdAt, c.cancelledAt));
+    const check = (createdAt: string): boolean => {
+      if (isEarlierTimestamp(createdAt, b.createdAt)) return false;
+      if (requireOutsideSameVer && overlapsCancelledWindow(createdAt, sameVerCancelled)) return false;
+      return !overlapsCancelledWindow(createdAt, trackCancelled);
+    };
+    if (check(latestRow.created_at)) return true;
+    // If B predates the earliest cancelled label on this tracking, also check for an ACKed pre-cancel
+    // event strictly before that cancelled label existed (one additional O(1) seek).
+    let minCancelledCreatedAt: string | null = null;
+    for (const c of trackCancelled) {
+      if (minCancelledCreatedAt === null || isEarlierTimestamp(c.createdAt, minCancelledCreatedAt)) minCancelledCreatedAt = c.createdAt;
+    }
+    if (minCancelledCreatedAt !== null && isEarlierTimestamp(b.createdAt, minCancelledCreatedAt)) {
+      const preCancelRow = this.sql.exec<{ created_at: string }>(
+        `SELECT created_at FROM label_events
+          WHERE order_id = ? AND version = ?
+            AND UPPER(TRIM(carrier, ${SQL_JS_WS})) = ?
+            AND TRIM(tracking, ${SQL_JS_WS}) = ?
+            AND acked_at IS NOT NULL
+            AND (label_id IS NULL OR substr(label_id, 1, 7) = 'record_')
+            AND created_at >= ? AND created_at < ?
+          ORDER BY created_at DESC LIMIT 1`,
+        orderId, version, normalizedCarrier, normalizedTracking, b.createdAt, minCancelledCreatedAt).toArray()[0];
+      if (preCancelRow && check(preCancelRow.created_at)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * O(1) indexed check (via `label_events_null_pending`) for whether an unambiguous unacked NULL-id
+   * event exists for `b` (strictly after maxCancelledAt, or strictly before minCancelledCreatedAt),
+   * so a boundary-time replay awaiting ACK never wins over or retires B's genuine event.
+   */
+  private hasUnambiguousPendingNull(
+    orderId: string,
+    version: number,
+    normalizedCarrier: string,
+    normalizedTracking: string,
+    b: Pick<LabelMeta, "createdAt">,
+    trackCancelled: readonly Pick<LabelMeta, "createdAt" | "cancelledAt">[],
+  ): boolean {
+    let maxCancelledAt: string | null = null;
+    let minCancelledCreatedAt: string | null = null;
+    for (const c of trackCancelled) {
+      if (c.cancelledAt === null) return false;
+      if (maxCancelledAt === null || isEarlierTimestamp(maxCancelledAt, c.cancelledAt)) maxCancelledAt = c.cancelledAt;
+      if (minCancelledCreatedAt === null || isEarlierTimestamp(c.createdAt, minCancelledCreatedAt)) minCancelledCreatedAt = c.createdAt;
+    }
+    if (maxCancelledAt !== null) {
+      const minPost = isEarlierTimestamp(b.createdAt, maxCancelledAt) ? maxCancelledAt : b.createdAt;
+      const post = this.sql.exec<{ n: number }>(
+        `SELECT 1 AS n FROM label_events
+          WHERE retired = 0 AND acked_at IS NULL AND label_id IS NULL
+            AND order_id = ? AND version = ?
+            AND UPPER(TRIM(carrier, ${SQL_JS_WS})) = ?
+            AND TRIM(tracking, ${SQL_JS_WS}) = ?
+            AND created_at > ?
+          LIMIT 1`,
+        orderId, version, normalizedCarrier, normalizedTracking, minPost).toArray();
+      if (post.length > 0) return true;
+    }
+    if (minCancelledCreatedAt !== null && isEarlierTimestamp(b.createdAt, minCancelledCreatedAt)) {
+      const pre = this.sql.exec<{ n: number }>(
+        `SELECT 1 AS n FROM label_events
+          WHERE retired = 0 AND acked_at IS NULL AND label_id IS NULL
+            AND order_id = ? AND version = ?
+            AND UPPER(TRIM(carrier, ${SQL_JS_WS})) = ?
+            AND TRIM(tracking, ${SQL_JS_WS}) = ?
+            AND created_at >= ? AND created_at < ?
+          LIMIT 1`,
+        orderId, version, normalizedCarrier, normalizedTracking, b.createdAt, minCancelledCreatedAt).toArray();
+      if (pre.length > 0) return true;
+    }
+    return false;
+  }
+
   /**
    * Labels Commerce has not acknowledged, oldest first. A label whose cancellation Pitney
    * Bowes has not confirmed (`cancel_pending`, ship#119) may already be voided, so its
@@ -1737,8 +1876,8 @@ export class StoreShipping extends DurableObject<Env> {
       assertTuple(this.env, admission);
       this.checkIsolation();
       await this.wakeForEmails();
-      // Select, check isolation admission, stamp polled_at, and return synchronously with
-      // zero awaits in between so a concurrent cancelOnce can never race mid-poll.
+      // Select, check isolation admission, lazily retire at most MAX_LAZY_RETIRE_PER_POLL dead
+      // rows, stamp polled_at, and return synchronously with zero awaits in between.
       const cursor = this.sql.exec<{ seq: number; event_id: string; order_id: string; version: number; carrier: string; tracking: string; created_at: string; label_id: string | null; polled_at: string | null; bound_status: Label["status"] | null }>(
         `SELECT e.seq, e.event_id, e.order_id, e.version, e.carrier, e.tracking, e.created_at, e.label_id, e.polled_at, l.status AS bound_status
           FROM label_events e
@@ -1746,80 +1885,134 @@ export class StoreShipping extends DurableObject<Env> {
           WHERE e.retired = 0 AND e.acked_at IS NULL
           ORDER BY e.seq`);
       const rows: { event_id: string; order_id: string; version: number; carrier: string; tracking: string; polled_at: string | null }[] = [];
-      type PollOrderSummary = Pick<ReturnType<StoreShipping["buildOrderEventIndex"]>,
-        "hasCancelledByTrack" | "hasCancelPendingByTrack" | "hasCancelPendingByVerKey"
-        | "unboundBoughtByVerKey" | "deliverableNullSeqByKey" | "deliveredUnboundVerKeys"
-        | "deliveredBoundVerKeys" | "isEventForUnbound">;
-      // Keep a tiny bounded LRU of lightweight per-order summaries (dropping raw events/labels)
-      // so a backlog of held cancel_pending orders never accumulates unbounded memory per poll.
-      const indexCache = new Map<string, PollOrderSummary>();
-      const getPollIndex = (orderId: string): PollOrderSummary => {
-        const hit = indexCache.get(orderId);
+      // Bounded LRU of lightweight label metadata ONLY (zero event-history scans, zero quadratic
+      // rebuilds when interleaved orders are held in cancel_pending).
+      const labelsCache = new Map<string, LabelMeta[]>();
+      const getLabels = (orderId: string): LabelMeta[] => {
+        const hit = labelsCache.get(orderId);
         if (hit) {
-          indexCache.delete(orderId);
-          indexCache.set(orderId, hit);
+          labelsCache.delete(orderId);
+          labelsCache.set(orderId, hit);
           return hit;
         }
-        const full = this.buildOrderEventIndex(orderId);
-        const summary: PollOrderSummary = {
-          hasCancelledByTrack: full.hasCancelledByTrack,
-          hasCancelPendingByTrack: full.hasCancelPendingByTrack,
-          hasCancelPendingByVerKey: full.hasCancelPendingByVerKey,
-          unboundBoughtByVerKey: full.unboundBoughtByVerKey,
-          deliverableNullSeqByKey: full.deliverableNullSeqByKey,
-          deliveredUnboundVerKeys: full.deliveredUnboundVerKeys,
-          deliveredBoundVerKeys: full.deliveredBoundVerKeys,
-          isEventForUnbound: full.isEventForUnbound,
-        };
-        if (indexCache.size >= MAX_POLL_ORDER_CACHE) {
-          const oldest = indexCache.keys().next().value;
-          if (oldest !== undefined) indexCache.delete(oldest);
+        const meta = this.labelMetaFor(orderId);
+        if (labelsCache.size >= MAX_POLL_ORDER_CACHE) {
+          const oldest = labelsCache.keys().next().value;
+          if (oldest !== undefined) labelsCache.delete(oldest);
         }
-        indexCache.set(orderId, summary);
-        return summary;
+        labelsCache.set(orderId, meta);
+        return meta;
       };
+      const deliveredNullVerKeys = new Set<string>();
       const lazyRetire: { eventId: string; orderId: string }[] = [];
+      const queueRetire = (row: { event_id: string; order_id: string }): boolean => {
+        lazyRetire.push({ eventId: row.event_id, orderId: row.order_id });
+        return lazyRetire.length >= MAX_LAZY_RETIRE_PER_POLL;
+      };
       for (const row of cursor) {
         if (row.bound_status !== null) {
           if (row.bound_status !== "bought") continue;
         } else {
-          const index = getPollIndex(row.order_id);
-          const trackKey = `${normalizeCarrier(row.carrier)}\0${normalizeTracking(row.tracking)}`;
-          const verKey = `${row.version}\0${trackKey}`;
-          const pendingOnVer = index.hasCancelPendingByVerKey.has(verKey);
-          const pendingOnTrack = index.hasCancelPendingByTrack.has(trackKey);
-          if (index.hasCancelledByTrack.has(trackKey)) {
-            if (pendingOnVer) continue;
-            if (row.label_id !== null) {
-              // Synthetic record_* event: only deliverable for a same-version live unbound bought
-              // label not already delivered via legacy ACK (dead duplicates are lazily retired,
-              // even when another version on the same tracking is cancel_pending).
-              const liveSameVersion = index.unboundBoughtByVerKey.has(verKey)
-                && !index.deliveredUnboundVerKeys.has(verKey)
-                && index.isEventForUnbound(verKey, row.created_at);
-              if (!liveSameVersion) {
-                lazyRetire.push({ eventId: row.event_id, orderId: row.order_id });
+          const normCarrier = normalizeCarrier(row.carrier);
+          const normTracking = normalizeTracking(row.tracking);
+          const matching = getLabels(row.order_id).filter(
+            l => normalizeCarrier(l.carrier) === normCarrier && normalizeTracking(l.tracking) === normTracking,
+          );
+          if (matching.length > 0) {
+            const trackCancelled: LabelMeta[] = [];
+            const sameVerCancelled: LabelMeta[] = [];
+            const sameVerLive: LabelMeta[] = [];
+            let pendingOnTrack = false;
+            let pendingOnVer = false;
+            let hasNullCancelSameVer = false;
+            for (const l of matching) {
+              if (l.status === "cancelled") {
+                trackCancelled.push(l);
+                if (l.version === row.version) {
+                  sameVerCancelled.push(l);
+                  if (l.cancelledAt === null) hasNullCancelSameVer = true;
+                }
+              } else {
+                if (l.status === "cancel_pending") {
+                  pendingOnTrack = true;
+                  if (l.version === row.version) pendingOnVer = true;
+                }
+                if (l.version === row.version) sameVerLive.push(l);
+              }
+            }
+            const verKey = `${row.order_id}\0${row.version}\0${normCarrier}\0${normTracking}`;
+            if (trackCancelled.length > 0) {
+              if (pendingOnVer) continue;
+              let unboundBought: LabelMeta | undefined;
+              if (!hasNullCancelSameVer) {
+                for (const l of sameVerLive) {
+                  if (l.status === "bought" && !this.hasBoundEvent(l.labelId)) {
+                    unboundBought = l;
+                    break;
+                  }
+                }
+              }
+              if (!unboundBought) {
+                if (queueRetire(row)) break;
                 continue;
               }
-            } else if (index.deliverableNullSeqByKey.get(verKey) !== row.seq) {
-              // Permanently dead legacy NULL-id duplicate with no cancel_pending on its version:
-              // retire lazily so it never lingers in label_events_pending on subsequent polls.
-              lazyRetire.push({ eventId: row.event_id, orderId: row.order_id });
-              continue;
-            }
-            if (pendingOnTrack) continue;
-          } else {
-            if (pendingOnTrack) continue;
-            if (index.deliveredUnboundVerKeys.has(verKey) || index.deliveredBoundVerKeys.has(verKey)) {
-              lazyRetire.push({ eventId: row.event_id, orderId: row.order_id });
-              continue;
-            }
-            if (row.label_id === null && index.unboundBoughtByVerKey.has(verKey)
-              && index.deliverableNullSeqByKey.get(verKey) !== row.seq) {
-              // Deduplicate unacked NULL-id rows on the same normalized (version, carrier, tracking)
-              // even when there is no confirmed cancellation (e.g. trailing space vs NBSP duplicates).
-              lazyRetire.push({ eventId: row.event_id, orderId: row.order_id });
-              continue;
+              const requireOutsideSameVer = sameVerCancelled.some(c => c.cancelledAt !== null && isEarlierTimestamp(unboundBought.createdAt, c.cancelledAt));
+              const matchesUnbound = !isEarlierTimestamp(row.created_at, unboundBought.createdAt)
+                && (!requireOutsideSameVer || !overlapsCancelledWindow(row.created_at, sameVerCancelled));
+              if (!matchesUnbound || this.hasUnboundDeliveryAck(row.order_id, row.version, normCarrier, normTracking, unboundBought, trackCancelled, sameVerCancelled)) {
+                if (queueRetire(row)) break;
+                continue;
+              }
+              if (row.label_id === null) {
+                if (deliveredNullVerKeys.has(verKey)) {
+                  if (queueRetire(row)) break;
+                  continue;
+                }
+                const isUnambiguous = !trackCancelled.some(c => c.cancelledAt === null)
+                  && !overlapsCancelledWindow(row.created_at, trackCancelled);
+                if (!isUnambiguous && this.hasUnambiguousPendingNull(row.order_id, row.version, normCarrier, normTracking, unboundBought, trackCancelled)) {
+                  if (queueRetire(row)) break;
+                  continue;
+                }
+                if (pendingOnTrack) continue;
+                deliveredNullVerKeys.add(verKey);
+              } else if (pendingOnTrack) {
+                continue;
+              }
+            } else {
+              if (pendingOnTrack) continue;
+              if (sameVerLive.length > 0) {
+                let unboundBought: LabelMeta | undefined;
+                let hasBought = false;
+                let hasUnboundLive = false;
+                let allBoughtBoundAcked = true;
+                for (const l of sameVerLive) {
+                  const bound = this.hasBoundEvent(l.labelId);
+                  if (l.status === "bought") {
+                    hasBought = true;
+                    if (!bound || !bound.acked) allBoughtBoundAcked = false;
+                    if (!bound && !unboundBought) unboundBought = l;
+                  }
+                  if (!bound) hasUnboundLive = true;
+                }
+                if (hasBought && !hasUnboundLive && allBoughtBoundAcked) {
+                  if (queueRetire(row)) break;
+                  continue;
+                }
+                if (unboundBought) {
+                  if (this.hasUnboundDeliveryAck(row.order_id, row.version, normCarrier, normTracking, unboundBought, [], [])) {
+                    if (queueRetire(row)) break;
+                    continue;
+                  }
+                  if (row.label_id === null) {
+                    if (isEarlierTimestamp(row.created_at, unboundBought.createdAt) || deliveredNullVerKeys.has(verKey)) {
+                      if (queueRetire(row)) break;
+                      continue;
+                    }
+                    deliveredNullVerKeys.add(verKey);
+                  }
+                }
+              }
             }
           }
         }
@@ -1897,80 +2090,40 @@ export class StoreShipping extends DurableObject<Env> {
   }
 
   private shouldRetireSyntheticReplay(orderId: string, version: number, normalizedCarrier: string, normalizedTracking: string): boolean {
-    const matching = this.labelsFor(orderId).filter(
+    const matching = this.labelMetaFor(orderId).filter(
       l => normalizeCarrier(l.carrier) === normalizedCarrier && normalizeTracking(l.tracking) === normalizedTracking,
     );
     if (matching.length === 0) return false;
-    let hasCancelled = false;
-    let hasNullCancel = false;
-    let maxCancelledAt: string | null = null;
+    const trackCancelled: LabelMeta[] = [];
+    const sameVerCancelled: LabelMeta[] = [];
     let hasNullCancelSameVer = false;
-    let maxSameVerCancelledAt: string | null = null;
-    const sameVerLive: Label[] = [];
+    const sameVerLive: LabelMeta[] = [];
     for (const l of matching) {
       if (l.status === "cancelled") {
-        hasCancelled = true;
-        if (l.cancelledAt === null) {
-          hasNullCancel = true;
-          if (l.version === version) hasNullCancelSameVer = true;
-        } else {
-          if (maxCancelledAt === null || isEarlierTimestamp(maxCancelledAt, l.cancelledAt)) maxCancelledAt = l.cancelledAt;
-          if (l.version === version && (maxSameVerCancelledAt === null || isEarlierTimestamp(maxSameVerCancelledAt, l.cancelledAt))) {
-            maxSameVerCancelledAt = l.cancelledAt;
-          }
+        trackCancelled.push(l);
+        if (l.version === version) {
+          sameVerCancelled.push(l);
+          if (l.cancelledAt === null) hasNullCancelSameVer = true;
         }
       } else if (l.version === version) {
         sameVerLive.push(l);
       }
     }
+    const hasCancelled = trackCancelled.length > 0;
     if (sameVerLive.length === 0) return hasCancelled;
-    // Query only via O(1) indexes: `label_events_label_id` for bound labels, and the partial
-    // expression index `label_events_unbound_acked` (LIMIT 1, ORDER BY created_at DESC) for
-    // unbound labels, so unrelated tracking numbers and N existing ACKs are never scanned.
-    const boundRowOf = (id: string) => this.sql.exec<{ acked_at: string | null; retired: number; polled_at: string | null }>(
-      "SELECT acked_at, retired, polled_at FROM label_events WHERE label_id = ? LIMIT 1", id).toArray()[0];
-    let latestUnboundAckLoaded = false;
-    let latestUnboundAckCreatedAt: string | null = null;
-    const getLatestUnboundAckCreatedAt = (): string | null => {
-      if (!latestUnboundAckLoaded) {
-        latestUnboundAckLoaded = true;
-        latestUnboundAckCreatedAt = this.sql.exec<{ created_at: string }>(
-          `SELECT created_at FROM label_events
-            WHERE order_id = ? AND version = ?
-              AND UPPER(TRIM(carrier, ${SQL_JS_WS})) = ?
-              AND TRIM(tracking, ${SQL_JS_WS}) = ?
-              AND acked_at IS NOT NULL
-              AND (retired = 0 OR polled_at IS NOT NULL)
-              AND (label_id IS NULL OR substr(label_id, 1, 7) = 'record_')
-            ORDER BY created_at DESC LIMIT 1`,
-          orderId, version, normalizedCarrier, normalizedTracking).toArray()[0]?.created_at ?? null;
-      }
-      return latestUnboundAckCreatedAt;
-    };
-    const isUnboundDelivered = (b: Label): boolean => {
-      if (hasNullCancel) return false;
-      const latestCreatedAt = getLatestUnboundAckCreatedAt();
-      if (latestCreatedAt === null) return false;
-      const requireStrictlyAfterSameVer = maxSameVerCancelledAt !== null && isEarlierTimestamp(b.createdAt, maxSameVerCancelledAt);
-      return !isEarlierTimestamp(latestCreatedAt, b.createdAt)
-        && (!requireStrictlyAfterSameVer || isEarlierTimestamp(maxSameVerCancelledAt!, latestCreatedAt))
-        && (maxCancelledAt === null || isEarlierTimestamp(maxCancelledAt, latestCreatedAt));
-    };
     if (hasCancelled) {
       const liveUnboundUndelivered = sameVerLive.some(l => {
-        if (boundRowOf(l.labelId) !== undefined) return false;
+        if (this.hasBoundEvent(l.labelId) !== null) return false;
         if (l.status === "bought" && hasNullCancelSameVer) return false;
-        return !isUnboundDelivered(l);
+        return !this.hasUnboundDeliveryAck(orderId, version, normalizedCarrier, normalizedTracking, l, trackCancelled, sameVerCancelled);
       });
       return !liveUnboundUndelivered;
     }
     if (sameVerLive.some(l => l.status === "cancel_pending")) return false;
     return sameVerLive.every(l => {
-      const bound = boundRowOf(l.labelId);
-      if (bound !== undefined) {
-        return bound.acked_at !== null && (bound.retired === 0 || bound.polled_at !== null);
-      }
-      return isUnboundDelivered(l);
+      const bound = this.hasBoundEvent(l.labelId);
+      if (bound !== null) return bound.acked;
+      return this.hasUnboundDeliveryAck(orderId, version, normalizedCarrier, normalizedTracking, l, [], []);
     });
   }
 
