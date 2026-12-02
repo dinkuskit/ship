@@ -72,7 +72,8 @@ function liveLabel(summary: OrderSummary): Label | undefined {
   // advances the order version, so the order offers Check cancellation / Cancel and
   // no replacement until it resolves (ship#119). Once completed with a specific
   // tracking number, check matching labels created at or before completed.at (including
-  // cancelled rows) so neither an older duplicate nor a post-completion repurchase is chosen.
+  // cancelled rows), preferring labels whose event Commerce actually acknowledged so
+  // neither an older duplicate nor a later repurchase sharing tracking is chosen.
   if (summary.order.status === "completed" && summary.order.completed?.tracking) {
     const matching = summary.labels.filter(label => label.tracking === summary.order.completed?.tracking);
     const completedMs = Date.parse(summary.order.completed.at);
@@ -82,9 +83,23 @@ function liveLabel(summary: OrderSummary): Label | undefined {
           return !Number.isFinite(createdMs) || createdMs <= completedMs;
         })
       : matching;
-    const candidates = atOrBefore.length > 0 ? atOrBefore : matching.length === 1 ? matching : [];
-    const matched = candidates.at(-1);
-    return matched && matched.status !== "cancelled" ? matched : undefined;
+    if (atOrBefore.length === 0) return undefined;
+    const ackedAt = summary.labelAckedAt;
+    if (ackedAt) {
+      const acked = atOrBefore.filter(label => Boolean(ackedAt[label.labelId]));
+      if (acked.length > 0) {
+        const ackedBefore = Number.isFinite(completedMs)
+          ? acked.filter(label => {
+              const ackMs = Date.parse(ackedAt[label.labelId]!);
+              return !Number.isFinite(ackMs) || ackMs <= completedMs;
+            })
+          : acked;
+        const chosen = (ackedBefore.length > 0 ? ackedBefore : acked).at(-1)!;
+        return chosen.status !== "cancelled" ? chosen : undefined;
+      }
+    }
+    const matched = atOrBefore.at(-1)!;
+    return matched.status !== "cancelled" ? matched : undefined;
   }
   const unresolved = summary.labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
   if (summary.order.status === "completed") {

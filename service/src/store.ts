@@ -122,7 +122,7 @@ const EMAILS_PER_ALARM = 25;
 const TRACKING_RETRY_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000, 12 * 3_600_000];
 /** Waiting "open this order" handoffs kept per store, one per admin; the oldest make room. */
 const ADMIN_OPEN_MAX = 50;
-export interface OrderSummary { order: ShipOrder; labels: Label[]; address: LabelAddress }
+export interface OrderSummary { order: ShipOrder; labels: Label[]; address: LabelAddress; labelAckedAt?: Record<string, string> }
 
 type Fields = Record<string, unknown>;
 
@@ -173,8 +173,8 @@ const LABEL_COLUMNS = { price_cents: "INTEGER", shipment_id: "TEXT", pdf_url: "T
 /** Columns purchases gained when TEST orders got Pitney Bowes sandbox labels. */
 const PURCHASE_COLUMNS = { test: "INTEGER NOT NULL DEFAULT 0" } as const;
 
-/** Columns label_events gained to bind each Commerce event to its exact label row. */
-const LABEL_EVENT_COLUMNS = { label_id: "TEXT" } as const;
+/** Columns label_events gained to bind each Commerce event to its exact label row and distinguish Commerce acks from cancel retirement. */
+const LABEL_EVENT_COLUMNS = { label_id: "TEXT", retired: "INTEGER NOT NULL DEFAULT 0" } as const;
 
 function addColumns(sql: SqlStorage, table: "labels" | "purchases" | "label_events", columns: Record<string, string>): void {
   const present = new Set(sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().map(row => row.name));
@@ -243,7 +243,7 @@ export class StoreShipping extends DurableObject<Env> {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS label_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, order_id TEXT NOT NULL,
       version INTEGER NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
-      created_at TEXT NOT NULL, acked_at TEXT, label_id TEXT)`);
+      created_at TEXT NOT NULL, acked_at TEXT, label_id TEXT, retired INTEGER NOT NULL DEFAULT 0)`);
     addLabelEventColumns(this.sql);
     this.sql.exec("CREATE INDEX IF NOT EXISTS label_events_waiting ON label_events (acked_at, seq)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
@@ -270,6 +270,34 @@ export class StoreShipping extends DurableObject<Env> {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS sessions (
       session_id TEXT PRIMARY KEY, uid TEXT NOT NULL, email TEXT NOT NULL, refresh_token TEXT NOT NULL,
       checked_at INTEGER NOT NULL, refreshing_until INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`);
+    this.bindLegacyLabelEvents();
+  }
+
+  /**
+   * Binds pre-upgrade (label_id IS NULL) label_events rows 1-to-1 to their originating
+   * labels rows, leaving any extra NULL-id rows unbound as independent legacy recordLabel events.
+   */
+  private bindLegacyLabelEvents(): void {
+    const hasUnbound = this.sql.exec("SELECT 1 FROM label_events WHERE label_id IS NULL LIMIT 1").toArray().length > 0;
+    if (!hasUnbound) return;
+    const labels = this.sql.exec<{ label_id: string; order_id: string; version: number; tracking: string; created_at: string }>(
+      `SELECT l.label_id, l.order_id, l.version, l.tracking, l.created_at
+        FROM labels l
+        WHERE NOT EXISTS (SELECT 1 FROM label_events b WHERE b.label_id = l.label_id)
+        ORDER BY l.created_at ASC, l.label_id ASC`).toArray();
+    for (const label of labels) {
+      const match = this.sql.exec<{ event_id: string }>(
+        `SELECT event_id FROM label_events
+          WHERE label_id IS NULL AND order_id = ? AND version = ? AND tracking = ?
+          ORDER BY CASE WHEN created_at = ? THEN 0 ELSE 1 END ASC,
+                   ABS(COALESCE(julianday(created_at), 0) - COALESCE(julianday(?), 0)) ASC,
+                   seq ASC
+          LIMIT 1`,
+        label.order_id, label.version, label.tracking, label.created_at, label.created_at).toArray()[0];
+      if (match) {
+        this.sql.exec("UPDATE label_events SET label_id = ? WHERE event_id = ? AND label_id IS NULL", label.label_id, match.event_id);
+      }
+    }
   }
 
   private checkIsolation(): void {
@@ -489,6 +517,18 @@ export class StoreShipping extends DurableObject<Env> {
       `SELECT ${LABEL_FIELDS} FROM labels WHERE order_id = ? ORDER BY created_at`, orderId).toArray().map(labelFromRow);
   }
 
+  /** Timestamps of label events actually acknowledged by Commerce (not retired on cancel), by label_id. */
+  private ackedLabelsFor(orderId: string): Record<string, string> {
+    this.bindLegacyLabelEvents();
+    const rows = this.sql.exec<{ label_id: string; acked_at: string }>(
+      `SELECT label_id, acked_at FROM label_events
+        WHERE order_id = ? AND label_id IS NOT NULL AND acked_at IS NOT NULL AND retired = 0
+        ORDER BY seq ASC`, orderId).toArray();
+    const out: Record<string, string> = {};
+    for (const row of rows) out[row.label_id] = row.acked_at;
+    return out;
+  }
+
   /**
    * Every label the store has, newest first, a page at a time, with the order number
    * each was bought for. `before` is the previous page's `next`. In the isolated test
@@ -548,14 +588,14 @@ export class StoreShipping extends DurableObject<Env> {
     return rows.map(row => {
       const order = JSON.parse(row.record) as ShipOrder;
       this.admitStoredOrder(order);
-      return { order, labels: this.labelsFor(order.orderId), address: labelAddress(order.shipTo) };
+      return { order, labels: this.labelsFor(order.orderId), address: labelAddress(order.shipTo), labelAckedAt: this.ackedLabelsFor(order.orderId) };
     });
   }
 
   async orderSummary(orderId: string): Promise<OrderSummary | null> {
     const order = await this.getOrder(orderId);
     if (order) this.admitStoredOrder(order);
-    return order ? { order, labels: this.labelsFor(orderId), address: labelAddress(order.shipTo) } : null;
+    return order ? { order, labels: this.labelsFor(orderId), address: labelAddress(order.shipTo), labelAckedAt: this.ackedLabelsFor(orderId) } : null;
   }
 
   /** Checks a label form against the order's latest version and the store's settings. */
@@ -854,35 +894,17 @@ export class StoreShipping extends DurableObject<Env> {
       }
       assertLabelStateTransition(currentStatus, "cancelled");
       const now = new Date().toISOString();
+      this.bindLegacyLabelEvents();
       this.sql.exec("UPDATE labels SET status = 'cancelled', cancelled_at = ?, refund = ? WHERE label_id = ? AND status IN ('bought', 'cancel_pending')",
         now, refund, labelId);
-      // Retire any unacknowledged label event for the voided label so Commerce never completes an order with a cancelled tracking number.
-      // An event Commerce already acknowledged is left exactly as it was.
-      const hasBoundEvent = this.sql.exec("SELECT 1 FROM label_events WHERE label_id = ? LIMIT 1", labelId).toArray().length > 0;
-      if (hasBoundEvent) {
-        this.sql.exec("UPDATE label_events SET acked_at = ? WHERE acked_at IS NULL AND label_id = ?", now, labelId);
-      } else {
-        // Pre-label_id rows only: retire at most ONE oldest unacked unbound event for the tuple,
-        // and only when Commerce has not already acknowledged a legacy event on this tuple (so an
-        // independent pre-upgrade recordLabel event sharing the tuple is never wiped out).
-        this.sql.exec(
-          `UPDATE label_events SET acked_at = ?
-            WHERE event_id = (
-              SELECT event_id FROM label_events
-              WHERE acked_at IS NULL AND label_id IS NULL
-                AND order_id = ? AND version = ? AND tracking = ?
-                AND NOT EXISTS (
-                  SELECT 1 FROM label_events a
-                  WHERE a.order_id = ? AND a.version = ? AND a.tracking = ?
-                    AND a.label_id IS NULL AND a.acked_at IS NOT NULL
-                )
-                AND NOT EXISTS (
-                  SELECT 1 FROM labels WHERE order_id = ? AND version = ? AND tracking = ? AND status = 'bought' AND label_id <> ?
-                )
-              ORDER BY seq ASC LIMIT 1
-            )`,
-          now, row.order_id, row.version, row.tracking, row.order_id, row.version, row.tracking, row.order_id, row.version, row.tracking, labelId);
-      }
+      // Retire any unacknowledged label event for the voided label (and any synthetic record_*
+      // replays for its voided tracking) so Commerce never completes an order with voided tracking
+      // and a later same-tracking replacement never revives stale replays.
+      // An event Commerce already acknowledged is left exactly as it was (retired stays 0).
+      this.sql.exec("UPDATE label_events SET acked_at = ?, retired = 1 WHERE acked_at IS NULL AND label_id = ?", now, labelId);
+      this.sql.exec(
+        "UPDATE label_events SET acked_at = ?, retired = 1 WHERE acked_at IS NULL AND label_id LIKE 'record_%' AND order_id = ? AND tracking = ?",
+        now, row.order_id, row.tracking);
       if (!row.test) await this.queueTracking(labelId, row.tracking, "remove");
       return ok({ labelId, refund });
     } catch (error) {
@@ -1185,6 +1207,7 @@ export class StoreShipping extends DurableObject<Env> {
       assertTuple(this.env, admission);
       this.checkIsolation();
       await this.wakeForEmails();
+      this.bindLegacyLabelEvents();
       const rows = this.sql.exec<{ event_id: string; order_id: string; version: number; carrier: string; tracking: string }>(
         `SELECT event_id, order_id, version, carrier, tracking FROM label_events WHERE acked_at IS NULL
           AND (
@@ -1197,33 +1220,11 @@ export class StoreShipping extends DurableObject<Env> {
               SELECT 1 FROM labels WHERE labels.label_id = label_events.label_id
             ) AND NOT EXISTS (
               SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id
-                AND labels.tracking = label_events.tracking AND labels.status = 'cancel_pending'
-            ) AND (
-              NOT EXISTS (
-                SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id
-                  AND labels.tracking = label_events.tracking AND labels.status = 'cancelled'
-              )
-              OR EXISTS (
-                SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id
-                  AND labels.tracking = label_events.tracking AND labels.status = 'bought'
-              )
+                AND labels.tracking = label_events.tracking AND labels.status IN ('cancel_pending', 'cancelled')
             ))
             OR (label_id IS NULL AND NOT EXISTS (
               SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id
                 AND labels.tracking = label_events.tracking AND labels.status = 'cancel_pending'
-            ) AND (
-              NOT EXISTS (
-                SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id AND labels.version = label_events.version
-                  AND labels.tracking = label_events.tracking AND labels.status = 'cancelled'
-              )
-              OR EXISTS (
-                SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id AND labels.version = label_events.version
-                  AND labels.tracking = label_events.tracking AND labels.status = 'bought'
-              )
-              OR EXISTS (
-                SELECT 1 FROM label_events a WHERE a.order_id = label_events.order_id AND a.version = label_events.version
-                  AND a.tracking = label_events.tracking AND a.label_id IS NULL AND a.acked_at IS NOT NULL
-              )
             ))
           )
           ORDER BY seq LIMIT ?`,

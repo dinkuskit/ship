@@ -206,7 +206,7 @@ test("after Commerce completes the order with the label, the Shipping page can s
   const bought = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" } });
   expect(bought.status).toBe(201);
   // Commerce marks the order Completed at the next version and sends that version to Ship, as it does on every sync.
-  await sendOrder({ version: 2, status: "completed", completed: { at: "2026-10-19T23:59:00.000Z", carrier: "USPS", tracking: "SANDBOX-TRACKING-A" } });
+  await sendOrder({ version: 2, status: "completed", completed: { at: new Date().toISOString(), carrier: "USPS", tracking: "SANDBOX-TRACKING-A" } });
   const shown = await call("GET", "/v1/admin/orders/order%3Aabc");
   expect(shown.json.order).toMatchObject({ version: 2, status: "completed", label: { labelId: bought.json.label.labelId, version: 1, status: "bought" } });
   expect((await call("GET", "/v1/admin/orders")).json.orders[0]).toMatchObject({ status: "completed", labelStatus: "bought" });
@@ -611,14 +611,15 @@ test("cancelling and repurchasing with the same tracking delivers the real repla
   ]);
   expect((await call("POST", "/v1/labels/ack", { scope: "ship:orders", body: { eventId: unrelated.eventId } })).status).toBe(200);
 
-  // A real replacement buy on the same version with a new shipmentId delivers its bound event to Commerce.
+  // A real replacement buy on the same version with a new shipmentId delivers ONLY its own bound event (not revived replays).
   pbShipmentId = "SANDBOX-SHIPMENT-B";
   const second = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form });
   expect(second.status).toBe(201);
   expect(second.json.label.tracking).toBe("SANDBOX-TRACKING-A");
   expect(second.json.label.labelId).not.toBe(first.json.label.labelId);
   const events = (await call("GET", "/v1/labels", { scope: "ship:orders" })).json;
-  expect(events.some((e: { tracking: string }) => e.tracking === "SANDBOX-TRACKING-A")).toBe(true);
+  expect(events).toHaveLength(1);
+  expect(events[0]).toMatchObject({ orderId: "order:abc", version: 1, tracking: "SANDBOX-TRACKING-A" });
 
   // While second is cancel_pending, re-recording its tracking at v1 OR v2 stays withheld.
   pbCancel = () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 });
@@ -628,39 +629,91 @@ test("cancelling and repurchasing with the same tracking delivers the real repla
   expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
 });
 
-test("cancelling a legacy pre-label_id label preserves and keeps pollable an independent pre-upgrade event (whether the purchase event was acked or unacked)", async () => {
+test("legacy 1-to-1 binding retires only the purchase event regardless of ack or insert order and keeps independent NULL-id events pollable", async () => {
   await sendOrder({ version: 1 });
   await sendOrder({ orderId: "order:def", number: 1002, version: 1 });
+  await sendOrder({ orderId: "order:ghi", number: 1003, version: 1 });
+  await sendOrder({ orderId: "order:jkl", number: 1004, version: 1 });
   const box = JSON.stringify({ boxId: "box_old", name: "Small", lengthIn: 8, widthIn: 6, heightIn: 4, weightOz: 3 });
-  const at = "2026-10-19T22:00:00.000Z";
+  const t0 = "2026-10-19T21:59:00.000Z";
+  const t1 = "2026-10-19T22:00:00.000Z";
   await runInDurableObject(shipStore(), async (_, state) => {
     const sql = state.storage.sql;
-    // Order abc: purchase event unacked + independent pre-upgrade event sharing the tuple.
+    // 1. Order abc: purchase event unacked (t1) + independent pre-upgrade event inserted earlier (t0).
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_leg_indep_first', 'order:abc', 1, 'USPS', 'LEGACY-DUP', ?)", t0);
     sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
-      VALUES ('label_legacy_one', 'order:abc', 1, 1, 'PM', ?, 28, 'USPS', 'LEGACY-DUP', x'', 'bought', 'staff@example.test', ?, 935, 'SHIP-LEG-1')`, box, at);
-    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_leg_1', 'order:abc', 1, 'USPS', 'LEGACY-DUP', ?)", at);
-    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_leg_2', 'order:abc', 1, 'USPS', 'LEGACY-DUP', ?)", at);
-    // Order def: purchase event ALREADY acknowledged by Commerce + independent pre-upgrade event sharing the tuple.
+      VALUES ('label_legacy_one', 'order:abc', 1, 1, 'PM', ?, 28, 'USPS', 'LEGACY-DUP', x'', 'bought', 'staff@example.test', ?, 935, 'SHIP-LEG-1')`, box, t1);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_leg_purchase', 'order:abc', 1, 'USPS', 'LEGACY-DUP', ?)", t1);
+
+    // 2. Order def: purchase event ALREADY acknowledged + independent pre-upgrade event unacked.
     sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
-      VALUES ('label_legacy_two', 'order:def', 1, 1, 'PM', ?, 28, 'USPS', 'LEGACY-ACKED-DUP', x'', 'bought', 'staff@example.test', ?, 935, 'SHIP-LEG-2')`, box, at);
-    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at) VALUES ('lbl_leg_3', 'order:def', 1, 'USPS', 'LEGACY-ACKED-DUP', ?, ?)", at, at);
-    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_leg_4', 'order:def', 1, 'USPS', 'LEGACY-ACKED-DUP', ?)", at);
+      VALUES ('label_legacy_two', 'order:def', 1, 1, 'PM', ?, 28, 'USPS', 'LEGACY-ACKED-DUP', x'', 'bought', 'staff@example.test', ?, 935, 'SHIP-LEG-2')`, box, t1);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at) VALUES ('lbl_leg_3', 'order:def', 1, 'USPS', 'LEGACY-ACKED-DUP', ?, ?)", t1, t1);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_leg_4', 'order:def', 1, 'USPS', 'LEGACY-ACKED-DUP', ?)", t0);
+
+    // 3. Order ghi: independent event ALREADY acknowledged first (t0), purchase event still unacked (t1) -> cancel MUST retire purchase event!
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, acked_at) VALUES ('lbl_leg_indep_acked', 'order:ghi', 1, 'USPS', 'LEGACY-INDEP-ACKED', ?, ?)", t0, t0);
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_legacy_three', 'order:ghi', 1, 1, 'PM', ?, 28, 'USPS', 'LEGACY-INDEP-ACKED', x'', 'bought', 'staff@example.test', ?, 935, 'SHIP-LEG-3')`, box, t1);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_leg_purchase_unacked', 'order:ghi', 1, 'USPS', 'LEGACY-INDEP-ACKED', ?)", t1);
+
+    // 4. Order jkl: bound purchase cancelled + independent NULL-id event on same tuple -> NULL-id event remains pollable!
+    sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_bound_jkl', 'order:jkl', 1, 1, 'PM', ?, 28, 'USPS', 'BOUND-AND-NULL', x'', 'bought', 'staff@example.test', ?, 935, 'SHIP-JKL')`, box, t1);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, label_id) VALUES ('lbl_bound_jkl', 'order:jkl', 1, 'USPS', 'BOUND-AND-NULL', ?, 'label_bound_jkl')", t1);
+    sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at) VALUES ('lbl_null_jkl', 'order:jkl', 1, 'USPS', 'BOUND-AND-NULL', ?)", t0);
   });
 
   expect((await call("POST", "/v1/admin/labels/label_legacy_one/cancel")).status).toBe(200);
   expect((await call("POST", "/v1/admin/labels/label_legacy_two/cancel")).status).toBe(200);
+  expect((await call("POST", "/v1/admin/labels/label_legacy_three/cancel")).status).toBe(200);
+  expect((await call("POST", "/v1/admin/labels/label_bound_jkl/cancel")).status).toBe(200);
 
-  // Both independent survivors (lbl_leg_2 and lbl_leg_4) remain unacked AND directly pollable via GET /v1/labels.
+  // Only the three independent unacked events survive; voided purchase events (including ghi's) are retired.
   const pollable = (await call("GET", "/v1/labels", { scope: "ship:orders" })).json;
   expect(pollable).toEqual([
-    expect.objectContaining({ eventId: "lbl_leg_2", orderId: "order:abc", tracking: "LEGACY-DUP" }),
+    expect.objectContaining({ eventId: "lbl_leg_indep_first", orderId: "order:abc", tracking: "LEGACY-DUP" }),
     expect.objectContaining({ eventId: "lbl_leg_4", orderId: "order:def", tracking: "LEGACY-ACKED-DUP" }),
+    expect.objectContaining({ eventId: "lbl_null_jkl", orderId: "order:jkl", tracking: "BOUND-AND-NULL" }),
   ]);
 });
 
-test("a completed order selects only the completed tracking's label at or before completed.at, never a post-completion repurchase or older duplicate", async () => {
-  await sendOrder({ version: 2, status: "completed", completed: { at: "2026-10-19T23:05:00.000Z", carrier: "USPS", tracking: "TRACK-COMPLETED" } });
+test("a completed order rejects a sole post-completion purchase (createdAt > completed.at) and selects Commerce's acknowledged label over a same-tracking replacement", async () => {
   const box = JSON.stringify({ boxId: "box_old", name: "Small", lengthIn: 8, widthIn: 6, heightIn: 4, weightOz: 3 });
+
+  // Case 1: sole matching label has createdAt > completed.at -> must return null (never reinstate post-completion buy).
+  await sendOrder({ orderId: "order:post", number: 1009, version: 2, status: "completed", completed: { at: "2026-10-19T23:00:00.000Z", carrier: "USPS", tracking: "TRACK-SOLE-LATE" } });
+  await runInDurableObject(shipStore(), async (_, state) => {
+    state.storage.sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+      VALUES ('label_sole_late', 'order:post', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-SOLE-LATE', x'', 'bought', 'staff@example.test', '2026-10-19T23:05:00.000Z', 935, 'SHIP-LATE')`, box);
+  });
+  expect((await call("GET", "/v1/admin/orders/order%3Apost")).json.order.label).toBeNull();
+
+  // Case 2: Commerce polled & acked A, A was cancelled, and B reused the same tracking BEFORE completed.at -> must select A (null), not B!
+  await sendOrder({ orderId: "order:acked", number: 1010, version: 1, status: "processing" });
+  const boxId = await setUp();
+  const labelA = await call("POST", "/v1/admin/orders/order%3Aacked/labels", {
+    body: { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" },
+  });
+  expect(labelA.status).toBe(201);
+  const polledA = (await call("GET", "/v1/labels", { scope: "ship:orders" })).json;
+  expect(polledA).toHaveLength(1);
+  expect((await call("POST", "/v1/labels/ack", { scope: "ship:orders", body: { eventId: polledA[0].eventId } })).status).toBe(200);
+  expect((await call("POST", `/v1/admin/labels/${labelA.json.label.labelId}/cancel`)).status).toBe(200);
+  pbShipmentId = "SANDBOX-SHIPMENT-B2";
+  const labelB = await call("POST", "/v1/admin/orders/order%3Aacked/labels", {
+    body: { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" },
+  });
+  expect(labelB.status).toBe(201);
+  // Both A and B have createdAt <= completed.at, but Commerce acknowledged A's event (not B's).
+  await sendOrder({
+    orderId: "order:acked", number: 1010, version: 2, status: "completed",
+    completed: { at: new Date(Date.now() + 5000).toISOString(), carrier: "USPS", tracking: "SANDBOX-TRACKING-A" },
+  });
+  expect((await call("GET", "/v1/admin/orders/order%3Aacked")).json.order.label).toBeNull();
+
+  // Case 3: cancelled completion label at or before completed.at + post-completion repurchase > completed.at -> null.
+  await sendOrder({ version: 2, status: "completed", completed: { at: "2026-10-19T23:05:00.000Z", carrier: "USPS", tracking: "TRACK-COMPLETED" } });
   await runInDurableObject(shipStore(), async (_, state) => {
     const sql = state.storage.sql;
     sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
@@ -668,17 +721,13 @@ test("a completed order selects only the completed tracking's label at or before
     sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
       VALUES ('label_completed', 'order:abc', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-COMPLETED', x'', 'bought', 'staff@example.test', '2026-10-19T23:00:00.000Z', 935, 'SHIP-2')`, box);
   });
-  const shown = await call("GET", "/v1/admin/orders/order%3Aabc");
-  expect(shown.json.order.label).toMatchObject({ labelId: "label_completed", tracking: "TRACK-COMPLETED", status: "bought" });
-
-  // Once label_completed is cancelled, even if a later repurchase B (createdAt > completed.at) shares TRACK-COMPLETED, order.label stays null.
+  expect((await call("GET", "/v1/admin/orders/order%3Aabc")).json.order.label).toMatchObject({ labelId: "label_completed", tracking: "TRACK-COMPLETED", status: "bought" });
   expect((await call("POST", "/v1/admin/labels/label_completed/cancel")).status).toBe(200);
   await runInDurableObject(shipStore(), async (_, state) => {
     state.storage.sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
       VALUES ('label_post_completion', 'order:abc', 1, 1, 'PM', ?, 28, 'USPS', 'TRACK-COMPLETED', x'', 'bought', 'staff@example.test', '2026-10-19T23:10:00.000Z', 935, 'SHIP-3')`, box);
   });
-  const afterCancel = await call("GET", "/v1/admin/orders/order%3Aabc");
-  expect(afterCancel.json.order.label).toBeNull();
+  expect((await call("GET", "/v1/admin/orders/order%3Aabc")).json.order.label).toBeNull();
 });
 
 test("admin order list returns delivery: null once a scanned label transitions to cancel_pending", async () => {

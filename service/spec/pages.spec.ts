@@ -108,7 +108,7 @@ test("an order advancing to v2 keeps an unresolved v1 bought or cancel_pending l
   }
 });
 
-test("a completed order with a cancelled completed-tracking label does not fall back to an older cancel_pending label or post-completion repurchase sharing tracking", () => {
+test("a completed order rejects sole post-completion buys and prefers Commerce's acknowledged label over a same-tracking replacement", () => {
   const olderPending: Label = { ...label, labelId: "label:old", version: 1, tracking: label.tracking, createdAt: "2026-11-10T23:00:00Z", status: "cancel_pending" };
   const cancelledCompleted: Label = { ...label, labelId: "label:done", version: 1, tracking: label.tracking, createdAt: "2026-11-11T00:00:00Z", status: "cancelled" };
   const postCompletionBuy: Label = { ...label, labelId: "label:post", version: 1, tracking: label.tracking, createdAt: "2026-11-11T00:05:00Z", status: "bought" };
@@ -117,4 +117,20 @@ test("a completed order with a cancelled completed-tracking label does not fall 
   expect(list).toContain("Completed");
   expect(list).not.toContain("Cancellation unconfirmed");
   expect(list).not.toContain("Label bought");
+
+  // Sole label created strictly after completed.at must NOT become primary.
+  const soleLate = ordersPage("site:one", "owner@example.test", [{ ...summary, labels: [postCompletionBuy] }]);
+  expect(soleLate).toContain("Completed");
+  expect(soleLate).not.toContain("Label bought");
+
+  // Label A acknowledged by Commerce and cancelled + Label B reusing tracking <= completed.at -> selects A (Completed, not Label bought).
+  const preCompletionReuse: Label = { ...label, labelId: "label:reuse", version: 1, tracking: label.tracking, createdAt: "2026-11-11T00:00:00Z", status: "bought" };
+  const ackedA: OrderSummary = {
+    ...summary,
+    labels: [cancelledCompleted, preCompletionReuse],
+    labelAckedAt: { "label:done": "2026-11-10T23:59:59Z" },
+  };
+  const ackedList = ordersPage("site:one", "owner@example.test", [ackedA]);
+  expect(ackedList).toContain("Completed");
+  expect(ackedList).not.toContain("Label bought");
 });

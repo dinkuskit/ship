@@ -306,7 +306,11 @@ function pitneyErrors(body: unknown): Record<string, unknown>[] {
   const errors = (body as { errors?: unknown } | undefined)?.errors;
   if (!Array.isArray(errors)) return [];
   const items: unknown[] = errors;
-  return items.flatMap((error: unknown) => (typeof error === "object" && error !== null ? [error as Record<string, unknown>] : []));
+  return items.flatMap((error: unknown) => {
+    if (typeof error === "string" && error.trim().length > 0) return [{ message: error }];
+    if (typeof error === "object" && error !== null) return [error as Record<string, unknown>];
+    return [];
+  });
 }
 
 function pitneyCode(record: Record<string, unknown>): string | null {
@@ -344,10 +348,11 @@ function hasErrorCode(record: Record<string, unknown>): boolean {
 }
 
 /**
- * Any uncertainty or negation wording anywhere in the carrier error payload disqualifies
- * both confirmed-cancel and still-valid classification so the label stays cancel_pending.
+ * Any uncertainty, missing-shipment, auth, or negation wording anywhere in the carrier
+ * error payload disqualifies both confirmed-cancel and still-valid classification so the
+ * label stays cancel_pending.
  */
-const UNCERTAIN_CARRIER_TEXT = /\b(?:cannot\s+(?:determine|confirm|verify)|unable\s+to|could\s+not\s+(?:determine|verify|confirm)|not\s+(?:confirmed|passed|voided|cancell?ed|been)|unconfirmed|has\s+not|whether|unknown|uncertain|not\s+sure|may\s+have|might\s+have)\b/i;
+const UNCERTAIN_CARRIER_TEXT = /\b(?:cannot\s+(?:determine|confirm|verify)|unable\s+to|could\s+not\s+(?:determine|verify|confirm)|not\s+(?:confirmed|passed|voided|cancell?ed|been|found)|unconfirmed|has\s+not|does\s+not\s+exist|no\s+(?:such\s+)?(?:shipment|label|record)|invalid\s+(?:shipment|label|id|tracking|request)|unauthori[sz]ed|forbidden|unknown|uncertain|not\s+sure|may\s+have|might\s+have|whether)\b/i;
 
 /** Cross-outcome wording indicating cancellation/void/refund — disqualifies `labelStillValid`. */
 const CONTRADICTS_STILL_VALID = /\b(?:cancell?ed|voided|refund(?:ed)?|cancell?ation)\b/i;

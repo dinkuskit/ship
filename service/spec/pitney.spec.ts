@@ -98,11 +98,21 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     { errorCode: "1070001", additionalInfo: "Shipment has already been cancelled." },
     { errorCode: "1070001", moreInformation: "Refund initiated." },
     { errorCode: "1070001", additionalInfo: "Shipment not found." },
+    { errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed.", additionalInfo: "Shipment not found." },
     { errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed.", additionalInfo: "Shipment has already been cancelled." },
     { errorCode: "9999999", message: "Shipment has already been cancelled." },
   ]) {
     answer = () => Response.json({ errors: [mixed] }, { status: 400 });
     await expect(voidLabel(config, "shipment-1"), JSON.stringify(mixed)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+  }
+
+  // Mixed errors arrays containing plain string entries must also trigger uncertainty/contradiction checks.
+  for (const mixedArray of [
+    [{ errorCode: "1070001" }, "Shipment not found."],
+    [{ errorCode: "1070003" }, "Shipment is still active."],
+  ]) {
+    answer = () => Response.json({ errors: mixedArray }, { status: 400 });
+    await expect(voidLabel(config, "shipment-1"), JSON.stringify(mixedArray)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
   }
 
   // The cancel was sent but no confirmed answer came back: Pitney Bowes may have voided it.
