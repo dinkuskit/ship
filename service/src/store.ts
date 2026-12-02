@@ -858,13 +858,20 @@ export class StoreShipping extends DurableObject<Env> {
         now, refund, labelId);
       // Retire any unacknowledged label event for the voided label so Commerce never completes an order with a cancelled tracking number.
       // An event Commerce already acknowledged is left exactly as it was.
-      this.sql.exec(
-        `UPDATE label_events SET acked_at = ?
-          WHERE acked_at IS NULL AND (
-            label_id = ?
-            OR (label_id IS NULL AND order_id = ? AND version = ? AND tracking = ?)
-          )`,
-        now, labelId, row.order_id, row.version, row.tracking);
+      const hasBoundEvent = this.sql.exec("SELECT 1 FROM label_events WHERE label_id = ? LIMIT 1", labelId).toArray().length > 0;
+      if (hasBoundEvent) {
+        this.sql.exec("UPDATE label_events SET acked_at = ? WHERE acked_at IS NULL AND label_id = ?", now, labelId);
+      } else {
+        // Pre-label_id rows only: retire matching unbound event if no other bought label shares the tuple.
+        this.sql.exec(
+          `UPDATE label_events SET acked_at = ?
+            WHERE acked_at IS NULL AND label_id IS NULL
+              AND order_id = ? AND version = ? AND tracking = ?
+              AND NOT EXISTS (
+                SELECT 1 FROM labels WHERE order_id = ? AND version = ? AND tracking = ? AND status = 'bought' AND label_id <> ?
+              )`,
+          now, row.order_id, row.version, row.tracking, row.order_id, row.version, row.tracking, labelId);
+      }
       if (!row.test) await this.queueTracking(labelId, row.tracking, "remove");
       return ok({ labelId, refund });
     } catch (error) {
@@ -1230,10 +1237,10 @@ export class StoreShipping extends DurableObject<Env> {
    * single-line limit.
    */
   async recordLabel(label: Omit<LabelEvent, "eventId">): Promise<LabelEvent> {
-    return this.queueLabel(label);
+    return this.queueLabel(label, `record_${crypto.randomUUID()}`);
   }
 
-  private queueLabel(label: Omit<LabelEvent, "eventId">, labelId: string | null = null): LabelEvent {
+  private queueLabel(label: Omit<LabelEvent, "eventId">, labelId: string): LabelEvent {
     this.checkIsolation();
     for (const value of [label.carrier, label.tracking]) {
       if (!value || value.length > 64 || NOT_ONE_LINE.test(value)) throw new Error("carrier and tracking must be one line of at most 64 characters");

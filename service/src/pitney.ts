@@ -305,7 +305,8 @@ const STILL_VALID_CODE = "1070001";
 function pitneyErrors(body: unknown): Record<string, unknown>[] {
   const errors = (body as { errors?: unknown } | undefined)?.errors;
   if (!Array.isArray(errors)) return [];
-  return errors.flatMap(error => (typeof error === "object" && error !== null ? [error as Record<string, unknown>] : []));
+  const items: unknown[] = errors;
+  return items.flatMap((error: unknown) => (typeof error === "object" && error !== null ? [error as Record<string, unknown>] : []));
 }
 
 function pitneyCode(record: Record<string, unknown>): string | null {
@@ -315,8 +316,14 @@ function pitneyCode(record: Record<string, unknown>): string | null {
   return null;
 }
 
-function pitneyWords(record: Record<string, unknown>): string[] {
-  return [record.message, record.errorDescription, record.additionalInfo].filter((value): value is string => typeof value === "string");
+/** Primary carrier error fields used for classification (excludes supplementary additionalInfo). */
+function pitneyPrimaryWords(record: Record<string, unknown>): string[] {
+  return [record.message, record.errorDescription].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+}
+
+/** All carrier error text fields, scanned for uncertainty/ambiguity markers before classifying. */
+function pitneyAllWords(record: Record<string, unknown>): string[] {
+  return [record.message, record.errorDescription, record.additionalInfo].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
 }
 
 /** Normalizes a carrier error string for anchored classification. */
@@ -325,11 +332,21 @@ function normalizeCarrierText(text: string): string {
 }
 
 /**
- * Anchored full-message carrier wording showing the shipment was already voided/cancelled.
- * Generic or uncertain phrases ("Cannot void a shipment already used", "Cannot determine
- * whether the shipment has already been cancelled", "already manifested") must NOT match.
+ * Any uncertainty/ambiguity wording anywhere in the carrier error payload disqualifies
+ * both confirmed-cancel and still-valid classification so the label stays cancel_pending.
  */
-const ALREADY_CANCELLED_TEXT = /^(?:(?:the\s+|this\s+)?(?:shipment|label|parcel|transaction)\s+(?:has\s+|is\s+|was\s+)?already\s+(?:been\s+)?(?:cancell?ed|voided)|(?:the\s+|this\s+)?(?:cancell?ation|void|refund)(?:\s+for\s+(?:this\s+|the\s+)?(?:shipment|label|transaction))?\s+(?:has\s+|is\s+|was\s+)?already\s+(?:been\s+)?(?:initiated|posted|processed|submitted|requested|completed|approved))$/i;
+const UNCERTAIN_CARRIER_TEXT = /\b(?:cannot\s+determine|unable\s+to|could\s+not\s+(?:determine|verify|confirm)|whether|unknown|uncertain|not\s+sure|may\s+have|might\s+have)\b/i;
+
+function payloadHasUncertainty(records: Record<string, unknown>[]): boolean {
+  return records.some(record => pitneyAllWords(record).some(text => UNCERTAIN_CARRIER_TEXT.test(text)));
+}
+
+/**
+ * Anchored full-message carrier wording showing the shipment was already voided/cancelled.
+ * Generic, uncertain, or merely-requested phrases ("Cannot void a shipment already used",
+ * "Cannot determine whether...", "Refund already requested") must NOT match.
+ */
+const ALREADY_CANCELLED_TEXT = /^(?:(?:the\s+|this\s+)?(?:shipment|label|parcel|transaction)\s+(?:has\s+|is\s+|was\s+)?already\s+(?:been\s+)?(?:cancell?ed|voided)|(?:the\s+|this\s+)?(?:cancell?ation|void|refund)(?:\s+for\s+(?:this\s+|the\s+)?(?:shipment|label|transaction))?\s+(?:has\s+|is\s+|was\s+)?already\s+(?:been\s+)?(?:initiated|posted|processed|completed|approved))$/i;
 
 /**
  * Anchored full-message carrier wording showing Pitney Bowes found the shipment and its
@@ -341,10 +358,13 @@ const STILL_VALID_TEXT = /^(?:(?:the\s+|this\s+)?(?:cancel\s*shipment|void(?:\s+
 
 /** PB's words or error code name a label that is already cancelled or voided: a retry after a lost reply. */
 function alreadyCancelled(body: unknown): boolean {
-  return pitneyErrors(body).some(record => {
+  const records = pitneyErrors(body);
+  if (records.length === 0 || payloadHasUncertainty(records)) return false;
+  return records.some(record => {
     const code = pitneyCode(record);
     if (code !== null && ALREADY_CANCELLED_CODES.has(code)) return true;
-    return pitneyWords(record).some(text => ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text)));
+    const words = pitneyPrimaryWords(record);
+    return words.length > 0 && words.every(text => ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text)));
   });
 }
 
@@ -355,9 +375,12 @@ function alreadyCancelled(body: unknown): boolean {
  * shipment, an auth error) does not show that.
  */
 function labelStillValid(body: unknown): boolean {
-  return pitneyErrors(body).some(record => {
+  const records = pitneyErrors(body);
+  if (records.length === 0 || payloadHasUncertainty(records)) return false;
+  return records.some(record => {
     if (pitneyCode(record) === STILL_VALID_CODE) return true;
-    return pitneyWords(record).some(text => STILL_VALID_TEXT.test(normalizeCarrierText(text)));
+    const words = pitneyPrimaryWords(record);
+    return words.length > 0 && words.every(text => STILL_VALID_TEXT.test(normalizeCarrierText(text)));
   });
 }
 

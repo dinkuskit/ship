@@ -408,18 +408,26 @@ test("a PDF download that fails after a concurrent uncertain cancellation return
   expect(await shipStore().labelPdf(labelId)).toBe("cancel_pending");
 });
 
-test("print-link rechecks label status after async token signing and refuses if a cancel committed mid-sign", async () => {
+test("print-link rechecks label status after async HMAC token signing and refuses if a cancel committed mid-sign", async () => {
   await sendOrder();
   const boxId = await setUp();
   const labelId = await buyLabel(boxId);
 
+  // Pre-mint the ES256 bearer token BEFORE spying so the spy intercepts ONLY mintPrintLink's HMAC signing.
+  const adminToken = await new SignJWT({ site_id: site, scope: "ship:admin" })
+    .setProtectedHeader({ alg: "ES256", kid: "synthetic" }).setIssuer(issuer).setAudience("dinkus-ship")
+    .setSubject("synthetic-business").setIssuedAt().setExpirationTime("5m").sign(privateKey);
+
   const realSign = crypto.subtle.sign.bind(crypto.subtle);
-  let intercepted = false;
-  vi.spyOn(crypto.subtle, "sign").mockImplementation(async (...args) => {
-    const result = await realSign(...args);
-    if (!intercepted) {
-      intercepted = true;
-      // Simulate a cancel committing while print-link awaits async token signing.
+  let hmacIntercepted = false;
+  let statusAtSignTime: string | null = null;
+  vi.spyOn(crypto.subtle, "sign").mockImplementation(async (algorithm, key, data) => {
+    const algName = typeof algorithm === "string" ? algorithm : algorithm.name;
+    const result = await realSign(algorithm, key, data);
+    if (algName === "HMAC" && !hmacIntercepted) {
+      hmacIntercepted = true;
+      // Verify the pre-mint check already passed while the label was still bought, then commit cancel mid-sign.
+      statusAtSignTime = (await storedLabel(labelId)).status;
       await runInDurableObject(shipStore(), async (_, state) => {
         state.storage.sql.exec("UPDATE labels SET status = 'cancel_pending' WHERE label_id = ?", labelId);
       });
@@ -427,11 +435,15 @@ test("print-link rechecks label status after async token signing and refuses if 
     return result;
   });
 
-  const refused = await call("POST", `/v1/admin/labels/${labelId}/print-link`);
-  expect(intercepted).toBe(true);
-  expect(refused.status).toBe(503);
-  expect(refused.json.error).toMatchObject({ code: "CANCEL_UNCERTAIN" });
-  expect(refused.json.url).toBeUndefined();
+  const response = await worker.fetch(new Request(`${ORIGIN}/v1/admin/labels/${labelId}/print-link`, {
+    method: "POST", headers: { authorization: `Bearer ${adminToken}` },
+  }), configured());
+  const body = await response.json() as Record<string, unknown>;
+  expect(hmacIntercepted).toBe(true);
+  expect(statusAtSignTime).toBe("bought");
+  expect(response.status).toBe(503);
+  expect(body.error).toMatchObject({ code: "CANCEL_UNCERTAIN" });
+  expect(body.url).toBeUndefined();
 });
 
 test("owner page cancel check on a cancel_pending label while PB cancel pre-flight is unavailable renders Cancellation not confirmed, not Label not cancelled", async () => {

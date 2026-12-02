@@ -592,17 +592,26 @@ test("a labelled order shows the label with a five-minute print link and a guard
 
 test("a label whose cancellation Ship could not confirm shows Cancellation unconfirmed with Check cancellation, no print and no buy form", async () => {
   const pending = label({ status: "cancel_pending" });
+  const cancelledLabel = label({ status: "cancelled", cancelledAt: "2026-10-19T22:30:00.000Z", refund: "INITIATED" });
   let cancelAttempts = 0;
+  let resolved = false;
   const h = host({ ship: {
-    "GET /v1/admin/orders/order%3Aabc": { order: order({ label: pending, labels: [pending] }), settings },
+    "GET /v1/admin/orders/order%3Aabc": () => Response.json({
+      order: resolved ? order({ label: null, labels: [cancelledLabel] }) : order({ label: pending, labels: [pending] }),
+      settings,
+    }),
     "GET /v1/admin/orders": { orders: [row({ labelStatus: "cancel_pending" })], settings, open: null },
     "POST /v1/admin/labels/label_1/print-link": () => Response.json(
       { error: { code: "CANCEL_UNCERTAIN", message: "This label's cancellation is unconfirmed, so Ship cannot print it yet. Press Check cancellation on the order to ask Pitney Bowes again." } },
       { status: 503 },
     ),
-    "POST /v1/admin/labels/label_1/cancel": () => cancelAttempts++ === 0
-      ? Response.json({ error: { code: "CANCEL_UNCERTAIN", message: "Ship asked Pitney Bowes to cancel this label but did not get a confirmed answer." } }, { status: 503 })
-      : Response.json({ labelId: "label_1", refund: "INITIATED" }),
+    "POST /v1/admin/labels/label_1/cancel": () => {
+      if (cancelAttempts++ === 0) {
+        return Response.json({ error: { code: "CANCEL_UNCERTAIN", message: "Ship asked Pitney Bowes to cancel this label but did not get a confirmed answer." } }, { status: 503 });
+      }
+      resolved = true;
+      return Response.json({ labelId: "label_1", refund: "INITIATED" });
+    },
   } });
   const listed = text(await h.page(load));
   assert.match(listed, /🔴 Cancellation unconfirmed/);
@@ -626,26 +635,35 @@ test("a label whose cancellation Ship could not confirm shows Cancellation uncon
   assert.ok(stillActions.some(element => element.label === "Check cancellation"));
   assert.ok(!stillActions.some(element => element.label === "Print label"));
 
-  // Checking again asks Ship to cancel; a confirmed cancel ends as Label cancelled.
+  // Checking again confirms cancellation and renders the resolved order page (no Check cancellation, replacement buy form back).
   const retried = await h.page({ type: "block_action", action_id: "cancel:order%3Aabc", value: "label_1" });
   assert.equal(h.calls.filter(call => call.url.endsWith("/cancel")).length, 2);
   assert.equal(retried.toast.message, "Label cancelled.");
+  assert.doesNotMatch(text(retried), /Cancellation unconfirmed|Check cancellation/);
+  assert.ok(retried.blocks.some(block => block.type === "form"), "resolved cancel allows buying a new label");
 });
 
 test("when print-link rejects with HTTP 503 CANCEL_UNCERTAIN during order open, the page refreshes to Cancellation unconfirmed with Check cancellation", async () => {
   const bought = label({ status: "bought" });
   const pending = label({ status: "cancel_pending" });
+  const cancelledLabel = label({ status: "cancelled", cancelledAt: "2026-10-19T22:30:00.000Z", refund: "INITIATED" });
   let orderReads = 0;
+  let resolved = false;
   const h = host({ ship: {
     "GET /v1/admin/orders/order%3Aabc": () => Response.json({
-      order: orderReads++ === 0 ? order({ label: bought, labels: [bought] }) : order({ label: pending, labels: [pending] }),
+      order: resolved
+        ? order({ label: null, labels: [cancelledLabel] })
+        : orderReads++ === 0 ? order({ label: bought, labels: [bought] }) : order({ label: pending, labels: [pending] }),
       settings,
     }),
     "POST /v1/admin/labels/label_1/print-link": () => Response.json(
       { error: { code: "CANCEL_UNCERTAIN", message: "This label's cancellation is unconfirmed, so Ship cannot print it yet. Press Check cancellation on the order to ask Pitney Bowes again." } },
       { status: 503 },
     ),
-    "POST /v1/admin/labels/label_1/cancel": { labelId: "label_1", refund: "INITIATED" },
+    "POST /v1/admin/labels/label_1/cancel": () => {
+      resolved = true;
+      return Response.json({ labelId: "label_1", refund: "INITIATED" });
+    },
   } });
 
   const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
@@ -660,6 +678,8 @@ test("when print-link rejects with HTTP 503 CANCEL_UNCERTAIN during order open, 
 
   const retried = await h.page({ type: "block_action", action_id: "cancel:order%3Aabc", value: "label_1" });
   assert.equal(retried.toast.message, "Label cancelled.");
+  assert.doesNotMatch(text(retried), /Cancellation unconfirmed|Check cancellation/);
+  assert.ok(retried.blocks.some(block => block.type === "form"));
 });
 
 test("when print-link rejects with HTTP 503 CANCEL_UNCERTAIN and the follow-up order refresh fails, the page still renders Do not mail and Check cancellation", async () => {
@@ -685,6 +705,26 @@ test("when print-link rejects with HTTP 503 CANCEL_UNCERTAIN and the follow-up o
   const check = actions.find(element => element.label === "Check cancellation");
   assert.equal(check.action_id, "cancel:order%3Aabc");
   assert.equal(check.value, "label_1");
+});
+
+test("when print-link rejects with HTTP 409 LABEL_CANCELLED and the follow-up order refresh fails, the page asks to reload instead of fabricating label: null", async () => {
+  const olderBought = label({ labelId: "label_0", version: 1, status: "bought" });
+  const newerBought = label({ labelId: "label_1", version: 2, status: "bought" });
+  let orderReads = 0;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => orderReads++ === 0
+      ? Response.json({ order: order({ version: 2, label: newerBought, labels: [olderBought, newerBought] }), settings })
+      : Response.json({ error: { code: "INTERNAL", message: "transient" } }, { status: 500 }),
+    "POST /v1/admin/labels/label_1/print-link": () => Response.json(
+      { error: { code: "LABEL_CANCELLED", message: "This label was cancelled and cannot be printed." } },
+      { status: 409 },
+    ),
+  } });
+
+  const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  assert.equal(orderReads, 2);
+  assert.match(text(page), /Order changed while opening/);
+  assert.ok(!page.blocks.some(block => block.type === "form"), "must not offer a replacement buy form on a failed reload");
 });
 
 test("cancelling a live label promises the USPS refund; a cancelled sandbox label never mentions one", async () => {

@@ -589,7 +589,7 @@ test("an order advancing from v1 to v2 keeps an unresolved v1 bought or cancel_p
   expect(v2BuyAfterCancel.json.label).toMatchObject({ version: 2, status: "bought" });
 });
 
-test("cancelling and repurchasing on the same order version with the same tracking number still delivers the replacement event to Commerce", async () => {
+test("cancelling and repurchasing (or recording an independent event) on the same order version and tracking delivers the replacement event to Commerce", async () => {
   await sendOrder({ version: 1 });
   const boxId = await setUp();
   const form = { version: 1, boxId, weightOz: 28, service: "PM", by: "staff@example.test" };
@@ -597,8 +597,19 @@ test("cancelling and repurchasing on the same order version with the same tracki
   const first = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form });
   expect(first.status).toBe(201);
   expect(first.json.label.tracking).toBe("SANDBOX-TRACKING-A");
+  // An independent event recorded via recordLabel with the same tuple must survive first's cancellation.
+  const recorded = await shipStore().recordLabel({ orderId: "order:abc", version: 1, carrier: "USPS", tracking: "SANDBOX-TRACKING-A" });
   expect((await call("POST", `/v1/admin/labels/${first.json.label.labelId}/cancel`)).status).toBe(200);
-  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([]);
+  const afterCancel = (await call("GET", "/v1/labels", { scope: "ship:orders" })).json;
+  expect(afterCancel).toEqual([expect.objectContaining({ eventId: recorded.eventId, tracking: "SANDBOX-TRACKING-A" })]);
+  expect((await call("POST", "/v1/labels/ack", { scope: "ship:orders", body: { eventId: recorded.eventId } })).status).toBe(200);
+
+  // A later recordLabel reusing the cancelled tuple with no bought label row is also delivered.
+  const laterRecorded = await shipStore().recordLabel({ orderId: "order:abc", version: 1, carrier: "USPS", tracking: "SANDBOX-TRACKING-A" });
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toEqual([
+    expect.objectContaining({ eventId: laterRecorded.eventId, tracking: "SANDBOX-TRACKING-A" }),
+  ]);
+  expect((await call("POST", "/v1/labels/ack", { scope: "ship:orders", body: { eventId: laterRecorded.eventId } })).status).toBe(200);
 
   // A replacement buy on the same version gets a new shipmentId but the same tracking number.
   pbShipmentId = "SANDBOX-SHIPMENT-B";
@@ -610,7 +621,7 @@ test("cancelling and repurchasing on the same order version with the same tracki
   expect(events).toEqual([expect.objectContaining({ orderId: "order:abc", version: 1, tracking: "SANDBOX-TRACKING-A" })]);
 });
 
-test("a completed order with a legacy older cancel_pending label still selects the completed tracking's label as primary", async () => {
+test("a completed order selects only the completed tracking's label as primary, or null once cancelled (never an unrelated older cancel_pending label)", async () => {
   await sendOrder({ version: 2, status: "completed", completed: { at: "2026-10-19T23:59:00.000Z", carrier: "USPS", tracking: "TRACK-COMPLETED" } });
   const box = JSON.stringify({ boxId: "box_old", name: "Small", lengthIn: 8, widthIn: 6, heightIn: 4, weightOz: 3 });
   await runInDurableObject(shipStore(), async (_, state) => {
@@ -622,6 +633,33 @@ test("a completed order with a legacy older cancel_pending label still selects t
   });
   const shown = await call("GET", "/v1/admin/orders/order%3Aabc");
   expect(shown.json.order.label).toMatchObject({ labelId: "label_completed", tracking: "TRACK-COMPLETED", status: "bought" });
+
+  // Once the completed label is cancelled, order.label must become null — never fall back to the unrelated older pending label.
+  expect((await call("POST", "/v1/admin/labels/label_completed/cancel")).status).toBe(200);
+  const afterCancel = await call("GET", "/v1/admin/orders/order%3Aabc");
+  expect(afterCancel.json.order.label).toBeNull();
+});
+
+test("admin order list returns delivery: null once a scanned label transitions to cancel_pending", async () => {
+  await sendOrder({ test: false });
+  const box = JSON.stringify({ boxId: "box_old", name: "Small", lengthIn: 8, widthIn: 6, heightIn: 4, weightOz: 3 });
+  const at = "2026-10-19T22:00:00.000Z";
+  await runInDurableObject(shipStore(), async (_, state) => {
+    state.storage.sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id, delivery_state, delivery_at, delivery_note)
+      VALUES ('label_scanned', 'order:abc', 1, 0, 'PM', ?, 28, 'USPS', '9400100000000000000099', x'', 'bought', 'staff@example.test', ?, 935, 'SHIP-SCANNED', 'in_transit', ?, 'Arrived at hub')`,
+      box, at, at);
+  });
+  expect((await call("GET", "/v1/admin/orders")).json.orders[0]).toMatchObject({
+    labelStatus: "bought",
+    delivery: { state: "in_transit", at, note: "Arrived at hub" },
+  });
+
+  pbCancel = () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 });
+  expect((await call("POST", "/v1/admin/labels/label_scanned/cancel")).status).toBe(503);
+  expect((await call("GET", "/v1/admin/orders")).json.orders[0]).toMatchObject({
+    labelStatus: "cancel_pending",
+    delivery: null,
+  });
 });
 
 test("unavailable Pitney Bowes cancel pre-flight keeps a bought label bought (POSTAGE_NOT_CONNECTED) but keeps a cancel_pending label CANCEL_UNCERTAIN", async () => {

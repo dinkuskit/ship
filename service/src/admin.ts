@@ -66,11 +66,16 @@ function orderLabel(order: OrderSummary["order"], labels: Label[]): Label | null
   // Any unresolved label (bought or cancel_pending) stays the order's label even when
   // Commerce advances the order version, so Check cancellation / Cancel stay reachable
   // and no second label is offered until it resolves (ship#119). Once Commerce has
-  // completed the order with a specific tracking number, that label takes precedence.
+  // completed the order with a specific tracking number, only that label is primary
+  // (or null if it was cancelled).
   const unresolved = labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
-  if (order.status === "completed" && order.completed?.tracking) {
-    const completed = [...unresolved].reverse().find(label => label.tracking === order.completed?.tracking);
-    if (completed) return completed;
+  if (order.status === "completed") {
+    if (order.completed?.tracking) {
+      return [...unresolved].reverse().find(label => label.tracking === order.completed?.tracking) ?? null;
+    }
+    const pending = [...unresolved].reverse().find(label => label.status === "cancel_pending");
+    if (pending) return pending;
+    return unresolved.at(-1) ?? null;
   }
   const pending = [...unresolved].reverse().find(label => label.status === "cancel_pending");
   if (pending) return pending;
@@ -104,7 +109,7 @@ function adminOrderRow(summary: OrderSummary): AdminOrderRow {
     items: shown.length === 0 ? "No items" : `${shown.join(", ")}${more > 0 ? `, +${more} more` : ""}`,
     itemCount: full.lines.length,
     labelStatus: full.label?.status === "cancel_pending" ? "cancel_pending" : full.label ? "bought" : full.labels.some(label => label.status === "cancelled") ? "cancelled" : null,
-    delivery: full.label?.delivery ?? null,
+    delivery: full.label?.status === "bought" ? full.label.delivery : null,
   };
 }
 

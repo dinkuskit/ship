@@ -107,3 +107,12 @@ test("an order advancing to v2 keeps an unresolved v1 bought or cancel_pending l
     }
   }
 });
+
+test("a completed order with a cancelled completed-tracking label does not fall back to an unrelated older cancel_pending label", () => {
+  const olderPending: Label = { ...label, labelId: "label:old", version: 1, tracking: "9400100000000000000099", status: "cancel_pending" };
+  const cancelledCompleted: Label = { ...label, labelId: "label:done", version: 1, tracking: label.tracking, status: "cancelled" };
+  const completed: OrderSummary = { ...summary, labels: [olderPending, cancelledCompleted] };
+  const list = ordersPage("site:one", "owner@example.test", [completed]);
+  expect(list).toContain("Completed");
+  expect(list).not.toContain("Cancellation unconfirmed");
+});

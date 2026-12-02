@@ -61,7 +61,7 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
   answer = () => Response.json({ errors: [{ message: "Void window has passed." }] }, { status: 400 });
   await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
 
-  // Ambiguous or uncertain 400 messages must NOT be misclassified as cancelled OR as still-valid proof.
+  // Ambiguous, uncertain, or merely-requested 400 messages must NOT be misclassified as cancelled OR as still-valid proof.
   for (const ambiguous of [
     "Cannot void a shipment already used",
     "Cannot cancel a shipment already manifested",
@@ -69,6 +69,8 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     "Cannot determine whether the shipment has already been cancelled",
     "Unable to confirm if the label is already voided",
     "Shipment may have already been cancelled",
+    "Refund already requested.",
+    "Cancellation already submitted.",
     "Request time limit has passed",
     "Time limit has passed",
     "Cannot determine whether the void window has passed",
@@ -77,6 +79,17 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
   ]) {
     answer = () => Response.json({ errors: [{ message: ambiguous }] }, { status: 400 });
     await expect(voidLabel(config, "shipment-1"), ambiguous).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+  }
+
+  // Uncertain primary message with supplementary additionalInfo (or even a code) must stay uncertain.
+  for (const mixed of [
+    { message: "Cannot determine whether the shipment has already been cancelled", additionalInfo: "Refund already requested." },
+    { message: "Cannot determine whether the shipment has already been cancelled", additionalInfo: "Shipment has already been cancelled." },
+    { message: "Cannot determine whether the void window has passed", additionalInfo: "Void window has passed." },
+    { errorCode: "1070003", message: "Cannot determine whether the shipment has already been cancelled" },
+  ]) {
+    answer = () => Response.json({ errors: [mixed] }, { status: 400 });
+    await expect(voidLabel(config, "shipment-1"), JSON.stringify(mixed)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
   }
 
   // The cancel was sent but no confirmed answer came back: Pitney Bowes may have voided it.

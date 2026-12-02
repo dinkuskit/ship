@@ -76,13 +76,19 @@ async function openOrder(hosted: Ship, orderId: string, extra: Partial<OrderView
       if (error instanceof ShipError && (error.code === "CANCEL_UNCERTAIN" || error.code === "LABEL_CANCELLED")) {
         try {
           ({ order, settings } = await hosted.order(orderId));
-        } catch {
-          const updated = error.code === "CANCEL_UNCERTAIN" ? "cancel_pending" as const : "cancelled" as const;
-          order = {
-            ...order,
-            label: updated === "cancel_pending" ? { ...currentLabel, status: "cancel_pending" } : null,
-            labels: order.labels.map(item => item.labelId === currentLabel.labelId ? { ...item, status: updated } : item),
-          };
+        } catch (refreshError) {
+          if (error.code === "CANCEL_UNCERTAIN") {
+            order = {
+              ...order,
+              label: { ...currentLabel, status: "cancel_pending" },
+              labels: order.labels.map(item => item.labelId === currentLabel.labelId ? { ...item, status: "cancel_pending" } : item),
+            };
+          } else {
+            // Do not fabricate label: null after LABEL_CANCELLED when the refresh fails — an
+            // older unresolved label on the order could still be active on hosted Ship.
+            return problemPage(hosted.siteId, "Order changed while opening",
+              refreshError instanceof ShipError ? refreshError.message : "This label was cancelled, and Ship could not reload the order. Try again to see the latest labels.");
+          }
         }
       }
     }
