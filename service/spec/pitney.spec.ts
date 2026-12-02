@@ -83,7 +83,7 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     await expect(voidLabel(config, "shipment-1"), ambiguous).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
   }
 
-  // Uncertain, negated, or disagreeing primary messages must NEVER be overridden by errorCode or additionalInfo.
+  // Uncertain, negated, disagreeing, or cross-outcome contradictory payloads must NEVER classify as cancelled or valid.
   for (const mixed of [
     { message: "Cannot determine whether the shipment has already been cancelled", additionalInfo: "Refund already requested." },
     { message: "Cannot determine whether the shipment has already been cancelled", additionalInfo: "Shipment has already been cancelled." },
@@ -91,8 +91,14 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     { errorCode: "1070003", message: "Cannot determine whether the shipment has already been cancelled" },
     { errorCode: "1070003", message: "Cannot confirm cancellation.", additionalInfo: "Refund already requested." },
     { errorCode: "1070003", message: "Unexpected carrier error." },
+    { errorCode: "1070003", additionalInfo: "Shipment is still active." },
+    { errorCode: "1070003", errorDescription: "Refund for transaction already posted!", additionalInfo: "Void window has passed." },
     { errorCode: "1070001", message: "Void window has not passed" },
     { errorCode: "1070001", message: "Unexpected carrier error." },
+    { errorCode: "1070001", additionalInfo: "Shipment has already been cancelled." },
+    { errorCode: "1070001", moreInformation: "Refund initiated." },
+    { errorCode: "1070001", additionalInfo: "Shipment not found." },
+    { errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed.", additionalInfo: "Shipment has already been cancelled." },
     { errorCode: "9999999", message: "Shipment has already been cancelled." },
   ]) {
     answer = () => Response.json({ errors: [mixed] }, { status: 400 });

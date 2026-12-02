@@ -862,8 +862,9 @@ export class StoreShipping extends DurableObject<Env> {
       if (hasBoundEvent) {
         this.sql.exec("UPDATE label_events SET acked_at = ? WHERE acked_at IS NULL AND label_id = ?", now, labelId);
       } else {
-        // Pre-label_id rows only: retire at most ONE oldest unacked unbound event for the tuple
-        // so an independent pre-upgrade recordLabel event sharing the tuple is preserved.
+        // Pre-label_id rows only: retire at most ONE oldest unacked unbound event for the tuple,
+        // and only when Commerce has not already acknowledged a legacy event on this tuple (so an
+        // independent pre-upgrade recordLabel event sharing the tuple is never wiped out).
         this.sql.exec(
           `UPDATE label_events SET acked_at = ?
             WHERE event_id = (
@@ -871,11 +872,16 @@ export class StoreShipping extends DurableObject<Env> {
               WHERE acked_at IS NULL AND label_id IS NULL
                 AND order_id = ? AND version = ? AND tracking = ?
                 AND NOT EXISTS (
+                  SELECT 1 FROM label_events a
+                  WHERE a.order_id = ? AND a.version = ? AND a.tracking = ?
+                    AND a.label_id IS NULL AND a.acked_at IS NOT NULL
+                )
+                AND NOT EXISTS (
                   SELECT 1 FROM labels WHERE order_id = ? AND version = ? AND tracking = ? AND status = 'bought' AND label_id <> ?
                 )
               ORDER BY seq ASC LIMIT 1
             )`,
-          now, row.order_id, row.version, row.tracking, row.order_id, row.version, row.tracking, labelId);
+          now, row.order_id, row.version, row.tracking, row.order_id, row.version, row.tracking, row.order_id, row.version, row.tracking, labelId);
       }
       if (!row.test) await this.queueTracking(labelId, row.tracking, "remove");
       return ok({ labelId, refund });
@@ -1190,11 +1196,20 @@ export class StoreShipping extends DurableObject<Env> {
             OR (label_id IS NOT NULL AND NOT EXISTS (
               SELECT 1 FROM labels WHERE labels.label_id = label_events.label_id
             ) AND NOT EXISTS (
-              SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id AND labels.version = label_events.version
+              SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id
                 AND labels.tracking = label_events.tracking AND labels.status = 'cancel_pending'
+            ) AND (
+              NOT EXISTS (
+                SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id
+                  AND labels.tracking = label_events.tracking AND labels.status = 'cancelled'
+              )
+              OR EXISTS (
+                SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id
+                  AND labels.tracking = label_events.tracking AND labels.status = 'bought'
+              )
             ))
             OR (label_id IS NULL AND NOT EXISTS (
-              SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id AND labels.version = label_events.version
+              SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id
                 AND labels.tracking = label_events.tracking AND labels.status = 'cancel_pending'
             ) AND (
               NOT EXISTS (
@@ -1204,6 +1219,10 @@ export class StoreShipping extends DurableObject<Env> {
               OR EXISTS (
                 SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id AND labels.version = label_events.version
                   AND labels.tracking = label_events.tracking AND labels.status = 'bought'
+              )
+              OR EXISTS (
+                SELECT 1 FROM label_events a WHERE a.order_id = label_events.order_id AND a.version = label_events.version
+                  AND a.tracking = label_events.tracking AND a.label_id IS NULL AND a.acked_at IS NOT NULL
               )
             ))
           )

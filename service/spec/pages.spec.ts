@@ -108,11 +108,13 @@ test("an order advancing to v2 keeps an unresolved v1 bought or cancel_pending l
   }
 });
 
-test("a completed order with a cancelled completed-tracking label does not fall back to an older cancel_pending label, even with shared tracking", () => {
-  const olderPending: Label = { ...label, labelId: "label:old", version: 1, tracking: label.tracking, status: "cancel_pending" };
-  const cancelledCompleted: Label = { ...label, labelId: "label:done", version: 1, tracking: label.tracking, status: "cancelled" };
-  const completed: OrderSummary = { ...summary, labels: [olderPending, cancelledCompleted] };
+test("a completed order with a cancelled completed-tracking label does not fall back to an older cancel_pending label or post-completion repurchase sharing tracking", () => {
+  const olderPending: Label = { ...label, labelId: "label:old", version: 1, tracking: label.tracking, createdAt: "2026-11-10T23:00:00Z", status: "cancel_pending" };
+  const cancelledCompleted: Label = { ...label, labelId: "label:done", version: 1, tracking: label.tracking, createdAt: "2026-11-11T00:00:00Z", status: "cancelled" };
+  const postCompletionBuy: Label = { ...label, labelId: "label:post", version: 1, tracking: label.tracking, createdAt: "2026-11-11T00:05:00Z", status: "bought" };
+  const completed: OrderSummary = { ...summary, labels: [olderPending, cancelledCompleted, postCompletionBuy] };
   const list = ordersPage("site:one", "owner@example.test", [completed]);
   expect(list).toContain("Completed");
   expect(list).not.toContain("Cancellation unconfirmed");
+  expect(list).not.toContain("Label bought");
 });

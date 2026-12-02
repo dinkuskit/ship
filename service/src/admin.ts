@@ -66,11 +66,20 @@ function orderLabel(order: OrderSummary["order"], labels: Label[]): Label | null
   // Any unresolved label (bought or cancel_pending) stays the order's label even when
   // Commerce advances the order version, so Check cancellation / Cancel stay reachable
   // and no second label is offered until it resolves (ship#119). Once Commerce has
-  // completed the order with a specific tracking number, check the newest label with
-  // that tracking (including cancelled rows) so cancelling it returns null rather than
-  // surfacing an older label that happened to share the same tracking number.
+  // completed the order with a specific tracking number, check matching labels created
+  // at or before completed.at (including cancelled rows) so neither an older duplicate
+  // nor a post-completion repurchase sharing tracking is wrongly targeted.
   if (order.status === "completed" && order.completed?.tracking) {
-    const matched = [...labels].reverse().find(label => label.tracking === order.completed?.tracking);
+    const matching = labels.filter(label => label.tracking === order.completed?.tracking);
+    const completedMs = Date.parse(order.completed.at);
+    const atOrBefore = Number.isFinite(completedMs)
+      ? matching.filter(label => {
+          const createdMs = Date.parse(label.createdAt);
+          return !Number.isFinite(createdMs) || createdMs <= completedMs;
+        })
+      : matching;
+    const candidates = atOrBefore.length > 0 ? atOrBefore : matching.length === 1 ? matching : [];
+    const matched = candidates.at(-1);
     return matched && matched.status !== "cancelled" ? matched : null;
   }
   const unresolved = labels.filter(label => label.status === "bought" || label.status === "cancel_pending");

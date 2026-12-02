@@ -103,6 +103,9 @@ async function openOrder(hosted: Ship, orderId: string, extra: Partial<OrderView
                 label: { ...refreshedLabel, status: "cancel_pending" },
                 labels: order.labels.map(item => item.labelId === refreshedLabel.labelId ? { ...item, status: "cancel_pending" } : item),
               };
+            } else if (retryError instanceof ShipError && retryError.code === "LABEL_CANCELLED") {
+              return problemPage(hosted.siteId, "Order changed while opening",
+                "This label was cancelled while the order was opening. Try again to see the latest labels.");
             }
           }
         }

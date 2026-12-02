@@ -321,9 +321,16 @@ function pitneyPrimaryWords(record: Record<string, unknown>): string[] {
   return [record.message, record.errorDescription].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
 }
 
-/** All carrier error text fields, scanned for uncertainty/ambiguity markers before classifying. */
+/** All carrier error text fields, scanned for uncertainty and cross-outcome contradictions. */
 function pitneyAllWords(record: Record<string, unknown>): string[] {
-  return [record.message, record.errorDescription, record.additionalInfo].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+  return [record.message, record.errorDescription, record.additionalInfo, record.moreInformation]
+    .filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+}
+
+/** Supplementary carrier error fields (used to reject contradictory or disagreeing code-only replies). */
+function pitneySupplementaryWords(record: Record<string, unknown>): string[] {
+  return [record.additionalInfo, record.moreInformation]
+    .filter((value): value is string => typeof value === "string" && value.trim().length > 0);
 }
 
 /** Normalizes a carrier error string for anchored classification. */
@@ -341,6 +348,12 @@ function hasErrorCode(record: Record<string, unknown>): boolean {
  * both confirmed-cancel and still-valid classification so the label stays cancel_pending.
  */
 const UNCERTAIN_CARRIER_TEXT = /\b(?:cannot\s+(?:determine|confirm|verify)|unable\s+to|could\s+not\s+(?:determine|verify|confirm)|not\s+(?:confirmed|passed|voided|cancell?ed|been)|unconfirmed|has\s+not|whether|unknown|uncertain|not\s+sure|may\s+have|might\s+have)\b/i;
+
+/** Cross-outcome wording indicating cancellation/void/refund — disqualifies `labelStillValid`. */
+const CONTRADICTS_STILL_VALID = /\b(?:cancell?ed|voided|refund(?:ed)?|cancell?ation)\b/i;
+
+/** Cross-outcome wording indicating an active/used/unvoidable shipment — disqualifies `alreadyCancelled`. */
+const CONTRADICTS_ALREADY_CANCELLED = /\b(?:still\s+(?:active|valid|live)|already\s+(?:manifested|used|scanned|shipped|delivered|in\s+transit)|time\s+limit|void\s+window|cannot\s+(?:be\s+)?(?:void(?:ed)?|cancell?(?:ed)?)|no\s+longer\s+be\s+(?:voided|cancell?ed))\b/i;
 
 function payloadHasUncertainty(records: Record<string, unknown>[]): boolean {
   return records.some(record => pitneyAllWords(record).some(text => UNCERTAIN_CARRIER_TEXT.test(text)));
@@ -365,12 +378,15 @@ const STILL_VALID_TEXT = /^(?:(?:the\s+|this\s+)?(?:cancel\s*shipment|void(?:\s+
 function alreadyCancelled(body: unknown): boolean {
   const records = pitneyErrors(body);
   if (records.length === 0 || payloadHasUncertainty(records)) return false;
+  if (records.some(record => pitneyAllWords(record).some(text => CONTRADICTS_ALREADY_CANCELLED.test(text) || STILL_VALID_TEXT.test(normalizeCarrierText(text))))) return false;
   return records.every(record => {
     const code = pitneyCode(record);
     const words = pitneyPrimaryWords(record);
     const textMatches = words.length > 0 && words.every(text => ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text)));
     if (code !== null && ALREADY_CANCELLED_CODES.has(code)) {
-      return words.length === 0 || textMatches;
+      if (words.length > 0) return textMatches;
+      const extra = pitneySupplementaryWords(record);
+      return extra.length === 0 || extra.every(text => ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text)));
     }
     return !hasErrorCode(record) && textMatches;
   });
@@ -385,12 +401,15 @@ function alreadyCancelled(body: unknown): boolean {
 function labelStillValid(body: unknown): boolean {
   const records = pitneyErrors(body);
   if (records.length === 0 || payloadHasUncertainty(records)) return false;
+  if (records.some(record => pitneyAllWords(record).some(text => CONTRADICTS_STILL_VALID.test(text) || ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text))))) return false;
   return records.every(record => {
     const code = pitneyCode(record);
     const words = pitneyPrimaryWords(record);
     const textMatches = words.length > 0 && words.every(text => STILL_VALID_TEXT.test(normalizeCarrierText(text)));
     if (code === STILL_VALID_CODE) {
-      return words.length === 0 || textMatches;
+      if (words.length > 0) return textMatches;
+      const extra = pitneySupplementaryWords(record);
+      return extra.length === 0 || extra.every(text => STILL_VALID_TEXT.test(normalizeCarrierText(text)));
     }
     return !hasErrorCode(record) && textMatches;
   });

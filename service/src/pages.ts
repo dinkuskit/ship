@@ -71,10 +71,19 @@ function liveLabel(summary: OrderSummary): Label | undefined {
   // Any unresolved label (bought or cancel_pending) stays live even when Commerce
   // advances the order version, so the order offers Check cancellation / Cancel and
   // no replacement until it resolves (ship#119). Once completed with a specific
-  // tracking number, check the newest label with that tracking (including cancelled)
-  // so cancelling it returns undefined rather than an older duplicate-tracking label.
+  // tracking number, check matching labels created at or before completed.at (including
+  // cancelled rows) so neither an older duplicate nor a post-completion repurchase is chosen.
   if (summary.order.status === "completed" && summary.order.completed?.tracking) {
-    const matched = [...summary.labels].reverse().find(label => label.tracking === summary.order.completed?.tracking);
+    const matching = summary.labels.filter(label => label.tracking === summary.order.completed?.tracking);
+    const completedMs = Date.parse(summary.order.completed.at);
+    const atOrBefore = Number.isFinite(completedMs)
+      ? matching.filter(label => {
+          const createdMs = Date.parse(label.createdAt);
+          return !Number.isFinite(createdMs) || createdMs <= completedMs;
+        })
+      : matching;
+    const candidates = atOrBefore.length > 0 ? atOrBefore : matching.length === 1 ? matching : [];
+    const matched = candidates.at(-1);
     return matched && matched.status !== "cancelled" ? matched : undefined;
   }
   const unresolved = summary.labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
