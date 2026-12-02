@@ -301,15 +301,44 @@ const ALREADY_CANCELLED_CODES = new Set(["1070003", "1070026", "1090011"]);
  * a cancel has gone through; that answer is "already initiated".
  */
 const STILL_VALID_CODE = "1070001";
+/** Status/refundStatus strings that confirm a cancellation or refund at Pitney Bowes. */
+const CANCELLED_STATUSES = new Set(["CANCELLED", "CANCELED", "VOIDED", "INITIATED", "APPROVED"]);
 
 const KNOWN_TEXT_FIELDS = ["message", "errorDescription", "additionalInfo", "moreInformation", "error"] as const;
 const KNOWN_ERROR_FIELDS = [...KNOWN_TEXT_FIELDS, "errorCode"] as const;
 
-function validateErrorRecord(record: Record<string, unknown>): boolean {
+type CancelStatusKind = "cancelled" | "none" | "conflict";
+
+/** Classifies status and refundStatus fields on a root or error record; any unexpected value is a conflict. */
+function readCancelStatus(record: Record<string, unknown>, httpStatus?: number): CancelStatusKind {
+  let sawCancelled = false;
+  const status = record.status;
+  if (status !== undefined && status !== null) {
+    if (typeof status === "number" && httpStatus !== undefined && status === httpStatus) {
+      // Numeric HTTP status mirror (e.g. { status: 400 }) carries no shipment cancel status.
+    } else if (typeof status === "string" && CANCELLED_STATUSES.has(status)) {
+      sawCancelled = true;
+    } else {
+      return "conflict";
+    }
+  }
+  const refundStatus = record.refundStatus;
+  if (refundStatus !== undefined && refundStatus !== null) {
+    if (typeof refundStatus === "string" && CANCELLED_STATUSES.has(refundStatus)) {
+      sawCancelled = true;
+    } else {
+      return "conflict";
+    }
+  }
+  return sawCancelled ? "cancelled" : "none";
+}
+
+function validateErrorRecord(record: Record<string, unknown>, httpStatus?: number): boolean {
   for (const field of KNOWN_ERROR_FIELDS) {
     const value = record[field];
     if (value !== undefined && value !== null && typeof value !== "string") return false;
   }
+  if (readCancelStatus(record, httpStatus) === "conflict") return false;
   return true;
 }
 
@@ -322,9 +351,12 @@ function hasAnyRootErrorField(record: Record<string, unknown>): boolean {
   });
 }
 
-function pitneyErrors(body: unknown): Record<string, unknown>[] | null {
-  if (typeof body !== "object" || body === null || Array.isArray(body)) return [];
+function pitneyErrors(body: unknown, httpStatus?: number): { records: Record<string, unknown>[]; sawCancelledStatus: boolean } | null {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return { records: [], sawCancelledStatus: false };
   const root = body as Record<string, unknown>;
+  const rootStatus = readCancelStatus(root, httpStatus);
+  if (rootStatus === "conflict") return null;
+  let sawCancelledStatus = rootStatus === "cancelled";
   const parsed: Record<string, unknown>[] = [];
   if ("errors" in root && root.errors !== undefined) {
     if (!Array.isArray(root.errors)) return null;
@@ -333,7 +365,8 @@ function pitneyErrors(body: unknown): Record<string, unknown>[] | null {
         parsed.push({ message: error });
       } else if (typeof error === "object" && error !== null && !Array.isArray(error)) {
         const record = error as Record<string, unknown>;
-        if (!validateErrorRecord(record)) return null;
+        if (!validateErrorRecord(record, httpStatus)) return null;
+        if (readCancelStatus(record, httpStatus) === "cancelled") sawCancelledStatus = true;
         parsed.push(record);
       } else {
         return null;
@@ -341,25 +374,16 @@ function pitneyErrors(body: unknown): Record<string, unknown>[] | null {
     }
   }
   if (hasAnyRootErrorField(root)) {
-    if (!validateErrorRecord(root)) return null;
+    if (!validateErrorRecord(root, httpStatus)) return null;
     parsed.push(root);
   }
-  return parsed;
+  return { records: parsed, sawCancelledStatus };
 }
 
 function pitneyCode(record: Record<string, unknown>): string | null {
   const code = record.errorCode;
   if (typeof code === "string" && /^[0-9]{7}$/.test(code)) return code;
   return null;
-}
-
-/** True when a 4xx body carries a conflicting or unexpected status/refundStatus field (e.g. VOIDED alongside 1070001). */
-function hasConflictingCancelStatus(body: unknown, httpStatus: number): boolean {
-  if (typeof body !== "object" || body === null || Array.isArray(body)) return false;
-  const record = body as Record<string, unknown>;
-  if (record.status !== undefined && record.status !== null && record.status !== httpStatus) return true;
-  if (record.refundStatus !== undefined && record.refundStatus !== null) return true;
-  return false;
 }
 
 /** True when a 2xx body also carries any errors array/value or error code/message field. */
@@ -410,10 +434,10 @@ const ALREADY_CANCELLED_TEXT = /^(?:(?:the\s+|this\s+)?(?:shipment|label|parcel|
 const STILL_VALID_TEXT = /^(?:(?:the\s+|this\s+)?(?:cancel\s*shipment|void(?:\s+shipment)?)\s+(?:time\s+limit|window)\s+has\s+(?:passed|expired))$/i;
 
 /** PB's words or error code name a label that is already cancelled or voided: a retry after a lost reply. */
-function alreadyCancelled(body: unknown): boolean {
-  const records = pitneyErrors(body);
-  if (!records || records.length === 0) return false;
-  return records.every(record => {
+function alreadyCancelled(body: unknown, httpStatus?: number): boolean {
+  const parsed = pitneyErrors(body, httpStatus);
+  if (!parsed || parsed.records.length === 0) return false;
+  return parsed.records.every(record => {
     const code = pitneyCode(record);
     const words = pitneyAllWords(record);
     const allTextMatches = words.length > 0 && words.every(text => ALREADY_CANCELLED_TEXT.test(normalizeCarrierText(text)));
@@ -427,12 +451,12 @@ function alreadyCancelled(body: unknown): boolean {
 /**
  * PB found this shipment and showed it is still a live label: the void window
  * has passed. Every non-empty text field across the payload must match; any
- * unrecognized, uncertain, or contradictory message or additionalInfo fails closed.
+ * unrecognized, uncertain, contradictory, or voided-status field fails closed.
  */
-function labelStillValid(body: unknown): boolean {
-  const records = pitneyErrors(body);
-  if (!records || records.length === 0) return false;
-  return records.every(record => {
+function labelStillValid(body: unknown, httpStatus?: number): boolean {
+  const parsed = pitneyErrors(body, httpStatus);
+  if (!parsed || parsed.records.length === 0 || parsed.sawCancelledStatus) return false;
+  return parsed.records.every(record => {
     const code = pitneyCode(record);
     const words = pitneyAllWords(record);
     const allTextMatches = words.length > 0 && words.every(text => STILL_VALID_TEXT.test(normalizeCarrierText(text)));
@@ -469,22 +493,21 @@ export async function voidLabel(config: PbConfig, shipmentId: string): Promise<s
     throw new PitneyError("refused", refusalText(answer));
   }
   if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
-    if (hasConflictingCancelStatus(answer, response.status)) {
-      throw new PitneyError("refused", refusalText(answer), null, false);
-    }
-    const cancelled = alreadyCancelled(answer);
-    const stillValid = labelStillValid(answer);
+    const cancelled = alreadyCancelled(answer, response.status);
+    const stillValid = labelStillValid(answer, response.status);
     if (cancelled && !stillValid) return "INITIATED";
     throw new PitneyError("refused", refusalText(answer), null, stillValid && !cancelled);
   }
   const status = answer?.status;
+  const topStatusValid = typeof status === "string" && CANCELLED_STATUSES.has(status);
+  const rootCancelStatus = answer && typeof answer === "object" && !Array.isArray(answer) ? readCancelStatus(answer) : "conflict";
   const hasErrors = hasErrorPayload(answer);
-  if (response.ok && !hasErrors && (status === "CANCELLED" || status === "CANCELED" || status === "VOIDED")) return "INITIATED";
-  if (!response.ok || hasErrors || (status !== "INITIATED" && status !== "APPROVED")) {
-    console.error("ship pitney cancel unconfirmed", JSON.stringify({ status: response.status }));
-    throw new PitneyError("unknown", "Pitney Bowes did not confirm the cancel, so Ship does not know yet whether this label is cancelled.");
+  const agreeingCancelledPayload = hasErrors && alreadyCancelled(answer) && !labelStillValid(answer);
+  if (response.ok && topStatusValid && rootCancelStatus === "cancelled" && (!hasErrors || agreeingCancelledPayload)) {
+    return status === "INITIATED" || status === "APPROVED" ? status : "INITIATED";
   }
-  return status;
+  console.error("ship pitney cancel unconfirmed", JSON.stringify({ status: response.status }));
+  throw new PitneyError("unknown", "Pitney Bowes did not confirm the cancel, so Ship does not know yet whether this label is cancelled.");
 }
 
 /** Downloads the label PDF PB made; its link only lasts about a day, so Ship keeps a copy. */

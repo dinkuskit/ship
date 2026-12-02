@@ -103,11 +103,12 @@ function orderLabel(summary: OrderSummary): Label | null {
     if (deliveredBefore.length !== 1) return null;
     return deliveredBefore[0]!.status !== "cancelled" ? deliveredBefore[0]! : null;
   }
-  const unresolved = labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
   if (order.status === "completed") {
-    const eligible = observedAtOrBefore(labelsAtOrBefore(unresolved, order.completed?.at), order.completed?.at, labelDeliveredAt);
-    return eligible.length === 1 ? eligible[0]! : null;
+    const eligible = observedAtOrBefore(labelsAtOrBefore(labels, order.completed?.at), order.completed?.at, labelDeliveredAt);
+    if (eligible.length !== 1) return null;
+    return eligible[0]!.status !== "cancelled" ? eligible[0]! : null;
   }
+  const unresolved = labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
   const pending = [...unresolved].reverse().find(label => label.status === "cancel_pending");
   if (pending) return pending;
   const current = [...unresolved].reverse().find(label => label.version === order.version);

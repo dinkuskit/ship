@@ -106,11 +106,12 @@ function liveLabel(summary: OrderSummary): Label | undefined {
     if (deliveredBefore.length !== 1) return undefined;
     return deliveredBefore[0]!.status !== "cancelled" ? deliveredBefore[0]! : undefined;
   }
-  const unresolved = summary.labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
   if (summary.order.status === "completed") {
-    const eligible = observedAtOrBefore(labelsAtOrBefore(unresolved, summary.order.completed?.at), summary.order.completed?.at, summary.labelDeliveredAt);
-    return eligible.length === 1 ? eligible[0] : undefined;
+    const eligible = observedAtOrBefore(labelsAtOrBefore(summary.labels, summary.order.completed?.at), summary.order.completed?.at, summary.labelDeliveredAt);
+    if (eligible.length !== 1) return undefined;
+    return eligible[0]!.status !== "cancelled" ? eligible[0] : undefined;
   }
+  const unresolved = summary.labels.filter(label => label.status === "bought" || label.status === "cancel_pending");
   return [...unresolved].reverse().find(label => label.status === "cancel_pending")
     ?? [...unresolved].reverse().find(label => label.version === summary.order.version)
     ?? unresolved.at(-1);

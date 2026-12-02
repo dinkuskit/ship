@@ -147,6 +147,9 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     { status: "INITIATED", errors: [{ errorCode: "1070001" }] },
     { status: ["VOIDED"], errors: [{ errorCode: "1070001" }] },
     { refundStatus: "INITIATED", errors: [{ errorCode: "1070001" }] },
+    { errors: [{ errorCode: "1070001", status: "VOIDED" }] },
+    { errors: [{ errorCode: "1070001", refundStatus: "INITIATED" }] },
+    { errors: [{ errorCode: "1070003", refundStatus: "DENIED" }] },
     { status: "ACTIVE", errors: [{ errorCode: "1070003" }] },
   ]) {
     answer = () => Response.json(rootMixed, { status: 400 });
@@ -159,6 +162,9 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     () => Response.json({}, { status: 408 }),
     () => Response.json({}, { status: 429 }),
     () => Response.json({ carrier: "USPS", status: "SOMETHING_ELSE" }),
+    () => Response.json({ carrier: "USPS", status: "APPROVED", refundStatus: "DENIED" }),
+    () => Response.json({ carrier: "USPS", status: "INITIATED", refundStatus: "REJECTED" }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", refundStatus: ["INITIATED"] }),
     () => Response.json({ carrier: "USPS", status: "VOIDED", errors: [{ errorCode: "1070001" }] }),
     () => Response.json({ carrier: "USPS", status: "INITIATED", errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }),
     () => Response.json({ carrier: "USPS", status: "APPROVED", errorCode: "1070001" }),
@@ -180,14 +186,18 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
     answer = () => Response.json({ errors: [{ message: cancelledText }] }, { status: 400 });
     await expect(voidLabel(config, "shipment-1"), cancelledText).resolves.toBe("INITIATED");
   }
-  // The documented code counts even when the words do not say cancelled, including root-only or agreeing root error text.
-  for (const confirmed of [
-    { errors: [{ errorCode: "1070003", errorDescription: "Refund for transaction already posted!" }] },
-    { errorCode: "1070003" },
-    { errorCode: "1070003", errorDescription: "Refund for transaction already posted!" },
-    { errors: [{ errorCode: "1070003" }], error: "Shipment has already been cancelled." },
-  ]) {
-    answer = () => Response.json(confirmed, { status: 400 });
-    await expect(voidLabel(config, "shipment-1"), JSON.stringify(confirmed)).resolves.toBe("INITIATED");
+  // Agreeing cancellation signals (400 or 200) confirm cancellation rather than stranding cancel_pending.
+  for (const [httpStatus, confirmed, expected] of [
+    [400, { errors: [{ errorCode: "1070003", errorDescription: "Refund for transaction already posted!" }] }, "INITIATED"],
+    [400, { errorCode: "1070003" }, "INITIATED"],
+    [400, { errorCode: "1070003", errorDescription: "Refund for transaction already posted!" }, "INITIATED"],
+    [400, { errors: [{ errorCode: "1070003" }], error: "Shipment has already been cancelled." }, "INITIATED"],
+    [400, { status: "VOIDED", errors: [{ errorCode: "1070003" }] }, "INITIATED"],
+    [400, { errors: [{ errorCode: "1070003", status: "VOIDED" }] }, "INITIATED"],
+    [200, { status: "VOIDED", message: "Shipment has already been cancelled." }, "INITIATED"],
+    [200, { status: "APPROVED", refundStatus: "INITIATED" }, "APPROVED"],
+  ] as const) {
+    answer = () => Response.json(confirmed, { status: httpStatus });
+    await expect(voidLabel(config, "shipment-1"), `${httpStatus} ${JSON.stringify(confirmed)}`).resolves.toBe(expected);
   }
 });

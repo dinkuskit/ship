@@ -201,13 +201,20 @@ export function addLabelEventColumns(sql: SqlStorage): void {
   if (added.has("retired")) {
     const hasLabels = sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'labels'").toArray().length > 0;
     if (hasLabels) {
-      // One-shot upgrade backfill when the retired column is first added: mark already-bound
-      // legacy cancel-retired events (acked_at = cancelled_at without polled_at) as retired = 1.
+      // One-shot upgrade backfill when the retired column is first added: mark legacy
+      // cancel-retired events (bound or NULL-id with acked_at = cancelled_at and no polled_at) as retired = 1.
       sql.exec(`UPDATE label_events SET retired = 1
-        WHERE retired = 0 AND polled_at IS NULL AND acked_at IS NOT NULL AND label_id IS NOT NULL
-          AND EXISTS (
-            SELECT 1 FROM labels l
-            WHERE l.label_id = label_events.label_id AND l.status = 'cancelled' AND l.cancelled_at = label_events.acked_at
+        WHERE retired = 0 AND polled_at IS NULL AND acked_at IS NOT NULL
+          AND (
+            (label_id IS NOT NULL AND EXISTS (
+              SELECT 1 FROM labels l
+              WHERE l.label_id = label_events.label_id AND l.status = 'cancelled' AND l.cancelled_at = label_events.acked_at
+            ))
+            OR (label_id IS NULL AND EXISTS (
+              SELECT 1 FROM labels l
+              WHERE l.order_id = label_events.order_id AND l.version = label_events.version
+                AND l.tracking = label_events.tracking AND l.status = 'cancelled' AND l.cancelled_at = label_events.acked_at
+            ))
           )`);
     }
   }
@@ -512,28 +519,54 @@ export class StoreShipping extends DurableObject<Env> {
   /**
    * Earliest time Commerce observed each label's event (first poll or acknowledgement),
    * excluding unpolled events retired on cancel (retired = 1 or legacy acked_at = cancelled_at).
-   * Preserves observations on pre-upgrade (label_id IS NULL) events for labels without a bound event.
+   * Indexed O(E + L) over order labels, keeping the minimum observation timestamp per label.
    */
   private deliveredLabelsFor(orderId: string, labels: Label[]): Record<string, string> {
     const rows = this.sql.exec<{ label_id: string | null; version: number; tracking: string; polled_at: string | null; acked_at: string | null; retired: number }>(
       "SELECT label_id, version, tracking, polled_at, acked_at, retired FROM label_events WHERE order_id = ? ORDER BY seq ASC", orderId).toArray();
-    const byId = new Map(labels.map(label => [label.labelId, label]));
+    const byId = new Map<string, Label>();
     const boundIds = new Set<string>();
     for (const row of rows) if (row.label_id !== null) boundIds.add(row.label_id);
+    const unboundByKey = new Map<string, Label[]>();
+    const cancelledAtByKey = new Map<string, Set<string>>();
+    for (const label of labels) {
+      byId.set(label.labelId, label);
+      const key = `${label.version}\0${label.tracking}`;
+      if (label.status === "cancelled" && label.cancelledAt !== null) {
+        let times = cancelledAtByKey.get(key);
+        if (!times) { times = new Set(); cancelledAtByKey.set(key, times); }
+        times.add(label.cancelledAt);
+      }
+      if (!boundIds.has(label.labelId)) {
+        let bucket = unboundByKey.get(key);
+        if (!bucket) { bucket = []; unboundByKey.set(key, bucket); }
+        bucket.push(label);
+      }
+    }
     const out: Record<string, string> = {};
+    const recordEarliest = (labelId: string, deliveredAt: string) => {
+      const prev = out[labelId];
+      if (!prev) { out[labelId] = deliveredAt; return; }
+      const nextMs = Date.parse(deliveredAt), prevMs = Date.parse(prev);
+      if (Number.isFinite(nextMs) && Number.isFinite(prevMs) ? nextMs < prevMs : deliveredAt < prev) {
+        out[labelId] = deliveredAt;
+      }
+    };
     for (const row of rows) {
       if (row.polled_at === null && (row.acked_at === null || row.retired !== 0)) continue;
       const deliveredAt = row.polled_at ?? row.acked_at!;
       if (row.label_id !== null) {
         const label = byId.get(row.label_id);
         if (row.polled_at === null && label?.status === "cancelled" && label.cancelledAt !== null && row.acked_at === label.cancelledAt) continue;
-        out[row.label_id] ??= deliveredAt;
+        recordEarliest(row.label_id, deliveredAt);
       } else {
-        for (const label of labels) {
-          if (boundIds.has(label.labelId) || label.version !== row.version || label.tracking !== row.tracking) continue;
-          if (row.polled_at === null && label.status === "cancelled" && label.cancelledAt !== null && row.acked_at === label.cancelledAt) continue;
-          out[label.labelId] ??= deliveredAt;
-        }
+        const key = `${row.version}\0${row.tracking}`;
+        // A legacy unpolled event whose acked_at equals a cancelled label's cancelled_at
+        // was retired on cancel — never credit that timestamp to a later unbound label.
+        if (row.polled_at === null && row.acked_at !== null && cancelledAtByKey.get(key)?.has(row.acked_at)) continue;
+        const bucket = unboundByKey.get(key);
+        if (!bucket) continue;
+        for (const label of bucket) recordEarliest(label.labelId, deliveredAt);
       }
     }
     return out;
@@ -1248,10 +1281,28 @@ export class StoreShipping extends DurableObject<Env> {
               )
             )
             OR (
-              label_id IS NULL AND NOT EXISTS (
-                SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id
-                  AND labels.version = label_events.version AND labels.tracking = label_events.tracking
-                  AND (labels.status = 'cancel_pending' OR (labels.status = 'cancelled' AND (labels.cancelled_at IS NULL OR label_events.created_at <= labels.cancelled_at)))
+              label_id IS NULL AND (
+                NOT EXISTS (
+                  SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id
+                    AND labels.tracking = label_events.tracking AND labels.status IN ('cancel_pending', 'cancelled')
+                )
+                OR (
+                  NOT EXISTS (
+                    SELECT 1 FROM labels WHERE labels.order_id = label_events.order_id
+                      AND labels.tracking = label_events.tracking AND labels.status = 'cancel_pending'
+                  )
+                  AND EXISTS (
+                    SELECT 1 FROM labels b WHERE b.order_id = label_events.order_id
+                      AND b.version = label_events.version AND b.tracking = label_events.tracking
+                      AND b.status = 'bought' AND label_events.created_at >= b.created_at
+                      AND NOT EXISTS (SELECT 1 FROM label_events be WHERE be.label_id = b.label_id)
+                      AND NOT EXISTS (
+                        SELECT 1 FROM labels c WHERE c.order_id = b.order_id AND c.version = b.version
+                          AND c.tracking = b.tracking AND c.status = 'cancelled'
+                          AND (c.cancelled_at IS NULL OR b.created_at <= c.cancelled_at)
+                      )
+                  )
+                )
               )
             )
           )

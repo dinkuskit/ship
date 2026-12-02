@@ -191,4 +191,14 @@ test("a completed order rejects sole post-completion buys and prefers Commerce's
     labelDeliveredAt: { "label:early": "2026-11-10T23:00:00Z" },
   }]);
   expect(manualWithPoll).toContain("In transit");
+
+  // Tracking-less completion where BOTH cancelled A and bought B were observed <= completed.at -> fail closed (Completed, not In transit).
+  const manualBothPolled = ordersPage("site:one", "owner@example.test", [{
+    ...summary,
+    order: { ...summary.order, completed: { at: "2026-11-11T00:00:00Z" } },
+    labels: [cancelledCompleted, earlierInTransit],
+    labelDeliveredAt: { "label:done": "2026-11-10T22:30:00Z", "label:early": "2026-11-10T23:00:00Z" },
+  }]);
+  expect(manualBothPolled).toContain("Completed");
+  expect(manualBothPolled).not.toContain("In transit");
 });
