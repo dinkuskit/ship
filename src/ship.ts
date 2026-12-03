@@ -23,6 +23,8 @@ const PASS_REUSE_MARGIN_SECONDS = 30;
 export const passCacheKey = (siteId: string) => `cache:pass:${siteId}`;
 /** What is kept: the pass and a fingerprint of the key it was traded with, never the key itself. */
 interface KeptPass { token: string; key: string }
+/** What a credential resolves to: the pass, and whether it was kept in the KV rather than freshly traded. */
+type Credential = { token: string; kept: boolean };
 
 /** A one-way fingerprint of the store key, so a kept pass is reused only while the plugin still has the same key. */
 export async function keyFingerprint(key: string): Promise<string> {
@@ -209,6 +211,15 @@ export function adminPageFrom(requestUrl: string | undefined): string | null {
 }
 
 /**
+ * Pass trades in flight in this process, keyed by the cache slot and the fingerprint of the key traded
+ * with. Separate page loads start separate `ship` hosts that share only the KV; without this, page loads
+ * at once would each miss the KV and trade the key twice. Entries live only while a trade is in flight,
+ * so nothing stale is ever shared and nothing crosses stores, keys, or Ship origins (the pass URLs are
+ * this module's own constants).
+ */
+const flights = new Map<string, Promise<Credential>>();
+
+/**
  * Hosted Ship for this store. A pass kept in the plugin's KV is reused while it is under a minute
  * old and was traded with the key now in the settings; otherwise the key is traded for a fresh one,
  * which is kept for the next click. A kept pass Ship no longer accepts (401) is dropped and the
@@ -216,16 +227,24 @@ export function adminPageFrom(requestUrl: string | undefined): string | null {
  */
 export function ship(ctx: PluginContext, siteId: string, key: string, adminPage: string | null = null, adminUser: string | null = null): Ship {
   const cacheKey = passCacheKey(siteId);
-  let pass: Promise<{ token: string; kept: boolean }> | undefined;
+  let pass: Promise<Credential> | undefined;
   // The KV is a convenience: a click never fails because the pass could not be kept or read.
-  const fresh = async () => {
+  const fresh = async (): Promise<Credential> => {
     const token = await tradeStoreKey(ctx, siteId, key);
     try {
       await ctx.kv?.set(cacheKey, { token, key: await keyFingerprint(key) } satisfies KeptPass);
     } catch { /* traded per click until the KV answers */ }
     return { token, kept: false };
   };
-  const kept = async () => {
+  const dropKeptPass = async (rejectedToken: string): Promise<void> => {
+    try {
+      if (typeof ctx.kv?.getVersioned === "function" && typeof ctx.kv?.compareAndDelete === "function") {
+        const stored = await ctx.kv.getVersioned<Partial<KeptPass> | null>(cacheKey);
+        if (stored?.value?.token === rejectedToken) await ctx.kv.compareAndDelete(cacheKey, stored.revision);
+      }
+    } catch { /* the KV is a convenience: a retry never fails because the cache could not be read or dropped */ }
+  };
+  const kept = async (): Promise<Credential> => {
     try {
       const stored = await ctx.kv?.get<Partial<KeptPass> | null>(cacheKey);
       if (stored?.key !== await keyFingerprint(key)) throw new ShipError("PASS", "kept for another key");
@@ -234,9 +253,46 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
       return fresh();
     }
   };
-  const credential = () => pass ??= kept();
+  // A cached credential is handed out only while it is inside the reuse window, a rejected trade is
+  // dropped so the next call can retry, and the promise that supplied it is returned with it.
+  async function resolveCredential(current: Promise<Credential>): Promise<{ used: Promise<Credential>; value: Credential }> {
+    let value: Credential;
+    try {
+      value = await current;
+    } catch (error) {
+      if (pass === current) pass = undefined;
+      throw error;
+    }
+    try {
+      admitPass(value.token, siteId, true);
+      return { used: current, value };
+    } catch {
+      if (pass === current) pass = fresh();
+      const used = pass ?? (pass = fresh());
+      try {
+        return { used, value: await used };
+      } catch (error) {
+        if (pass === used) pass = undefined;
+        throw error;
+      }
+    }
+  }
+  async function credential(): Promise<{ used: Promise<Credential>; value: Credential }> {
+    if (pass) return resolveCredential(pass);
+    // Page loads at once share the one in-flight trade for this store and key, in this process.
+    const flightKey = `${cacheKey}:${await keyFingerprint(key)}`;
+    let flight = flights.get(flightKey);
+    if (!flight) {
+      flight = kept();
+      flights.set(flightKey, flight);
+      const done = () => { if (flights.get(flightKey) === flight) flights.delete(flightKey); };
+      flight.then(done, done);
+    }
+    if (!pass) pass = flight;
+    return resolveCredential(flight);
+  }
   async function call(method: "GET" | "POST", path: string, body?: unknown, retried = false): Promise<unknown> {
-    const { token, kept: reused } = await credential();
+    const { used, value: { token, kept: reused } } = await credential();
     admitPass(token, siteId);
     let response: Response;
     try {
@@ -253,13 +309,19 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
     } catch {
       throw new ShipError("NETWORK", "Ship could not be reached. Try again in a moment, or open Ship's own page.");
     }
+    // The status counts however the body reads: a 401 drops only the exact rejected pass from the KV
+    // (atomically via revision check when available, so a delayed 401 never wipes a newer pass) and,
+    // when the call used a kept pass, retries once on a fresh one.
+    if (response.status === 401) {
+      await dropKeptPass(token);
+      if (reused && !retried) {
+        if (pass === used) pass = fresh();
+        return call(method, path, body, true);
+      }
+      if (pass === used) pass = undefined;
+    }
     const answer = await readJson(response);
     if (response.ok) return answer;
-    if (response.status === 401 && reused && !retried) {
-      await ctx.kv?.delete(cacheKey).catch(() => undefined);
-      pass = fresh();
-      return call(method, path, body, true);
-    }
     const error = typeof answer === "object" && answer !== null ? (answer as { error?: { code?: unknown; message?: unknown; retryTransactionId?: unknown } }).error : undefined;
     const code = typeof error?.code === "string" ? error.code : "SHIP", message = typeof error?.message === "string" ? error.message : `Ship answered ${response.status}.`;
     const retry = error?.retryTransactionId;

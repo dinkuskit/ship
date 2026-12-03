@@ -30,6 +30,19 @@ const b64 = value => Buffer.from(JSON.stringify(value)).toString("base64url");
 const pass = (claims = {}) => `${b64({ alg: "ES256" })}.${b64({ iss: "https://dinkuskit.com/account", aud: "dinkus-ship", sub: "biz", site_id: SITE,
   scope: "ship:admin", iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 300, ...claims })}.${b64("sig")}`;
 
+const kvRevisions = new WeakMap();
+function kvState(kv) {
+  let state = kvRevisions.get(kv);
+  if (!state) { state = { next: 1, revisions: new Map() }; kvRevisions.set(kv, state); }
+  return state;
+}
+function kvRevision(kv, name) {
+  const state = kvState(kv);
+  let revision = state.revisions.get(name);
+  if (!revision) { revision = String(state.next++); state.revisions.set(name, revision); }
+  return revision;
+}
+
 /** A host with the plugin's settings, a fake network, the plugin's KV (a Map, or null for a host without one), and an Editor at the Shipping page. */
 function host({ siteId = SITE, key = KEY, ship = {}, passes = () => Response.json({ access_token: pass(), token_type: "Bearer", expires_in: 300 }), role = 40, requestUrl = "",
   kv = new Map(), dinkus = {}, pluginId = "dinkus-ship", siteUrl = "https://shop.example.test", legacy = null, joinable = false, connection = null } = {}) {
@@ -61,7 +74,18 @@ function host({ siteId = SITE, key = KEY, ship = {}, passes = () => Response.jso
         return { applied: true };
       },
     },
-    ...(kv === null ? {} : { kv: { get: async name => kv.has(name) ? kv.get(name) : null, set: async (name, value) => { kv.set(name, value); }, delete: async name => kv.delete(name) } }),
+    ...(kv === null ? {} : { kv: {
+      get: async name => kv.has(name) ? kv.get(name) : null,
+      getVersioned: async name => kv.has(name) ? { value: kv.get(name), revision: kvRevision(kv, name) } : null,
+      set: async (name, value) => { kv.set(name, value); kvState(kv).revisions.set(name, String(kvState(kv).next++)); },
+      compareAndDelete: async (name, expectedRevision) => {
+        if (!kv.has(name) || kvRevision(kv, name) !== expectedRevision) return { applied: false };
+        kv.delete(name);
+        kvState(kv).revisions.delete(name);
+        return { applied: true };
+      },
+      delete: async name => { kvState(kv).revisions.delete(name); return kv.delete(name); },
+    } }),
     http: { fetch: async (url, init) => {
       const body = init?.body ? JSON.parse(init.body) : undefined;
       const adminPage = init?.headers?.["x-ship-admin-page"], adminUser = init?.headers?.["x-ship-admin-user"];
@@ -1393,6 +1417,219 @@ test("until ship.dinkuskit.com lists labels, Label history points to Ship's own 
   const page = text(await h.page({ type: "block_action", action_id: "history" }));
   assert.match(page, /Label history is on Ship's page for now/);
   assert.match(page, /https:\/\/ship.dinkuskit.com\/stores\/site_demo\/orders/);
+});
+
+test("a pass older than the reuse window is refreshed before this page's next call", async () => {
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    // The list is forwarded to one order, so this page load makes two calls on one host instance.
+    const h = host({ ship: {
+      "GET /v1/admin/orders": () => {
+        now += 61_000;  // a minute passes while this page load finishes its first call
+        return Response.json({ orders: [row()], settings, open: "order:abc" });
+      },
+      "GET /v1/admin/orders/order%3Aabc": { order: order(), settings },
+    } });
+    await h.page(load);
+    const firstToken = h.calls.find(call => call.url.endsWith("/v1/admin/orders")).authorization;
+    const orderCall = h.calls.find(call => call.url.endsWith("/v1/admin/orders/order%3Aabc"));
+    assert.ok(orderCall);
+    assert.notEqual(orderCall.authorization, firstToken, "the next call never starts on the minute-old pass");
+    assert.equal(trades(h), 2, "the minute-old pass is traded again");
+    assert.equal(h.kv.get(PASS_KEY).token, orderCall.authorization.slice("Bearer ".length), "the refreshed pass is the one kept and used");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("a failed pass trade does not stick to the page's later calls", async () => {
+  let passTries = 0;
+  const h = host({
+    passes: () => {
+      passTries += 1;
+      if (passTries === 1) throw new Error("offline");
+      return Response.json({ access_token: pass(), token_type: "Bearer", expires_in: 300 });
+    },
+    ship: {
+      "POST /v1/admin/labels/label_1/cancel": { labelId: "label_1", refund: "INITIATED" },
+      "GET /v1/admin/orders/order%3Aabc": { order: order({ label: label(), labels: [label()] }), settings },
+      "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+    },
+  });
+  // The cancel's trade fails; the page still shows the order, reading it on a retried trade.
+  const cancelled = text(await h.page({ type: "block_action", action_id: "cancel:order%3Aabc", value: "label_1" }));
+  assert.match(cancelled, /#1001/, "the order page is read on a fresh trade, not blocked by the rejected one");
+  assert.equal(passTries, 2);
+});
+
+test("a 401 body Ship cannot read still drops the kept pass and retries on a fresh one", async () => {
+  const stale = pass();
+  let fresh = 0;
+  const h = host({
+    kv: new Map([[PASS_KEY, keptPass(stale)]]),
+    // Each trade signs a different pass, so the retry's fresh pass never equals the kept one.
+    passes: () => Response.json({ access_token: pass({ sub: `fresh-${++fresh}` }), token_type: "Bearer", expires_in: 300 }),
+    ship: { "GET /v1/admin/orders": () => h.calls.at(-1).authorization === `Bearer ${stale}`
+      ? new Response("not json", { status: 401 })
+      : Response.json({ orders: [row()], settings }) },
+  });
+  assert.match(text(await h.page(load)), /#1001/);
+  assert.equal(trades(h), 1, "the unreadable 401 still triggered one fresh trade");
+  assert.equal(h.calls.filter(call => call.url.endsWith("/v1/admin/orders")).length, 2, "one refused call, one retry");
+});
+
+test("a delayed 401 never drops a newer pass the cache already holds", async () => {
+  const kv = new Map();
+  const stale = pass({ sub: "old" });
+  kv.set(PASS_KEY, keptPass(stale));
+  const deletes = [];
+  // The first request's refusal arrives only after the second has already refreshed the pass.
+  let release;
+  const gate = new Promise(resolve => release = resolve);
+  let gated = false;
+  const delayed401 = () => Response.json({ error: { code: "UNAUTHORIZED", message: "Pass refused" } }, { status: 401 });
+  const hostA = host({ kv, ship: { "GET /v1/admin/orders": async () => {
+    if (hostA.calls.at(-1).authorization === `Bearer ${stale}`) { gated = true; await gate; return delayed401(); }
+    return Response.json({ orders: [row()], settings });
+  } } });
+  const first = hostA.page(load);
+  while (!gated) await new Promise(resolve => setImmediate(resolve));
+  hostA.ctx.kv.delete = async name => { deletes.push(kv.get(name)?.token); return kv.delete(name); };
+  const hostB = host({ kv, ship: { "GET /v1/admin/orders": () => hostB.calls.at(-1).authorization === `Bearer ${stale}` ? delayed401() : Response.json({ orders: [row()], settings }) } });
+  hostB.ctx.kv.delete = async name => { deletes.push(kv.get(name)?.token); return kv.delete(name); };
+  assert.match(text(await hostB.page(load)), /#1001/);
+  const refreshed = kv.get(PASS_KEY).token;
+  assert.notEqual(refreshed, stale, "the second request refreshes the pass");
+  release();
+  assert.match(text(await first), /#1001/);
+  assert.ok(!deletes.includes(refreshed), "the delayed refusal never deleted the refreshed pass");
+  assert.equal(hostB.calls.filter(call => call.url.endsWith("/v1/admin/orders")).length, 2, "one refused call, one retry");
+});
+
+test("two page loads at once share one pass trade while the cache is empty", async () => {
+  const kv = new Map();
+  let passTries = 0;
+  const parked = [];
+  const passes = () => {
+    passTries += 1;
+    return new Promise(resolve => parked.push(() => resolve(Response.json({ access_token: pass(), token_type: "Bearer", expires_in: 300 }))));
+  };
+  const shipAnswer = { "GET /v1/admin/orders": { orders: [row()], settings } };
+  const first = host({ kv, passes, ship: shipAnswer });
+  const second = host({ kv, passes, ship: shipAnswer });
+  const loads = Promise.all([first.page(load), second.page(load)]);
+  while (parked.length === 0) await new Promise(resolve => setImmediate(resolve));
+  for (const open of parked.splice(0)) open();
+  const [one, two] = await loads;
+  assert.match(text(one), /#1001/);
+  assert.match(text(two), /#1001/);
+  assert.equal(passTries, 1, "concurrent cache misses trade the key once");
+});
+
+test("a failed deadline refresh does not stick: the very next call trades again and succeeds", async () => {
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    let passTries = 0;
+    const h = host({
+      passes: () => {
+        passTries += 1;
+        // Trade 1 (the cancel) succeeds, trade 2 (the deadline refresh) fails, trade 3 recovers.
+        if (passTries === 2) throw new Error("offline");
+        return Response.json({ access_token: pass({ sub: `trade-${passTries}` }), token_type: "Bearer", expires_in: 300 });
+      },
+      ship: {
+        "POST /v1/admin/labels/label_1/cancel": () => {
+          now += 61_000;  // the kept pass crosses the reuse deadline during the first call
+          return Response.json({ labelId: "label_1", refund: "INITIATED" });
+        },
+        "GET /v1/admin/orders/order%3Aabc": { order: order({ label: label(), labels: [label()] }), settings },
+        "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+      },
+    });
+    // The cancel succeeds, reading the order back hits the failed deadline refresh, and the
+    // refusal path's immediate retry (the very next call on this page) must trade cleanly.
+    const cancelled = text(await h.page({ type: "block_action", action_id: "cancel:order%3Aabc", value: "label_1" }));
+    assert.match(cancelled, /#1001/, "the order page is read on a fresh trade, not blocked by the rejected deadline refresh");
+    assert.equal(passTries, 3, "cancel trade, failed deadline refresh, then a clean retry trade");
+    const orderCall = h.calls.findLast(call => call.url.endsWith("/v1/admin/orders/order%3Aabc"));
+    assert.ok(orderCall);
+    assert.equal(h.kv.get(PASS_KEY).token, orderCall.authorization.slice("Bearer ".length), "the recovered pass is the one kept and used");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("delayed 401 compareAndDelete never wipes a freshly rotated pass even after a slow getVersioned snapshot", async () => {
+  const stale = pass({ sub: "old" });
+  const kv = new Map([[PASS_KEY, keptPass(stale)]]);
+  let fresh = 0;
+  const nextPass = () => Response.json({ access_token: pass({ sub: `fresh-${++fresh}` }), token_type: "Bearer", expires_in: 300 });
+  const delayed401 = () => Response.json({ error: { code: "UNAUTHORIZED", message: "Pass refused" } }, { status: 401 });
+  let releaseSnapshot;
+  const snapshotGate = new Promise(resolve => { releaseSnapshot = resolve; });
+  let snapshotted = false;
+  const casOutcomes = [];
+  const hostA = host({
+    kv,
+    passes: nextPass,
+    ship: { "GET /v1/admin/orders": () => hostA.calls.at(-1).authorization === `Bearer ${stale}` ? delayed401() : Response.json({ orders: [row()], settings }) },
+  });
+  const realGetVersioned = hostA.ctx.kv.getVersioned;
+  hostA.ctx.kv.getVersioned = async name => {
+    const snap = await realGetVersioned(name);
+    snapshotted = true;
+    await snapshotGate;
+    return snap;
+  };
+  const realCompareAndDelete = hostA.ctx.kv.compareAndDelete;
+  hostA.ctx.kv.compareAndDelete = async (name, revision) => {
+    const result = await realCompareAndDelete(name, revision);
+    casOutcomes.push({ tokenAtCall: kv.get(name)?.token, result });
+    return result;
+  };
+  // hostA hits 401 on `stale` and snapshots revision 1 before pausing.
+  const first = hostA.page(load);
+  while (!snapshotted) await new Promise(resolve => setImmediate(resolve));
+  // Meanwhile hostB hits 401 on `stale`, evicts it, and rotates KV to a fresh replacement pass (new revision).
+  const hostB = host({
+    kv,
+    passes: nextPass,
+    ship: { "GET /v1/admin/orders": () => hostB.calls.at(-1).authorization === `Bearer ${stale}` ? delayed401() : Response.json({ orders: [row()], settings }) },
+  });
+  assert.match(text(await hostB.page(load)), /#1001/);
+  const rotated = kv.get(PASS_KEY)?.token;
+  assert.ok(rotated && rotated !== stale);
+  // hostA now resumes with its stale snapshot: compareAndDelete must fail CAS and leave `rotated` untouched.
+  releaseSnapshot();
+  assert.match(text(await first), /#1001/);
+  assert.equal(casOutcomes.length, 1);
+  assert.equal(casOutcomes[0].result.applied, false, "stale revision compareAndDelete must not apply");
+  assert.equal(casOutcomes[0].tokenAtCall, rotated, "the rotated pass was still intact when stale CAS ran");
+});
+
+test("401 evicts the rejected pass via compareAndDelete even when the follow-up fresh trade fails", async () => {
+  const stale = pass({ sub: "old" });
+  const kv = new Map([[PASS_KEY, keptPass(stale)]]);
+  let failTrade = true;
+  const h = host({
+    kv,
+    passes: () => {
+      if (failTrade) throw new Error("offline");
+      return Response.json({ access_token: pass({ sub: "recovered" }), token_type: "Bearer", expires_in: 300 });
+    },
+    ship: { "GET /v1/admin/orders": () => h.calls.at(-1).authorization === `Bearer ${stale}`
+      ? Response.json({ error: { code: "UNAUTHORIZED", message: "Pass refused" } }, { status: 401 })
+      : Response.json({ orders: [row()], settings }) },
+  });
+  assert.match(text(await h.page(load)), /DinkusKit\.com could not be reached/);
+  assert.equal(kv.has(PASS_KEY), false, "rejected pass was atomically evicted even though the retry trade failed");
+  failTrade = false;
+  assert.match(text(await h.page(load)), /#1001/);
+  assert.equal(h.calls.filter(call => call.url.endsWith("/v1/admin/orders") && call.authorization === `Bearer ${stale}`).length, 1, "the evicted stale pass is never sent again");
 });
 
 test("a quote that prices only Priority Mail offers only Priority Mail and buys it, never Ground Advantage", async () => {

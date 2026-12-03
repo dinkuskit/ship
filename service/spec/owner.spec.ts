@@ -592,6 +592,164 @@ test("a key set DinkusKit.com cannot serve right now keeps the session in its gr
   expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(303);
 });
 
+test("a key set outage does not lose the replacement refresh token", async () => {
+  const goodJwksUrl = jwksUrl;
+  const cookie = await signedIn();
+  const sent: Record<string, string>[] = [];
+  const answer = tokenAnswer;
+  tokenAnswer = async body => (sent.push(body), answer(body));
+  await age(6 * 60);
+  jwksUrl = `${issuer}/jwks-down`;
+  // The token route still answers, but the pass cannot be verified: the session rides out the grace window.
+  expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(200);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]!.refresh_token).toBe(`refresh-1-${"r".repeat(40)}`);
+  // The key set is back: the next check must use the replacement token the outage issued, or the sign-in is lost.
+  jwksUrl = goodJwksUrl;
+  await age(6 * 60);
+  expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(200);
+  expect(sent[1]!.refresh_token).toBe(`refresh-2-${"r".repeat(40)}`);
+});
+
+test("a replacement refresh token is preserved even when the token route returns a missing or malformed access_token", async () => {
+  const cookie = await signedIn();
+  const sent: Record<string, string>[] = [];
+  const goodAnswer = tokenAnswer;
+  const replacement = `refresh-replacement-${"r".repeat(40)}`;
+  await age(6 * 60);
+  tokenAnswer = async body => {
+    sent.push(body);
+    return Response.json({ access_token: null, refresh_token: replacement });
+  };
+  // Missing/non-string access_token counts as unavailable, stays within grace, and preserves the replacement token.
+  expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(200);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]!.refresh_token).toBe(`refresh-1-${"r".repeat(40)}`);
+  // Once DinkusKit.com recovers, the next check presents the preserved replacement token.
+  tokenAnswer = async body => (sent.push(body), goodAnswer(body));
+  await age(6 * 60);
+  expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(200);
+  expect(sent[1]!.refresh_token).toBe(replacement);
+});
+
+test("preserveRefreshToken never overwrites a newer token or clears a successor's refresh lock, and handles deleted sessions", async () => {
+  await signedIn();
+  const sessionRow = async () => runInDurableObject(shipStore(), async (_, state) =>
+    state.storage.sql.exec<{ session_id: string; refresh_token: string; refreshing_until: number }>(
+      "SELECT session_id, refresh_token, refreshing_until FROM sessions LIMIT 1").toArray()[0] ?? null);
+  const initial = (await sessionRow())!;
+  const store = shipStore();
+  // First refresher acquires lock on token 1; then a successor supersedes the lock (same token, newer lock).
+  await age(6 * 60);
+  const first = (await store.readSession(initial.session_id))!;
+  expect(first.refreshToken).toBe(initial.refresh_token);
+  expect(first.refreshLock).toBeTypeOf("number");
+  const successorLock = first.refreshLock! + 60;
+  await runInDurableObject(store, async (_, state) => {
+    state.storage.sql.exec("UPDATE sessions SET refreshing_until = ? WHERE session_id = ?", successorLock, initial.session_id);
+  });
+  // Late refresher 1 with stale lock cannot overwrite the token or clear successor's lock.
+  expect(await store.preserveRefreshToken(initial.session_id, `stale-replace-${"a".repeat(40)}`, first.refreshToken!, first.refreshLock)).toBe(true);
+  expect(await store.refreshFailed(initial.session_id, first.refreshLock)).toBe(true);
+  const afterStaleLock = (await sessionRow())!;
+  expect(afterStaleLock.refresh_token).toBe(initial.refresh_token);
+  expect(afterStaleLock.refreshing_until).toBe(successorLock);
+  // Once the successor rotates the token and another refresh lock is held, a stale expectedRefreshToken cannot overwrite or unlock either.
+  const newerToken = `refresh-newer-${"b".repeat(40)}`;
+  await runInDurableObject(store, async (_, state) => {
+    state.storage.sql.exec("UPDATE sessions SET refresh_token = ?, refreshing_until = ? WHERE session_id = ?", newerToken, successorLock + 30, initial.session_id);
+  });
+  expect(await store.preserveRefreshToken(initial.session_id, `stale-replace-${"c".repeat(40)}`, initial.refresh_token)).toBe(true);
+  const afterStaleToken = (await sessionRow())!;
+  expect(afterStaleToken.refresh_token).toBe(newerToken);
+  expect(afterStaleToken.refreshing_until).toBe(successorLock + 30);
+  // Deleting the session makes preserveRefreshToken return false and readSession return null cleanly.
+  await store.endSession(initial.session_id);
+  expect(await store.preserveRefreshToken(initial.session_id, `after-delete-${"d".repeat(40)}`, newerToken)).toBe(false);
+  expect(await store.readSession(initial.session_id)).toBeNull();
+  expect(await sessionRow()).toBeNull();
+});
+
+test("signing out while a refresh is in flight does not keep the deleted session alive", async () => {
+  const cookie = await signedIn();
+  await age(6 * 60);
+  let releaseToken!: () => void;
+  const gate = new Promise<void>(resolve => { releaseToken = resolve; });
+  let inFlight!: () => void;
+  const started = new Promise<void>(resolve => { inFlight = resolve; });
+  const goodAnswer = tokenAnswer;
+  tokenAnswer = async body => {
+    inFlight();
+    await gate;
+    return goodAnswer(body);
+  };
+  const pendingRead = request("GET", `/stores/${site}/orders`, { cookie });
+  await started;
+  // Sign out deletes the session while the token refresh is still in flight.
+  expect((await request("POST", "/auth/sign-out", { cookie })).status).toBe(200);
+  releaseToken();
+  expect((await pendingRead).status).toBe(303);
+});
+
+test("a session recovered through an outage still cannot act once access is revoked or the pass names another principal", async () => {
+  const goodJwksUrl = jwksUrl;
+  const goodClaims = ownerClaims;
+  await sendOrder();
+  const cookie = await signedIn();
+  const boxId = await setUp(cookie);
+  const goodAnswer = tokenAnswer;
+  const sent: Record<string, string>[] = [];
+  tokenAnswer = async body => (sent.push(body), goodAnswer(body));
+  // The verifier outage preserves the rotated replacement token, and recovery uses it.
+  await age(6 * 60);
+  jwksUrl = `${issuer}/jwks-down`;
+  expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(200);
+  expect(sent[0]!.refresh_token).toBe(`refresh-1-${"r".repeat(40)}`);
+  jwksUrl = goodJwksUrl;
+  await age(6 * 60);
+  expect((await request("GET", `/stores/${site}/orders`, { cookie })).status).toBe(200);
+  expect(sent[1]!.refresh_token).toBe(`refresh-2-${"r".repeat(40)}`);
+  // With authority intact, a final effect is permitted: this settings save lands.
+  const saved = await request("POST", `/stores/${site}/settings/reply-to`, { cookie, form: { replyTo: "help@example.test" } });
+  expect(saved.status).toBe(303);
+  expect(saved.headers.get("location")).toBe(`/stores/${encodeURIComponent(site)}/settings`);
+  expect((await shipStore().getSettings()).replyTo).toBe("help@example.test");
+  const orderPath = `/stores/${site}/orders/${encodeURIComponent("order:abc")}`;
+  const shipments = () => pbCalls.filter(call => call.method === "POST" && call.url.pathname === "/shippingservices/v1/shipments").length;
+  // Every final effect under broken authority is turned away to sign-in, with nothing changed.
+  const expectNoEffect = async (sessionCookie: string) => {
+    const labelsBefore = (await labels()).length;
+    const shipmentsBefore = shipments();
+    const settingsTry = await request("POST", `/stores/${site}/settings/reply-to`, { cookie: sessionCookie, form: { replyTo: "attacker@example.test" } });
+    const buyTry = await request("POST", `${orderPath}/labels`, { cookie: sessionCookie, form: { version: "1", boxId, weightOz: "28", service: "PM" } });
+    for (const turnedAway of [settingsTry, buyTry]) {
+      expect(turnedAway.status).toBe(303);
+      expect(turnedAway.headers.get("location")).toMatch(new RegExp(`^${issuer.replaceAll(".", "\\.")}/ship-sign-in\\?`));
+    }
+    expect((await shipStore().getSettings()).replyTo).toBe("help@example.test");
+    expect((await labels()).length).toBe(labelsBefore);
+    expect(shipments()).toBe(shipmentsBefore);
+  };
+  // Revoked at the token route: neither the settings save nor the label purchase happens.
+  await age(6 * 60);
+  tokenAnswer = async () => Response.json({ error: "invalid_grant" }, { status: 400 });
+  await expectNoEffect(cookie);
+  // A pass for another person: a fresh session loses its final effects the same way.
+  tokenAnswer = async body => (sent.push(body), goodAnswer(body));
+  ownerClaims = goodClaims;
+  const secondCookie = await signedIn();
+  await age(6 * 60);
+  ownerClaims = { ...goodClaims, uid: "user-2" };
+  await expectNoEffect(secondCookie);
+  // A pass for another store: same refusal, same lack of side effects.
+  ownerClaims = goodClaims;
+  const thirdCookie = await signedIn();
+  await age(6 * 60);
+  ownerClaims = { ...goodClaims, site_id: "site-other" };
+  await expectNoEffect(thirdCookie);
+  ownerClaims = goodClaims;
+});
+
 test("a pass DinkusKit.com did not sign ends the session at the next check", async () => {
   const cookie = await signedIn();
   await age(6 * 60);

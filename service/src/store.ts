@@ -1144,7 +1144,7 @@ export class StoreShipping extends DurableObject<Env> {
    * Only one request at a time gets the token: a refresh token works once, and a
    * second use would end the person's sign-in. The others carry on in the grace window.
    */
-  async readSession(sessionId: string): Promise<{ uid: string; email: string; refreshToken?: string; withinGrace: boolean } | null> {
+  async readSession(sessionId: string): Promise<{ uid: string; email: string; refreshToken?: string; refreshLock?: number; withinGrace: boolean } | null> {
     this.checkIsolation();
     const row = this.sql.exec<{ uid: string; email: string; refresh_token: string; checked_at: number; refreshing_until: number }>(
       "SELECT uid, email, refresh_token, checked_at, refreshing_until FROM sessions WHERE session_id = ?", sessionId).toArray()[0];
@@ -1153,20 +1153,55 @@ export class StoreShipping extends DurableObject<Env> {
     const withinGrace = now - row.checked_at < GRACE_SECONDS;
     if (now - row.checked_at < REFRESH_SECONDS) return { uid: row.uid, email: row.email, withinGrace };
     if (row.refreshing_until > now) return withinGrace ? { uid: row.uid, email: row.email, withinGrace } : null;
-    this.sql.exec("UPDATE sessions SET refreshing_until = ? WHERE session_id = ?", now + 30, sessionId);
-    return { uid: row.uid, email: row.email, refreshToken: row.refresh_token, withinGrace };
+    const refreshLock = now + 30;
+    this.sql.exec("UPDATE sessions SET refreshing_until = ? WHERE session_id = ?", refreshLock, sessionId);
+    return { uid: row.uid, email: row.email, refreshToken: row.refresh_token, refreshLock, withinGrace };
   }
 
-  async refreshedSession(sessionId: string, refreshToken: string, email: string): Promise<void> {
+  async refreshedSession(sessionId: string, refreshToken: string, email: string, expectedRefreshToken?: string, expectedRefreshLock?: number): Promise<boolean> {
     this.checkIsolation();
-    this.sql.exec("UPDATE sessions SET refresh_token = ?, email = ?, checked_at = ?, refreshing_until = 0 WHERE session_id = ?",
-      refreshToken, email, Math.floor(Date.now() / 1000), sessionId);
+    const now = Math.floor(Date.now() / 1000);
+    if (expectedRefreshToken !== undefined && expectedRefreshLock !== undefined) {
+      this.sql.exec("UPDATE sessions SET refresh_token = ?, email = ?, checked_at = ?, refreshing_until = 0 WHERE session_id = ? AND refresh_token = ? AND refreshing_until = ?",
+        refreshToken, email, now, sessionId, expectedRefreshToken, expectedRefreshLock);
+    } else if (expectedRefreshToken !== undefined) {
+      this.sql.exec("UPDATE sessions SET refresh_token = ?, email = ?, checked_at = ?, refreshing_until = 0 WHERE session_id = ? AND refresh_token = ?",
+        refreshToken, email, now, sessionId, expectedRefreshToken);
+    } else {
+      this.sql.exec("UPDATE sessions SET refresh_token = ?, email = ?, checked_at = ?, refreshing_until = 0 WHERE session_id = ?",
+        refreshToken, email, now, sessionId);
+    }
+    return this.sql.exec("SELECT 1 FROM sessions WHERE session_id = ?", sessionId).toArray().length > 0;
   }
 
   /** DinkusKit.com was busy or down: try again on a later page. */
-  async refreshFailed(sessionId: string): Promise<void> {
+  async refreshFailed(sessionId: string, expectedRefreshLock?: number): Promise<boolean> {
     this.checkIsolation();
-    this.sql.exec("UPDATE sessions SET refreshing_until = 0 WHERE session_id = ?", sessionId);
+    if (expectedRefreshLock === undefined) {
+      this.sql.exec("UPDATE sessions SET refreshing_until = 0 WHERE session_id = ?", sessionId);
+    } else {
+      this.sql.exec("UPDATE sessions SET refreshing_until = 0 WHERE session_id = ? AND refreshing_until = ?", sessionId, expectedRefreshLock);
+    }
+    return this.sql.exec("SELECT 1 FROM sessions WHERE session_id = ?", sessionId).toArray().length > 0;
+  }
+
+  /**
+   * The token route issued a replacement refresh token but its pass could not be verified: keep the
+   * new token so the next check can use it. `checked_at` is untouched — only a successful check
+   * extends the grace window, so an unverified answer never keeps a session alive longer.
+   * Guarded on the expected previous token (and lock when supplied) so a late refresher never
+   * overwrites a newer token or clears a successor's refresh lock.
+   */
+  async preserveRefreshToken(sessionId: string, refreshToken: string, expectedRefreshToken: string, expectedRefreshLock?: number): Promise<boolean> {
+    this.checkIsolation();
+    if (expectedRefreshLock === undefined) {
+      this.sql.exec("UPDATE sessions SET refresh_token = ?, refreshing_until = 0 WHERE session_id = ? AND refresh_token = ?",
+        refreshToken, sessionId, expectedRefreshToken);
+    } else {
+      this.sql.exec("UPDATE sessions SET refresh_token = ?, refreshing_until = 0 WHERE session_id = ? AND refresh_token = ? AND refreshing_until = ?",
+        refreshToken, sessionId, expectedRefreshToken, expectedRefreshLock);
+    }
+    return this.sql.exec("SELECT 1 FROM sessions WHERE session_id = ?", sessionId).toArray().length > 0;
   }
 
   async endSession(sessionId: string): Promise<void> {
