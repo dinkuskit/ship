@@ -575,14 +575,16 @@ test("opening an order shows the form with the items plus box weight, then price
   const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: " 30.0 oz", kind: "sandbox" } });
   assert.deepEqual(sent[0], { version: 1, boxId: "box_small", weightOz: 30, by: "staff@example.test" });
   const buy = priced.blocks.find(block => block.type === "form");
-  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc:fresh:GA,PM:box_small:30");
-  assert.equal(buy.fields[1].initial_value, "30");
+  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc:review-sandbox:GA,PM:box_small:30");
+  assert.deepEqual(buy.fields.map(field => field.action_id), ["service"]);
+  assert.match(text(priced), /30 oz packed/);
+  assert.match(text(priced), /Pitney Bowes sandbox \(no charge\)/);
   const service = buy.fields.find(field => field.action_id === "service");
   assert.deepEqual(service.options.map(option => option.label), ["USPS Ground Advantage · $5.10", "USPS Priority Mail · $9.35"]);
   assert.equal(service.initial_value, "GA");
   assert.equal(service.type, "radio", "every quoted service and its price stay in view, as Shopify and WooCommerce Shipping list rates");
 
-  const bought = await h.page({ type: "form_submit", action_id: buy.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: "PM", kind: "sandbox" } });
+  const bought = await h.page({ type: "form_submit", action_id: buy.submit.action_id, values: { service: "PM" } });
   assert.deepEqual(sent[1], { version: 1, boxId: "box_small", weightOz: 30, service: "PM", by: "staff@example.test", intent: "buy", kind: "sandbox" });
   assert.equal(bought.toast.message, "Label bought, $9.35 sandbox. Tracking SANDBOX-TRACKING-A.");
   // The page after buying is read from Ship again; the stand-in still has no label, so the form shows again.
@@ -1407,7 +1409,11 @@ test("the label history return survives cancellation and a replacement label quo
   const quoted = await h.page({ type: "form_submit", action_id: retry.submit.action_id, values: { boxId: "box_small", weightOz: 28 } });
   assert.match(text(quoted), /USPS Ground Advantage · \$5\.10/);
   assert.deepEqual(returnAction(quoted), returnAction(details));
-  const back = await use(returnAction(quoted));
+  const edit = quoted.blocks.flatMap(block => block.type === "actions" ? block.elements : []).find(element => element.label === "Edit package");
+  const edited = await use(edit);
+  assert.deepEqual(returnAction(edited), returnAction(details));
+  assert.equal(edited.blocks.find(block => block.type === "form").submit.action_id, form.submit.action_id);
+  const back = await use(returnAction(edited));
   assert.match(back.blocks.find(block => block.type === "table").rows[0].status, /Cancelled/);
   assert.equal(new URL(h.calls.at(-1).url).searchParams.get("before"), cursor);
 });
@@ -1632,6 +1638,44 @@ test("401 evicts the rejected pass via compareAndDelete even when the follow-up 
   assert.equal(h.calls.filter(call => call.url.endsWith("/v1/admin/orders") && call.authorization === `Bearer ${stale}`).length, 1, "the evicted stale pass is never sent again");
 });
 
+test("Edit package keeps the reviewed box and weight and lets staff get a new quote", async () => {
+  const tall = { ...box, boxId: "box_tall", name: "Tall", heightIn: 8 };
+  const prices = [];
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order(), settings: { ...settings, boxes: [box, tall] } },
+    "POST /v1/admin/orders/order%3Aabc/prices": body => {
+      prices.push([body.boxId, body.weightOz]);
+      return Response.json({ prices: { GA: null, PM: 950, EM: null } });
+    },
+  } });
+  const submit = (action_id, values) => h.page({ type: "form_submit", action_id, values });
+  const priced = await submit("prices:1:order%3Aabc", { boxId: "box_tall", weightOz: 31.5, kind: "sandbox" });
+  assert.match(text(priced), /Tall .*31\.5 oz packed/);
+  const edit = priced.blocks.flatMap(block => block.type === "actions" ? block.elements : []).find(element => element.label === "Edit package");
+  assert.ok(edit);
+  const edited = await h.page({ type: "block_action", action_id: edit.action_id, value: edit.value });
+  const editor = edited.blocks.find(block => block.type === "form");
+  assert.equal(editor.submit.label, "See prices");
+  assert.deepEqual(Object.fromEntries(editor.fields.map(field => [field.action_id, field.initial_value])), { boxId: "box_tall", weightOz: "31.5", kind: "sandbox" });
+  assert.deepEqual(prices, [["box_tall", 31.5]], "opening the editor does not request another quote");
+  const repriced = await submit(editor.submit.action_id, { boxId: "box_tall", weightOz: 32, kind: "sandbox" });
+  assert.match(text(repriced), /Tall .*32 oz packed/);
+  assert.deepEqual(prices, [["box_tall", 31.5], ["box_tall", 32]]);
+  assert.ok(!h.calls.some(call => call.url.endsWith("/labels")));
+});
+
+test("a quote for a box no longer in settings does not review a different box", async () => {
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order(), settings },
+    "POST /v1/admin/orders/order%3Aabc/prices": { prices: { GA: null, PM: 950, EM: null } },
+  } });
+  const response = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_removed", weightOz: 30, kind: "sandbox" } });
+  assert.match(text(response), /The quoted box is no longer in Shipping settings/);
+  const form = response.blocks.find(block => block.type === "form");
+  assert.equal(form.submit.label, "See prices");
+  assert.doesNotMatch(text(response), /\$9\.50/);
+});
+
 test("a quote that prices only Priority Mail offers only Priority Mail and buys it, never Ground Advantage", async () => {
   const sent = [];
   const h = host({ ship: {
@@ -1643,7 +1687,7 @@ test("a quote that prices only Priority Mail offers only Priority Mail and buys 
   const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, kind: "sandbox" } });
   const buy = priced.blocks.find(block => block.type === "form");
   assert.equal(buy.submit.label, "Buy label");
-  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc:fresh:PM:box_small:30");
+  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc:review-sandbox:PM:box_small:30");
   const service = buy.fields.find(field => field.action_id === "service");
   assert.deepEqual(service.options.map(option => option.value), ["PM"]);
   assert.deepEqual(service.options.map(option => option.label), ["USPS Priority Mail · $9.50"]);
@@ -1689,7 +1733,8 @@ test("a quote that prices no service keeps the package editable and offers no Bu
   const buy = rechecked.blocks.find(block => block.type === "form");
   assert.equal(buy.submit.label, "Buy label");
   assert.equal(buy.fields.find(field => field.action_id === "service").initial_value, "PM");
-  assert.equal(buy.fields.find(field => field.action_id === "weightOz").initial_value, "32");
+  assert.match(text(rechecked), /32 oz packed/);
+  assert.deepEqual(buy.fields.map(field => field.action_id), ["service"]);
 });
 
 test("a quote that prices Ground Advantage prefers it and omits the unquoted Express", async () => {
@@ -1702,7 +1747,7 @@ test("a quote that prices Ground Advantage prefers it and omits the unquoted Exp
   } });
   const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, kind: "sandbox" } });
   const buy = priced.blocks.find(block => block.type === "form");
-  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc:fresh:GA,PM:box_small:30");
+  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc:review-sandbox:GA,PM:box_small:30");
   const service = buy.fields.find(field => field.action_id === "service");
   assert.deepEqual(service.options.map(option => option.value), ["GA", "PM"]);
   assert.deepEqual(service.options.map(option => option.label), ["USPS Ground Advantage · $4.20", "USPS Priority Mail · $9.50"]);
@@ -1781,7 +1826,7 @@ test("changing box or weight after quoting, skipping a quote, or sending prototy
   // A quote always defaults to Ground Advantage when GA has a price, even if PM was previously submitted.
   const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, service: "PM" } });
   const buyForm = priced.blocks.find(block => block.type === "form");
-  assert.equal(buyForm.submit.action_id, "buy:1:order%3Aabc:fresh:GA,PM:box_small:30");
+  assert.equal(buyForm.submit.action_id, "buy:1:order%3Aabc:review:GA,PM:box_small:30");
   assert.equal(buyForm.fields.find(field => field.action_id === "service").initial_value, "GA");
 
   // Changing weight or box after quoting rejects the stale buy and returns to See prices with the edited draft.
