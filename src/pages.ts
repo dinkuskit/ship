@@ -285,15 +285,18 @@ export function quotedDefault(prices: Prices | undefined, typedService: string |
 }
 
 /**
- * The label form: box and weight, then once Ship has quoted them, the USPS services Pitney Bowes
- * quoted a price for and "Buy label". A practice label needs no quote (Pitney Bowes is not asked),
+ * The label form: an editable package, then a review of that package and the services Pitney Bowes
+ * priced. Edit package returns to the editor with the reviewed values. A practice label needs no quote,
  * so picking it goes straight to the buy step; so does Ship's "tick Buy a new label" refusal,
  * which keeps the quoted package and services unless the owner submits an invalid package or service.
  * A quote that prices no service stays on "See prices" with the box and weight editable to recheck.
  */
 function labelForm(view: OrderView): Block[] {
-  const { order, settings, typed = {}, prices } = view;
-  const box = settings.boxes.find(candidate => candidate.boxId === typed.boxId) ?? settings.boxes[0]!;
+  const { order, settings, typed = {} } = view;
+  const selectedBox = settings.boxes.find(candidate => candidate.boxId === typed.boxId);
+  const boxUnavailable = view.prices !== undefined && typed.boxId !== undefined && !selectedBox;
+  const prices = boxUnavailable ? undefined : view.prices;
+  const box = selectedBox ?? settings.boxes[0]!;
   const packed = typed.weightOz ?? Math.round((order.itemsWeightOz + box.weightOz) * 10) / 10;
   const weightValue = Math.max(0.1, Math.min(MAX_WEIGHT_OZ, packed));
   const id = `${order.version}:${encodeURIComponent(order.orderId)}`;
@@ -313,7 +316,8 @@ function labelForm(view: OrderView): Block[] {
     : undefined;
   const noRate = prices !== undefined && !practice && buyAgain === undefined && available.length === 0;
   const quoted = !view.labelInputError?.quote && !noRate && (prices !== undefined || practice || (buyAgain !== undefined && quotedBuy !== undefined));
-  const form: FormField[] = [
+  const review = quoted && prices !== undefined && !practice && !buyAgain && quotedBuy !== undefined;
+  const form: FormField[] = review ? [] : [
     { type: "select", action_id: "boxId", label: "Box", options: settings.boxes.map(boxOption), initial_value: box.boxId },
     // A text field: the browser's number field rejects most tenths of an ounce as "not a valid value".
     { type: "text_input", action_id: "weightOz", label: `Package weight in ounces, items plus box (16 oz = 1 lb)`, initial_value: view.labelInputError?.weight ?? String(weightValue), placeholder: "28.5" },
@@ -329,7 +333,7 @@ function labelForm(view: OrderView): Block[] {
       options: available.map(code => ({ value: code, label: prices === undefined || practice || buyAgain !== undefined ? SERVICES[code]
         : `${SERVICES[code]} · ${money(prices[code]!)}` })) });
   }
-  if (order.test && !(quoted && buyAgain)) {
+  if (order.test && !review && !(quoted && buyAgain)) {
     form.push({ type: "select", action_id: "kind", label: "Label kind", initial_value: practiceOnly || typed.kind === "practice" ? "practice" : "sandbox",
       options: [...(practiceOnly ? [] : [{ label: "Pitney Bowes sandbox (no charge)", value: "sandbox" }]),
         { label: "Practice label (no postage)", value: "practice" }] });
@@ -337,17 +341,23 @@ function labelForm(view: OrderView): Block[] {
   if (quoted && buyAgain) form.push({ type: "toggle", action_id: "buyAgain", label: "Buy a new label", description: "Pitney Bowes has no record of the last one Ship bought for this order.", initial_value: false });
   const action = (id: string) => orderAction(id, view.historyFrom);
   // A real quote carries the quoted services, box and weight on the buy submit so edits cannot bypass See prices.
-  const buyTarget = `${id}:${buyAgain ?? "fresh"}`;
+  const buyTarget = `${id}:${review ? (order.test ? "review-sandbox" : "review") : buyAgain ?? "fresh"}`;
   const buyId = quotedBuy ? `${buyTarget}:${quotedBuy.allowed.join(",")}:${encodeURIComponent(quotedBuy.boxId)}:${quotedBuy.weightOz}` : buyTarget;
   const blocks: Block[] = [
     ...(view.labelInputError && view.failure ? [banner("error", "Check label details", view.failure)] : []),
     ...(noRate ? [banner("alert", "No USPS rate available", "USPS returned no price for this package. Check the box and weight, then press See prices again to recheck.")] : []),
+    ...(boxUnavailable ? [banner("error", "Choose another box", "The quoted box is no longer in Shipping settings. Check the package weight before getting another quote.")] : []),
+    ...(review ? [section(`${box.name} · ${box.lengthIn} × ${box.widthIn} × ${box.heightIn} in · ${weightValue} oz packed`),
+      ...(order.test ? [context("Pitney Bowes sandbox (no charge)")] : [])] : []),
     { type: "form", block_id: `label-${order.orderId}-${quoted ? "buy" : "prices"}`, fields: form,
     submit: quoted ? { label: practice ? "Make practice label" : "Buy label", action_id: action(`buy:${buyId}`) } : { label: "See prices", action_id: action(`prices:${id}`) } }];
-  if (prices !== undefined && !noRate) blocks.push(context("Prices are for the box and weight above. Changed them? Press See prices again."));
-  else if (quoted && practice && !practiceOnly) blocks.push(context("A practice label is free and asks Pitney Bowes nothing, so there are no prices to see. Want a sandbox label instead? Press See prices."));
-  else if (quoted && buyAgain) blocks.push(context("Pitney Bowes has no record of the last label Ship bought for this order. Tick Buy a new label and press Buy label to buy one, with the service you chose."));
-  if (quoted && !practiceOnly) blocks.push({ type: "actions", elements: [{ type: "button", label: "See prices again", action_id: action("open"), value: order.orderId }] });
+  if (review) {
+    blocks.push({ type: "actions", elements: [{ type: "button", label: "Edit package", action_id: action("edit-package"), value: `buy:${buyId}` }] });
+  } else {
+    if (quoted && practice && !practiceOnly) blocks.push(context("A practice label is free and asks Pitney Bowes nothing, so there are no prices to see. Want a sandbox label instead? Press See prices."));
+    else if (quoted && buyAgain) blocks.push(context("Pitney Bowes has no record of the last label Ship bought for this order. Tick Buy a new label and press Buy label to buy one, with the service you chose."));
+    if (quoted && !practiceOnly) blocks.push({ type: "actions", elements: [{ type: "button", label: "See prices again", action_id: action("open"), value: order.orderId }] });
+  }
   return blocks;
 }
 

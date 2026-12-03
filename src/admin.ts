@@ -45,9 +45,9 @@ function parseQuoted(allowedPart: string, encodedBoxId: string, weightPart: stri
 
 /**
  * `prices:<version>:<encoded order id>` or
- * `buy:<version>:<encoded order id>[:fresh|:<replacement approval>][:<services>:<encoded boxId>:<weightOz>]`.
+ * `buy:<version>:<encoded order id>[:<intent or replacement approval>][:<services>:<encoded boxId>:<weightOz>]`.
  */
-function target(actionId: string): { version: number; orderId: string; fresh: boolean; transactionId?: string; quoted?: QuotedBuy } | null {
+function target(actionId: string): { version: number; orderId: string; fresh: boolean; transactionId?: string; quoted?: QuotedBuy; review?: "postage" | "sandbox" } | null {
   const [verb, version, encoded, ...rest] = actionId.split(":");
   if ((verb !== "prices" && verb !== "buy") || !version || !encoded || !/^\d{1,15}$/.test(version)) return null;
   try {
@@ -65,11 +65,13 @@ function target(actionId: string): { version: number; orderId: string; fresh: bo
     }
     if (rest.length === 4) {
       const [intent, allowedPart, encodedBoxId, weightPart] = rest;
-      if (intent !== "fresh" && !TRANSACTION_ID.test(intent!)) return null;
       const quoted = parseQuoted(allowedPart!, encodedBoxId!, weightPart!);
-      return quoted
-        ? { version: Number(version), orderId, fresh: intent === "fresh", transactionId: intent === "fresh" ? undefined : intent, quoted }
-        : null;
+      if (!quoted) return null;
+      if (intent === "review" || intent === "review-sandbox") {
+        return { version: Number(version), orderId, fresh: true, quoted, review: intent === "review-sandbox" ? "sandbox" : "postage" };
+      }
+      if (intent !== "fresh" && !TRANSACTION_ID.test(intent!)) return null;
+      return { version: Number(version), orderId, fresh: intent === "fresh", transactionId: intent === "fresh" ? undefined : intent, quoted };
     }
     return null;
   } catch {
@@ -189,7 +191,7 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
   if (parsed.page === SETTINGS_PATH) return settingsAdmin(parsed, isAdmin, route, ctx);
   let input = parsed, historyFrom: OrderView["historyFrom"];
   if (parsed.type !== "page_load" && parsed.action_id.startsWith("history-order:")) {
-    const wrapped = /^history-order:([^:]*):(open|(?:prices|buy|cancel):.+)$/.exec(parsed.action_id);
+    const wrapped = /^history-order:([^:]*):(open|edit-package|(?:prices|buy|cancel):.+)$/.exec(parsed.action_id);
     if (!wrapped) return { blocks: [] };
     try { historyFrom = decodeURIComponent(wrapped[1]!) || null; } catch { return { blocks: [] }; }
     if (historyFrom !== null && historyCursor({ cursor: historyFrom }) === null) return { blocks: [] };
@@ -214,6 +216,12 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
   const by = typeof user.email === "string" && user.email ? user.email : user.id;
   try {
     if (input.type === "block_action" && input.action_id === "open" && typeof input.value === "string") return await openOrder(hosted, input.value, { historyFrom });
+    if (input.type === "block_action" && input.action_id === "edit-package" && typeof input.value === "string") {
+      const review = target(input.value);
+      if (!review?.review || !review.quoted) return { blocks: [] };
+      const { boxId, weightOz } = review.quoted;
+      return await openOrder(hosted, review.orderId, { typed: { boxId, weightOz, kind: review.review === "sandbox" ? "sandbox" : undefined }, historyFrom });
+    }
     if (input.type === "block_action" && input.action_id === "history") {
       const before = historyCursor(input.value);
       try {
@@ -243,6 +251,13 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
       const quote = input.action_id.startsWith("prices:");
       const buy = input.action_id.startsWith("buy:");
       if (!quote && !buy) return { blocks: [] };
+      if (found.review && found.quoted) {
+        // The review has no mutable package fields. Validate any submitted box or
+        // weight against the quoted package rather than replacing a mismatch.
+        if (!Object.hasOwn(input.values, "boxId")) typed.boxId = found.quoted.boxId;
+        if (!Object.hasOwn(input.values, "weightOz")) typed.weightOz = found.quoted.weightOz;
+        typed.kind = found.review === "sandbox" ? "sandbox" : undefined;
+      }
       if (buy && Object.hasOwn(input.values, "buyAgain") && !found.transactionId) {
         return await refused(hosted, found.orderId, new ShipError("LABEL_ATTEMPT_CHANGED", "This confirmation no longer applies. Check the label again, or open Ship to confirm a replacement there."), typed, historyFrom);
       }
