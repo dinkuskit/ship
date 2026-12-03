@@ -39,6 +39,10 @@ input,select{font:inherit;padding:6px 8px;border:1px solid var(--line);border-ra
 .label-purchase .replacement{display:flex;align-items:center;gap:8px;min-height:44px}
 .label-purchase .replacement input{width:auto}
 @media (max-width:600px){.label-purchase select,.label-purchase #weightOz{min-height:44px;font-size:16px}}
+#add-box input{border-color:var(--muted)}
+#add-box :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.box-dimensions{display:grid;gap:8px;grid-template-columns:repeat(4,minmax(0,1fr));max-width:40rem}
+@media (max-width:600px){#add-box input{min-height:44px;font-size:16px}.box-dimensions{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .row{display:flex;gap:8px;flex-wrap:wrap}.row>div{flex:1;min-width:90px}
 button{font:inherit;min-height:44px;padding:7px 14px;border-radius:6px;border:1px solid var(--accent);background:var(--accent);color:var(--button-text);cursor:pointer;margin-top:12px}
 button.secondary{background:transparent;color:var(--accent)}button:disabled{opacity:.5;cursor:not-allowed}
@@ -299,14 +303,17 @@ function postageBox(base: string, email: string, settings: Settings): string {
       <button>Connect Pitney Bowes</button></form>`;
 }
 
-export function settingsPage(site: string, email: string, settings: Settings, error?: string): string {
+export type BoxDraft = Partial<Record<"name" | "lengthIn" | "widthIn" | "heightIn" | "weightOz", string>>;
+
+export function settingsPage(site: string, email: string, settings: Settings, error?: { message: string; boxDraft?: BoxDraft }): string {
   const from = settings.shipFrom;
+  const draft = error?.boxDraft;
   const field = (name: string, label: string, value = "", required = true, id = name) =>
     `<div><label for="${id}">${esc(label)}</label><input id="${id}" name="${name}" value="${esc(value)}"${required ? " required" : ""}></div>`;
   const base = `/stores/${encodeURIComponent(site)}/settings`;
   const boxes = settings.boxes.map(box => `<tr><td>${esc(box.name)}</td><td>${box.lengthIn} × ${box.widthIn} × ${box.heightIn} in</td><td>${box.weightOz} oz</td>
     <td><form class="inline" method="post" action="${base}/boxes/${encodeURIComponent(box.boxId)}/remove"><button class="secondary" style="margin:0">Remove</button></form></td></tr>`).join("");
-  return page("Settings", `<h1>Settings</h1>${error ? `<p class="error">${esc(error)}</p>` : ""}
+  return page("Settings", `<h1>Settings</h1>${error && !draft ? `<p class="error">${esc(error.message)}</p>` : ""}
     <h2>Ship from</h2><p class="muted">The return address printed on every label.</p>
     <form method="post" action="${base}/ship-from">
       ${field("name", "Name", from?.name)}${field("company", "Company (optional)", from?.company, false)}
@@ -318,8 +325,10 @@ export function settingsPage(site: string, email: string, settings: Settings, er
     <form method="post" action="${base}/reply-to">${field("replyTo", "Reply-to email", settings.replyTo ?? "")}
       <button>Save reply-to email</button></form>
     <h2>Box sizes</h2>${boxes ? `<table><thead><tr><th>Name</th><th>Size</th><th>Empty weight</th><th></th></tr></thead><tbody>${boxes}</tbody></table>` : '<p class="muted">No box sizes yet.</p>'}
-    <form method="post" action="${base}/boxes">${field("name", "Box name", "", true, "boxName")}
-      <div class="row">${field("lengthIn", "Length (in)")}${field("widthIn", "Width (in)")}${field("heightIn", "Height (in)")}${field("weightOz", "Empty weight (oz)", "0")}</div>
+    <form id="add-box" method="post" action="${base}/boxes#add-box"${draft ? ' tabindex="-1" aria-describedby="box-error"' : ""}>
+      ${draft && error ? `<p class="error" id="box-error" role="alert">${esc(error.message)}</p>` : ""}
+      ${field("name", "Box name", draft?.name, true, "boxName")}
+      <div class="box-dimensions">${field("lengthIn", "Length (in)", draft?.lengthIn)}${field("widthIn", "Width (in)", draft?.widthIn)}${field("heightIn", "Height (in)", draft?.heightIn)}${field("weightOz", "Empty weight (oz)", draft ? draft.weightOz : "0")}</div>
       <button>Add box size</button></form>`, { site, email });
 }
 
