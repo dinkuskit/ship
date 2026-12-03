@@ -203,6 +203,26 @@ test("settings labels identify distinct ship-from and box-name controls", async 
   expect(html).toContain(`<input id="${boxId}" name="name"`);
 });
 
+test("a refused box size returns the draft beside its error so the owner can correct it", async () => {
+  const cookie = await signedIn();
+  const path = `/stores/${site}/settings/boxes`;
+  const form = { name: "Camp & Cabin", lengthIn: "8", widthIn: "6.5", heightIn: "0", weightOz: "3.4" };
+  const refused = await request("POST", path, { cookie, form });
+  expect(refused.status).toBe(400);
+  const html = await refused.text();
+  const boxForm = html.match(/<form[^>]+id="add-box"[^>]*>[\s\S]*?<\/form>/)?.[0] ?? "";
+  expect(boxForm).toContain("Height (in)");
+  expect(boxForm).toContain('id="box-error"');
+  expect(boxForm).toContain('name="name" value="Camp &amp; Cabin"');
+  for (const key of ["lengthIn", "widthIn", "heightIn", "weightOz"] as const) {
+    expect(boxForm).toContain(`name="${key}" value="${form[key]}"`);
+  }
+  expect((await shipStore().getSettings()).boxes).toEqual([]);
+  expect((await request("POST", path, { cookie, form: { ...form, heightIn: "4.25" } })).status).toBe(303);
+  expect((await shipStore().getSettings()).boxes).toMatchObject([{ name: form.name, lengthIn: 8, widthIn: 6.5, heightIn: 4.25, weightOz: 3.4 }]);
+  expect(pbCalls).toEqual([]);
+});
+
 test("a callback without the browser's sign-in cookie offers to start again", async () => {
   const response = await request("GET", "/auth/callback?code=one-time&state=elsewhere");
   expect(response.status).toBe(400);

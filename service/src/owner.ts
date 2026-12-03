@@ -1,5 +1,5 @@
 import { ServiceError, type Outcome } from "./errors.js";
-import { html, messagePage, orderPage, ordersPage, settingsPage } from "./pages.js";
+import { html, messagePage, orderPage, ordersPage, settingsPage, type BoxDraft } from "./pages.js";
 import { finishSignIn, openPrintLink, readSession, requireSameOrigin, signInConfigured, signOut, startSignIn, type OwnerSession } from "./session.js";
 import type { Quotes, StoreShipping } from "./store.js";
 
@@ -109,7 +109,8 @@ const ROUTES: PageRoute[] = [
   },
   {
     method: "POST", pattern: new RegExp(`^/stores/${SEGMENT}/settings/boxes$`),
-    handle: async ({ site, session, store, fields }) => settingsResult(site, session, store, await outcomeOf(store.addBox(fields))),
+    handle: async ({ site, session, store, fields }) => settingsResult(site, session, store, await outcomeOf(store.addBox(fields)),
+      { name: fields.name, lengthIn: fields.lengthIn, widthIn: fields.widthIn, heightIn: fields.heightIn, weightOz: fields.weightOz }),
   },
   {
     method: "POST", pattern: new RegExp(`^/stores/${SEGMENT}/settings/postage$`),
@@ -166,9 +167,9 @@ export async function handlePrint(request: Request, env: Env): Promise<Response>
   }
 }
 
-async function settingsResult(site: string, session: OwnerSession, store: Store, outcome: Outcome): Promise<Response> {
+async function settingsResult(site: string, session: OwnerSession, store: Store, outcome: Outcome, boxDraft?: BoxDraft): Promise<Response> {
   if (outcome.ok) return see(`${storePath(site)}/settings`);
-  return html(settingsPage(site, session.email, await store.getSettings(), outcome.message), errorStatus(outcome));
+  return html(settingsPage(site, session.email, await store.getSettings(), { message: outcome.message, boxDraft }), errorStatus(outcome));
 }
 
 async function readForm(request: Request): Promise<Fields> {
