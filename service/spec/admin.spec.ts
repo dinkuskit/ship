@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import worker from "../src/worker";
@@ -13,6 +13,7 @@ import { StoreShipping } from "../src/store";
 const ORIGIN = "https://ship.example.invalid";
 const PB = "https://shipping-api-sandbox.pitneybowes.com";
 const LABEL_URL = "https://stg-labels-cls.gcs.pitneybowes.com/usps/sample/outbound/label/sample.pdf";
+const LABEL_URL_B = "https://stg-labels-cls.gcs.pitneybowes.com/usps/sample/outbound/label/sample-b.pdf";
 const PB_PRICES: Record<string, number> = { UGA: 5.1, PM: 9.35, EM: 31.2 };
 let site: string;
 let issuer: string;
@@ -22,8 +23,18 @@ let shipmentAnswer: (method: string) => Response | Promise<Response> | undefined
 let pbCalls: { method: string; path: string; body: unknown }[];
 /** A test's answer to Pitney Bowes's cancel (DELETE), or null for the usual INITIATED. */
 let pbCancel: (() => Response | Promise<Response>) | null;
-/** The shipmentId returned by POST /v1/shipments (override to test repurchase with distinct shipmentId). */
+/** A test's answer to Pitney Bowes's OAuth sign-in (POST /oauth/token), or null for the usual token. */
+let pbOauth: (() => Response | Promise<Response>) | null;
+/** The shipmentId, tracking, and PDF URL returned by POST /v1/shipments (override per test). */
 let pbShipmentId: string;
+let pbTracking: string;
+let pbPdfUrl: string;
+let pdfGets: number;
+let pdfFails: boolean;
+let pdfGetUrls: string[];
+let pdfGateUrl: string | null;
+let pdfGateEntered: (() => void) | null;
+let pdfGateWait: Promise<void> | null;
 
 const configured = () => ({
   ...env, ACCOUNT_ISSUER: issuer, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: `${issuer}/jwks`,
@@ -40,18 +51,38 @@ beforeEach(async () => {
   pbCalls = [];
   shipmentAnswer = () => undefined;
   pbCancel = null;
+  pbOauth = null;
   pbShipmentId = "SANDBOX-SHIPMENT-A";
+  pbTracking = "SANDBOX-TRACKING-A";
+  pbPdfUrl = LABEL_URL;
+  pdfGets = 0;
+  pdfFails = false;
+  pdfGetUrls = [];
+  pdfGateUrl = null;
+  pdfGateEntered = null;
+  pdfGateWait = null;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new Request(input, init).url;
     if (url === `${issuer}/jwks`) return Response.json({ keys: [jwk] });
-    if (url === LABEL_URL) return new Response("%PDF-1.4 sandbox label", { headers: { "content-type": "application/pdf" } });
+    if (url === LABEL_URL || url === LABEL_URL_B) {
+      pdfGets++;
+      pdfGetUrls.push(url);
+      if (pdfGateUrl === url && pdfGateWait) {
+        const entered = pdfGateEntered;
+        const wait = pdfGateWait;
+        if (entered) entered();
+        await wait;
+      }
+      if (pdfFails) return new Response("busy", { status: 503 });
+      return new Response("%PDF-1.4 sandbox label", { headers: { "content-type": "application/pdf" } });
+    }
     if (!url.startsWith(`${PB}/`)) throw new Error(`unexpected fetch ${url}`);
     const body = typeof init?.body === "string" && init.body.startsWith("{")
       ? JSON.parse(init.body) as { rates?: { serviceId: string }[] }
       : undefined;
     const path = new URL(url).pathname, method = init?.method ?? "GET";
     pbCalls.push({ method, path, body });
-    if (path === "/oauth/token") return Response.json({ access_token: "synthetic-pb-pass", tokenType: "BearerToken", expiresIn: 36000 });
+    if (path === "/oauth/token") return pbOauth ? pbOauth() : Response.json({ access_token: "synthetic-pb-pass", tokenType: "BearerToken", expiresIn: 36000 });
     if (path === "/shippingservices/v1/shipments") {
       const answer = shipmentAnswer(method);
       if (answer) return answer;
@@ -65,9 +96,9 @@ beforeEach(async () => {
       const rate = body?.rates?.[0];
       if (!rate) throw new Error("missing rate");
       return Response.json({
-        shipmentId: pbShipmentId, parcelTrackingNumber: "SANDBOX-TRACKING-A",
+        shipmentId: pbShipmentId, parcelTrackingNumber: pbTracking,
         rates: [{ carrier: "USPS", serviceId: rate.serviceId, parcelType: "PKG", totalCarrierCharge: PB_PRICES[rate.serviceId], currencyCode: "USD" }],
-        documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: LABEL_URL }],
+        documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: pbPdfUrl }],
       });
     }
     if (method === "DELETE" && path.startsWith("/shippingservices/v1/shipments/")) return pbCancel ? pbCancel() : Response.json({ carrier: "USPS", status: "INITIATED", totalCarrierCharge: 9.35 });
@@ -91,6 +122,11 @@ async function call(method: string, path: string, options: { body?: unknown; sco
 }
 
 const shipStore = () => env.SHIP_STORES.get(env.SHIP_STORES.idFromName(site));
+
+const shipmentPosts = () => pbCalls.filter(c => c.method === "POST" && c.path === "/shippingservices/v1/shipments");
+const pdfGetsFor = (url: string) => pdfGetUrls.filter(got => got === url).length;
+const makePdfRetryDue = () => runInDurableObject(shipStore(), async (_, state) => state.storage.sql.exec("UPDATE label_pdf_work SET next_at = 0"));
+const pdfWorkRows = () => runInDurableObject(shipStore(), async (_, state) => state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM label_pdf_work").one().n);
 
 function barrier() {
   let resolve!: () => void;
@@ -1838,6 +1874,449 @@ test("label events stored before this change keep working: cancelling retires on
       { event_id: expect.stringMatching(/^lbl_/), tracking: "SANDBOX-TRACKING-A", acked_at: "retired", retired: 1 },
     ]);
   });
+});
+
+// A bought label whose first PDF download fails (ship#118): Ship retries the
+// original Pitney Bowes link in the background, inside its 24-hour life, so the
+// label stays printable after that link expires. Retrying never buys, looks up
+// or reprints a label, never runs for a cancelled one, and never calls Pitney
+// Bowes after the original link has expired.
+
+async function buySandboxLabel() {
+  await sendOrder();
+  const boxId = await setUp();
+  const bought = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: { version: 1, boxId, weightOz: 28, service: "PM", intent: "buy", by: "staff@example.test" } });
+  expect(bought.status).toBe(201);
+  return bought.json.label.labelId as string;
+}
+
+async function printThroughLink(labelId: string) {
+  const link = await call("POST", `/v1/admin/labels/${labelId}/print-link`);
+  expect(link.status).toBe(200);
+  return worker.fetch(new Request(link.json.url), configured());
+}
+
+test("a label whose first PDF download fails is retried in the background and prints after the carrier link expires", async () => {
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  expect(pdfGets).toBe(1);
+  expect(shipmentPosts()).toHaveLength(1);
+  // The retry is scheduled without anyone opening Print.
+  expect(await pdfWorkRows()).toBe(1);
+  expect(await runInDurableObject(shipStore(), async (_, state) => state.storage.getAlarm())).not.toBeNull();
+
+  pdfFails = false;
+  await makePdfRetryDue();
+  await runDurableObjectAlarm(shipStore());
+  expect(pdfGets).toBe(2);
+  expect(shipmentPosts()).toHaveLength(1);
+  expect(await pdfWorkRows()).toBe(0);
+
+  // Past the original link's 24 hours, the kept copy prints twice with no new carrier calls.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 25 * 3_600_000;
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const pdf = await printThroughLink(labelId);
+      expect(pdf.status).toBe(200);
+      expect(pdf.headers.get("content-type")).toBe("application/pdf");
+      expect(pdf.headers.get("cache-control")).toBe("private, no-store");
+      expect(await pdf.text()).toBe("%PDF-1.4 sandbox label");
+    }
+  } finally { Date.now = realNow; }
+  expect(pdfGets).toBe(2);
+  expect(shipmentPosts()).toHaveLength(1);
+});
+
+test("a label whose PDF downloads at once prints after expiry with no background retry", async () => {
+  const labelId = await buySandboxLabel();
+  expect(pdfGets).toBe(1);
+  expect(await pdfWorkRows()).toBe(0);
+  await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+  expect(pdfGets).toBe(1);
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 25 * 3_600_000;
+  try {
+    const pdf = await printThroughLink(labelId);
+    expect(pdf.status).toBe(200);
+    expect(pdf.headers.get("content-type")).toBe("application/pdf");
+    expect(pdf.headers.get("cache-control")).toBe("private, no-store");
+    expect(await pdf.text()).toBe("%PDF-1.4 sandbox label");
+  } finally { Date.now = realNow; }
+  expect(pdfGets).toBe(1);
+  expect(shipmentPosts()).toHaveLength(1);
+});
+
+test("a cancelled label never retries its PDF download", async () => {
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  expect(pdfGets).toBe(1);
+  expect((await call("POST", `/v1/admin/labels/${labelId}/cancel`)).status).toBe(200);
+  expect(await pdfWorkRows()).toBe(0);
+
+  pdfFails = false;
+  await makePdfRetryDue();
+  await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+  expect(pdfGets).toBe(1);
+  expect(shipmentPosts()).toHaveLength(1);
+});
+
+test("cancelling the second due label while the first download is in flight issues no GET for the cancelled label", async () => {
+  pdfFails = true;
+  await sendOrder();
+  await sendOrder({ orderId: "order:def", number: 1002 });
+  const boxId = await setUp();
+  const form = { version: 1, boxId, weightOz: 28, service: "PM", intent: "buy", by: "staff@example.test" };
+  const boughtA = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form });
+  pbShipmentId = "SANDBOX-SHIPMENT-B";
+  pbTracking = "SANDBOX-TRACKING-B";
+  pbPdfUrl = LABEL_URL_B;
+  const boughtB = await call("POST", "/v1/admin/orders/order%3Adef/labels", { body: form });
+  expect(boughtA.status).toBe(201);
+  expect(boughtB.status).toBe(201);
+  const labelA = boughtA.json.label.labelId as string;
+  const labelB = boughtB.json.label.labelId as string;
+  expect(labelA).not.toBe(labelB);
+  expect(boughtB.json.label.tracking).toBe("SANDBOX-TRACKING-B");
+  // Each label's buy-time download failed once, against its own link.
+  expect(pdfGetsFor(LABEL_URL)).toBe(1);
+  expect(pdfGetsFor(LABEL_URL_B)).toBe(1);
+  expect(await pdfWorkRows()).toBe(2);
+  expect(shipmentPosts()).toHaveLength(2);
+
+  // Both retries come due, the first label first.
+  await runInDurableObject(shipStore(), async (_, state) => {
+    state.storage.sql.exec("UPDATE label_pdf_work SET next_at = 0 WHERE label_id = ?", labelA);
+    state.storage.sql.exec("UPDATE label_pdf_work SET next_at = 1 WHERE label_id = ?", labelB);
+  });
+  pdfFails = false;
+  let releaseA: () => void = () => {};
+  let enteredA: () => void = () => {};
+  const aEntered = new Promise<void>(resolve => { enteredA = () => resolve(undefined); });
+  const aGate = new Promise<void>(resolve => { releaseA = () => resolve(undefined); });
+  pdfGateUrl = LABEL_URL;
+  pdfGateEntered = enteredA;
+  pdfGateWait = aGate;
+
+  const alarmRun = runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+  let cancelRun: ReturnType<typeof call> | null = null;
+  try {
+    await aEntered;
+    // The first label's retry GET is now paused on the network.
+    expect(pdfGetsFor(LABEL_URL)).toBe(2);
+    expect(pdfGetsFor(LABEL_URL_B)).toBe(1);
+    cancelRun = call("POST", `/v1/admin/labels/${labelB}/cancel`);
+    const bStatus = () => runInDurableObject(shipStore(), async (_, state) =>
+      state.storage.sql.exec<{ status: string }>("SELECT status FROM labels WHERE label_id = ?", labelB).toArray()[0]?.status);
+    let seenCancelled = false;
+    for (let attempt = 0; attempt < 500; attempt++) {
+      if (await bStatus() === "cancelled") { seenCancelled = true; break; }
+    }
+    expect(seenCancelled).toBe(true);
+    // The second label is cancelled before the first download finishes, and
+    // still no retry GET has been issued for it.
+    expect(pdfGetsFor(LABEL_URL_B)).toBe(1);
+  } finally {
+    releaseA();
+  }
+  await alarmRun;
+  expect(cancelRun).not.toBeNull();
+  expect((await cancelRun!).status).toBe(200);
+  // The loop re-read the second label after the first finished, saw the cancel,
+  // and never issued its GET. Only the first label was downloaded and cached.
+  expect(pdfGetsFor(LABEL_URL_B)).toBe(1);
+  expect(pdfGetsFor(LABEL_URL)).toBe(2);
+  expect(pdfGets).toBe(3);
+  expect(await pdfWorkRows()).toBe(0);
+  expect(shipmentPosts()).toHaveLength(2);
+  const pdf = await printThroughLink(labelA);
+  expect(pdf.status).toBe(200);
+  expect(await pdf.text()).toBe("%PDF-1.4 sandbox label");
+  expect(pdfGetsFor(LABEL_URL)).toBe(2);
+  expect(pdfGetsFor(LABEL_URL_B)).toBe(1);
+});
+
+test("a cancel that fails auth with not_started after an alarm clears label_pdf_work restores PDF retry work", async () => {
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  expect(pdfGets).toBe(1);
+  expect(await pdfWorkRows()).toBe(1);
+
+  // Advance past the cached Pitney Bowes OAuth token TTL (10h) while staying well inside the 24h PDF link window.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 11 * 3_600_000;
+  const authEntered = barrier();
+  const authRelease = barrier();
+  pbOauth = async () => {
+    authEntered.resolve();
+    await authRelease.promise;
+    return new Response("auth unavailable", { status: 503 });
+  };
+
+  let cancelRun: ReturnType<typeof call> | null = null;
+  try {
+    try {
+      cancelRun = call("POST", `/v1/admin/labels/${labelId}/cancel`);
+      await authEntered.promise;
+      // cancelOnce has persisted cancel_pending before awaiting provider auth; a due alarm sees status !== 'bought' and deletes label_pdf_work.
+      expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "cancel_pending" });
+      await makePdfRetryDue();
+      await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+      expect(await pdfWorkRows()).toBe(0);
+      expect(pdfGets).toBe(1);
+    } finally {
+      authRelease.resolve();
+    }
+
+    const cancelled = await cancelRun!;
+    expect(cancelled.status).toBe(503);
+    expect(cancelled.json.error.code).toBe("PITNEY_BOWES_UNAVAILABLE");
+    // not_started restored status = 'bought' and re-queued label_pdf_work so the PDF is not stranded.
+    expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "bought" });
+    expect(await pdfWorkRows()).toBe(1);
+    expect(await runInDurableObject(shipStore(), async (_, state) => state.storage.getAlarm())).not.toBeNull();
+
+    // A subsequent alarm downloads and caches the PDF cleanly.
+    pdfFails = false;
+    await makePdfRetryDue();
+    await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+    expect(pdfGets).toBe(2);
+    expect(await pdfWorkRows()).toBe(0);
+
+    const pdf = await printThroughLink(labelId);
+    expect(pdf.status).toBe(200);
+    expect(await pdf.text()).toBe("%PDF-1.4 sandbox label");
+    expect(pdfGets).toBe(2);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("a PDF retry due after the original link expired never calls the carrier and Print says so", async () => {
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  expect(pdfGets).toBe(1);
+  pdfFails = false;
+
+  // The retry only becomes due after the original 24 hours have passed.
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const longAgo = new Date(Date.now() - 25 * 3_600_000).toISOString();
+    state.storage.sql.exec("UPDATE labels SET created_at = ?, pdf_expires_at = 0 WHERE label_id = ?", longAgo, labelId);
+    state.storage.sql.exec("UPDATE label_pdf_work SET next_at = 0, expires_at = 0 WHERE label_id = ?", labelId);
+  });
+  await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+  expect(pdfGets).toBe(1);
+  expect(await pdfWorkRows()).toBe(0);
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 25 * 3_600_000;
+  try {
+    const page = await printThroughLink(labelId);
+    expect(page.status).toBe(410);
+    const text = await page.text();
+    expect(text).toContain("expired");
+    expect(text).toContain("Cancel this label, then buy a new label for the order.");
+    expect(text).not.toContain("Try again in a minute");
+  } finally { Date.now = realNow; }
+  expect(pdfGets).toBe(1);
+  expect(shipmentPosts()).toHaveLength(1);
+});
+
+test("finishPurchase queues the Commerce label event synchronously before awaiting setAlarm for PDF retry", async () => {
+  await sendOrder();
+  const boxId = await setUp();
+  pdfFails = true;
+  await runInDurableObject(shipStore(), async (instance, state) => {
+    const origSetAlarm = state.storage.setAlarm.bind(state.storage);
+    state.storage.setAlarm = async () => { throw new Error("alarm unavailable"); };
+    try {
+      const outcome = await instance.buyLabel({ orderId: "order:abc", fields: { version: 1, boxId, weightOz: 28, service: "PM", intent: "buy" }, uid: "staff@example.test" });
+      expect(outcome.ok).toBe(false);
+    } finally {
+      state.storage.setAlarm = origSetAlarm;
+    }
+    const labels = state.storage.sql.exec<{ label_id: string; tracking: string }>("SELECT label_id, tracking FROM labels").toArray();
+    expect(labels).toHaveLength(1);
+    const events = state.storage.sql.exec<{ label_id: string | null; tracking: string; acked_at: string | null }>(
+      "SELECT label_id, tracking, acked_at FROM label_events").toArray();
+    expect(events).toEqual([{ label_id: labels[0]!.label_id, tracking: "SANDBOX-TRACKING-A", acked_at: null }]);
+  });
+  const queued = await call("GET", "/v1/labels", { scope: "ship:orders" });
+  expect(queued.status).toBe(200);
+  expect(queued.json).toHaveLength(1);
+  expect(queued.json[0].tracking).toBe("SANDBOX-TRACKING-A");
+});
+
+test("duplicate-recovery finishPurchase never overwrites or re-queues a cancelled label or a bought label that already has a PDF", async () => {
+  await sendOrder();
+  const boxId = await setUp();
+  const box = JSON.stringify({ boxId, name: "Small", lengthIn: 8, widthIn: 6, heightIn: 4, weightOz: 3 });
+  const lookupBody = { version: 1, boxId, weightOz: 28, service: "PM", intent: "lookup", by: "staff@example.test" };
+
+  // Case A: kept label is already cancelled with empty PDF; recovery with good PDF must not overwrite pdf,
+  // and recovery with failed PDF must not queue label_pdf_work.
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const nowIso = new Date().toISOString();
+    state.storage.sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, cancelled_at, price_cents, shipment_id, pdf_url)
+      VALUES ('label_cancelled_dup', 'order:abc', 1, 1, 'PM', ?, 28, 'USPS', 'SANDBOX-TRACKING-A', x'', 'cancelled', 'staff@example.test', ?, ?, 935, 'SANDBOX-SHIPMENT-A', ?)`,
+      box, nowIso, nowIso, LABEL_URL);
+    state.storage.sql.exec(`INSERT INTO purchases (transaction_id, order_id, version, test, service, box, weight_oz, state, created_by, created_at)
+      VALUES ('txn_dup_cancel_ok', 'order:abc', 1, 1, 'PM', ?, 28, 'unknown', 'staff@example.test', ?)`,
+      box, Date.now());
+  });
+  shipmentAnswer = method => method === "GET" ? Response.json({
+    shipmentId: "SANDBOX-SHIPMENT-A", parcelTrackingNumber: "SANDBOX-TRACKING-A",
+    rates: [{ carrier: "USPS", serviceId: "PM", parcelType: "PKG", totalCarrierCharge: 9.35, currencyCode: "USD" }],
+    documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: LABEL_URL }],
+  }) : undefined;
+  const recOk = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: lookupBody });
+  expect(recOk.status).toBe(201);
+  expect(recOk.json.label.labelId).toBe("label_cancelled_dup");
+  expect(pdfGets).toBe(1);
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const row = state.storage.sql.exec<{ status: string; pdf_len: number }>(
+      "SELECT status, length(pdf) AS pdf_len FROM labels WHERE label_id = 'label_cancelled_dup'").one();
+    expect(row).toEqual({ status: "cancelled", pdf_len: 0 });
+    expect(state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM purchases").one().n).toBe(0);
+    expect(state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM label_pdf_work").one().n).toBe(0);
+    // Re-seed an unknown purchase for the same cancelled shipment with failing PDF download.
+    state.storage.sql.exec(`INSERT INTO purchases (transaction_id, order_id, version, test, service, box, weight_oz, state, created_by, created_at)
+      VALUES ('txn_dup_cancel_fail', 'order:abc', 1, 1, 'PM', ?, 28, 'unknown', 'staff@example.test', ?)`,
+      box, Date.now());
+  });
+  pdfFails = true;
+  const recFail = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: lookupBody });
+  expect(recFail.status).toBe(201);
+  expect(recFail.json.label.labelId).toBe("label_cancelled_dup");
+  expect(pdfGets).toBe(2);
+  expect(await pdfWorkRows()).toBe(0);
+
+  // Case B: another page records the bought label WITH a PDF while finishPurchase's PDF download is in flight and fails;
+  // duplicate recovery must keep that PDF and not queue label_pdf_work.
+  await sendOrder({ orderId: "order:kept-pdf", number: 1099 });
+  await runInDurableObject(shipStore(), async (_, state) => {
+    state.storage.sql.exec(`INSERT INTO purchases (transaction_id, order_id, version, test, service, box, weight_oz, state, created_by, created_at)
+      VALUES ('txn_dup_bought_fail', 'order:kept-pdf', 1, 1, 'PM', ?, 28, 'unknown', 'staff@example.test', ?)`,
+      box, Date.now());
+  });
+  shipmentAnswer = method => method === "GET" ? Response.json({
+    shipmentId: "SANDBOX-SHIPMENT-B", parcelTrackingNumber: "SANDBOX-TRACKING-B",
+    rates: [{ carrier: "USPS", serviceId: "PM", parcelType: "PKG", totalCarrierCharge: 9.35, currencyCode: "USD" }],
+    documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: LABEL_URL_B }],
+  }) : undefined;
+  const entered = barrier();
+  const gate = barrier();
+  pdfFails = false;
+  pdfGateUrl = LABEL_URL_B;
+  pdfGateEntered = entered.resolve;
+  pdfGateWait = gate.promise;
+  // Simulate a failing download after the other page saves the label with its PDF.
+  const recBoughtPromise = call("POST", "/v1/admin/orders/order%3Akept-pdf/labels", { body: lookupBody });
+  try {
+    await entered.promise;
+    await runInDurableObject(shipStore(), async (_, state) => {
+      const nowIso = new Date().toISOString();
+      state.storage.sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id, pdf_url)
+        VALUES ('label_kept_pdf', 'order:kept-pdf', 1, 1, 'PM', ?, 28, 'USPS', 'SANDBOX-TRACKING-B', ?, 'bought', 'staff@example.test', ?, 935, 'SANDBOX-SHIPMENT-B', ?)`,
+        box, new TextEncoder().encode("%PDF-1.4 kept"), nowIso, LABEL_URL_B);
+    });
+    pdfFails = true;
+  } finally {
+    gate.resolve();
+  }
+  const recBought = await recBoughtPromise;
+  expect(recBought.status).toBe(201);
+  expect(recBought.json.label.labelId).toBe("label_kept_pdf");
+  expect(await pdfWorkRows()).toBe(0);
+  const keptPdf = await shipStore().labelPdf("label_kept_pdf");
+  expect(typeof keptPdf === "string" || keptPdf === null).toBe(false);
+  expect(new TextDecoder().decode(new Uint8Array(keptPdf as ArrayBuffer))).toBe("%PDF-1.4 kept");
+});
+
+test("finishPurchase skips initial PDF download and retry queue when recovering a purchase past its 24h window", async () => {
+  await sendOrder();
+  const boxId = await setUp();
+  const box = JSON.stringify({ boxId, name: "Small", lengthIn: 8, widthIn: 6, heightIn: 4, weightOz: 3 });
+  const expiredCreatedAt = Date.now() - 24 * 3_600_000;
+  await runInDurableObject(shipStore(), async (_, state) => {
+    state.storage.sql.exec(`INSERT INTO purchases (transaction_id, order_id, version, test, service, box, weight_oz, state, created_by, created_at)
+      VALUES ('txn_old_expired', 'order:abc', 1, 1, 'PM', ?, 28, 'unknown', 'staff@example.test', ?)`,
+      box, expiredCreatedAt);
+  });
+  shipmentAnswer = method => method === "GET" ? Response.json({
+    shipmentId: "SANDBOX-SHIPMENT-OLD", parcelTrackingNumber: "SANDBOX-TRACKING-OLD",
+    rates: [{ carrier: "USPS", serviceId: "PM", parcelType: "PKG", totalCarrierCharge: 9.35, currencyCode: "USD" }],
+    documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: LABEL_URL }],
+  }) : undefined;
+  const recovered = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: { version: 1, boxId, weightOz: 28, service: "PM", intent: "lookup", by: "staff@example.test" } });
+  expect(recovered.status).toBe(201);
+  expect(pdfGets).toBe(0);
+  expect(await pdfWorkRows()).toBe(0);
+  const labelId = recovered.json.label.labelId as string;
+  expect(await shipStore().labelPdf(labelId)).toBe("expired");
+  expect(pdfGets).toBe(0);
+});
+
+test("syncLabelPdfs and labelPdf never fetch at exact expiresAt and never store PDF bytes after concurrent cancel", async () => {
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  expect(pdfGets).toBe(1);
+  const expiresAt = await runInDurableObject(shipStore(), async (_, state) =>
+    state.storage.sql.exec<{ pdf_expires_at: number }>("SELECT pdf_expires_at FROM labels WHERE label_id = ?", labelId).one().pdf_expires_at);
+
+  // At exact boundary Date.now() === expiresAt, neither alarm nor labelPdf issues a GET.
+  pdfFails = false;
+  const realNow = Date.now;
+  Date.now = () => expiresAt;
+  try {
+    await runInDurableObject(shipStore(), async (_, state) => {
+      state.storage.sql.exec("UPDATE label_pdf_work SET next_at = 0 WHERE label_id = ?", labelId);
+    });
+    await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+    expect(pdfGets).toBe(1);
+    expect(await pdfWorkRows()).toBe(0);
+    expect(await shipStore().labelPdf(labelId)).toBe("expired");
+    expect(pdfGets).toBe(1);
+  } finally {
+    Date.now = realNow;
+  }
+
+  // Concurrent cancel while syncLabelPdfs is awaiting downloadPdf: bytes are never stored and work row is cleared.
+  await sendOrder({ orderId: "order:race-cancel", number: 1098 });
+  const boxId = (await shipStore().getSettings()).boxes[0]!.boxId;
+  pbShipmentId = "SANDBOX-SHIPMENT-RACE";
+  pbTracking = "SANDBOX-TRACKING-RACE";
+  pbPdfUrl = LABEL_URL_B;
+  pdfFails = true;
+  const raceBought = await call("POST", "/v1/admin/orders/order%3Arace-cancel/labels", { body: { version: 1, boxId, weightOz: 28, service: "PM", intent: "buy", by: "staff@example.test" } });
+  expect(raceBought.status).toBe(201);
+  const raceId = raceBought.json.label.labelId as string;
+  await runInDurableObject(shipStore(), async (_, state) => {
+    state.storage.sql.exec("UPDATE label_pdf_work SET next_at = 0 WHERE label_id = ?", raceId);
+  });
+  pdfFails = false;
+  const entered = barrier();
+  const gate = barrier();
+  pdfGateUrl = LABEL_URL_B;
+  pdfGateEntered = entered.resolve;
+  pdfGateWait = gate.promise;
+  const alarmRun = runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+  try {
+    await entered.promise;
+    const cancelled = await call("POST", `/v1/admin/labels/${raceId}/cancel`);
+    expect(cancelled.status).toBe(200);
+  } finally {
+    gate.resolve();
+  }
+  await alarmRun;
+  await runInDurableObject(shipStore(), async (_, state) => {
+    const row = state.storage.sql.exec<{ status: string; pdf_len: number }>(
+      "SELECT status, length(pdf) AS pdf_len FROM labels WHERE label_id = ?", raceId).one();
+    expect(row).toEqual({ status: "cancelled", pdf_len: 0 });
+  });
+  expect(await pdfWorkRows()).toBe(0);
+  expect(await shipStore().labelPdf(raceId)).toBe("cancelled");
 });
 
 test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed tracking match, backfill polled recovery, and O(1) recordLabel", async () => {

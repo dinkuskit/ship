@@ -120,6 +120,11 @@ const EMAIL_MAX_AGE_MS = 3 * 24 * 3_600_000;
 const EMAILS_PER_ALARM = 25;
 /** Waits between tries when the tracking index cannot be reached; the last one repeats until it can. */
 const TRACKING_RETRY_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000, 12 * 3_600_000];
+/** How long Pitney Bowes keeps a bought label's original PDF link (provider-pdf-qualification). */
+export const LABEL_PDF_WINDOW_MS = 24 * 3_600_000;
+/** Waits between background tries at that original link; after the last one Ship gives up, still inside its 24 hours. */
+const PDF_RETRY_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000, 6 * 3_600_000, 12 * 3_600_000];
+const PDFS_PER_ALARM = 25;
 /** Waiting "open this order" handoffs kept per store, one per admin; the oldest make room. */
 const ADMIN_OPEN_MAX = 50;
 export interface OrderSummary {
@@ -177,7 +182,22 @@ function historyCursor(value: string): { createdAt: string; labelId: string } {
 }
 
 /** Columns labels gained with Pitney Bowes postage; a store made before then gets them added once. */
-const LABEL_COLUMNS = { price_cents: "INTEGER", shipment_id: "TEXT", pdf_url: "TEXT", refund: "TEXT", delivery_state: "TEXT", delivery_at: "TEXT", delivery_note: "TEXT" } as const;
+const LABEL_COLUMNS = { price_cents: "INTEGER", shipment_id: "TEXT", pdf_url: "TEXT", pdf_expires_at: "INTEGER", refund: "TEXT", delivery_state: "TEXT", delivery_at: "TEXT", delivery_note: "TEXT" } as const;
+
+/**
+ * When a label's original Pitney Bowes PDF link stops working: the deadline kept
+ * at purchase (the original request's start plus 24 hours), or for a label kept
+ * before Ship stored one, its creation time plus 24 hours. The earlier of the two
+ * wins, and no anchor at all means Ship must not guess a fresh deadline.
+ */
+function pdfExpiryMs(createdAt: string | null, pdfExpiresAt: number | null): number | null {
+  const fromCreation = createdAt ? Date.parse(createdAt) : NaN;
+  const candidates = [
+    ...(typeof pdfExpiresAt === "number" && Number.isFinite(pdfExpiresAt) ? [pdfExpiresAt] : []),
+    ...(Number.isFinite(fromCreation) ? [fromCreation + LABEL_PDF_WINDOW_MS] : []),
+  ];
+  return candidates.length ? Math.min(...candidates) : null;
+}
 
 /** Older purchases have neither account provenance nor permission to retry on another account. */
 const PURCHASE_COLUMNS = { test: "INTEGER NOT NULL DEFAULT 0", retry_id: "TEXT", retry_version: "INTEGER", retry_ship_from: "TEXT", shipper_id: "TEXT", carrier_origin: "TEXT" } as const;
@@ -233,6 +253,360 @@ export function addLabelEventColumns(sql: SqlStorage): void {
 }
 
 /**
+ * The store schema this revision of Ship initializes and upgrades storage to.
+ * Every statement is additive and idempotent, so storage created by an earlier
+ * revision (v0.3.1) gains the new columns and tables without touching the rows,
+ * settings and labels it already holds. The store's constructor runs this once
+ * at boot; a test can run it again against older storage to prove the upgrade.
+ */
+export function initializeStoreSchema(sql: SqlStorage): void {
+  sql.exec(`CREATE TABLE IF NOT EXISTS orders (
+    order_id TEXT PRIMARY KEY, version INTEGER NOT NULL, record TEXT NOT NULL,
+    first_received_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS label_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, order_id TEXT NOT NULL,
+    version INTEGER NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
+    created_at TEXT NOT NULL, acked_at TEXT, label_id TEXT, retired INTEGER NOT NULL DEFAULT 0, polled_at TEXT, held INTEGER NOT NULL DEFAULT 0)`);
+  addLabelEventColumns(sql);
+  // Keep ONLY origin/main's existing index on label_events (zero table scans on upgrade!).
+  sql.exec("CREATE INDEX IF NOT EXISTS label_events_waiting ON label_events (acked_at, seq)");
+  sql.exec("CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  sql.exec(`CREATE TABLE IF NOT EXISTS boxes (
+    box_id TEXT PRIMARY KEY, name TEXT NOT NULL, length_in REAL NOT NULL, width_in REAL NOT NULL,
+    height_in REAL NOT NULL, weight_oz REAL NOT NULL, created_at TEXT NOT NULL)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS labels (
+    label_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL, test INTEGER NOT NULL,
+    service TEXT NOT NULL, box TEXT NOT NULL, weight_oz REAL NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
+    pdf BLOB NOT NULL, status TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, cancelled_at TEXT)`);
+  addLabelColumns(sql);
+  sql.exec(`CREATE TABLE IF NOT EXISTS purchases (
+    transaction_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL, service TEXT NOT NULL, box TEXT NOT NULL,
+    weight_oz REAL NOT NULL, state TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL)`);
+  addPurchaseColumns(sql);
+  // Keep ONLY origin/main's existing index on labels (zero table scans on upgrade!).
+  sql.exec("CREATE INDEX IF NOT EXISTS labels_by_order ON labels (order_id, created_at)");
+  sql.exec(`CREATE TABLE IF NOT EXISTS shipped_emails (
+    order_id TEXT NOT NULL, completed_at TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    next_at INTEGER NOT NULL, created_at INTEGER NOT NULL, sent_at INTEGER, PRIMARY KEY (order_id, completed_at))`);
+  sql.exec("CREATE INDEX IF NOT EXISTS shipped_emails_due ON shipped_emails (state, next_at)");
+  sql.exec(`CREATE TABLE IF NOT EXISTS tracking_work (
+    label_id TEXT PRIMARY KEY, tracking TEXT NOT NULL, action TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    next_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS label_pdf_work (
+    label_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
+    next_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
+  sql.exec("CREATE INDEX IF NOT EXISTS label_pdf_work_due ON label_pdf_work (next_at)");
+  sql.exec(`CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY, uid TEXT NOT NULL, email TEXT NOT NULL, refresh_token TEXT NOT NULL,
+    checked_at INTEGER NOT NULL, refreshing_until INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`);
+
+  // Empty-on-upgrade sidecar tables + triggers (O(1) metadata DDL, zero existing rows scanned on upgrade!).
+  // Pre-upgrade rows up to the fixed watermark captured below are populated incrementally in <= 50-write chunks.
+  sql.exec(`CREATE TABLE IF NOT EXISTS bound_label_events (
+    label_id TEXT PRIMARY KEY, event_id TEXT NOT NULL, seq INTEGER NOT NULL,
+    acked INTEGER NOT NULL DEFAULT 0, deliverable INTEGER NOT NULL DEFAULT 0)`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS bound_label_events_deliverable
+    ON bound_label_events (seq) WHERE deliverable = 1`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS unbound_acked_events (
+    event_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL,
+    carrier TEXT NOT NULL, tracking TEXT NOT NULL, created_at TEXT NOT NULL)`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS unbound_acked_events_lookup
+    ON unbound_acked_events (order_id, version, carrier, tracking, created_at)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS pending_unbound_events (
+    event_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, order_id TEXT NOT NULL, version INTEGER NOT NULL,
+    carrier TEXT NOT NULL, tracking TEXT NOT NULL, created_at TEXT NOT NULL, is_null INTEGER NOT NULL)`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS pending_unbound_by_track
+    ON pending_unbound_events (order_id, carrier, tracking, version, is_null, created_at, seq)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS retired_unbound_events (
+    event_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, order_id TEXT NOT NULL, version INTEGER NOT NULL,
+    carrier TEXT NOT NULL, tracking TEXT NOT NULL, created_at TEXT NOT NULL)`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS retired_unbound_by_track
+    ON retired_unbound_events (order_id, version, carrier, tracking, seq)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS track_labels (
+    label_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
+    status TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL, cancelled_at TEXT)`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS track_labels_lookup
+    ON track_labels (order_id, carrier, tracking, status, version, created_at)`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS track_labels_cancelled_end
+    ON track_labels (order_id, carrier, tracking, status, cancelled_at DESC, created_at)`);
+  sql.exec(`CREATE INDEX IF NOT EXISTS track_labels_ver_cancelled_end
+    ON track_labels (order_id, carrier, tracking, status, version, cancelled_at DESC, created_at)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS track_cancelled_spans (
+    order_id TEXT NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
+    start_at TEXT NOT NULL, end_at TEXT,
+    PRIMARY KEY (order_id, carrier, tracking, start_at)) WITHOUT ROWID`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS ver_cancelled_spans (
+    order_id TEXT NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL, version INTEGER NOT NULL,
+    start_at TEXT NOT NULL, end_at TEXT,
+    PRIMARY KEY (order_id, carrier, tracking, version, start_at)) WITHOUT ROWID`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS order_event_index (
+    order_id TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (order_id, seq))`);
+
+  const normNewCarrier = `UPPER(TRIM(NEW.carrier, ${SQL_JS_WS}))`;
+  const normNewTracking = `TRIM(NEW.tracking, ${SQL_JS_WS})`;
+  const normOldCarrier = `UPPER(TRIM(OLD.carrier, ${SQL_JS_WS}))`;
+  const normOldTracking = `TRIM(OLD.tracking, ${SQL_JS_WS})`;
+  const normColCarrier = `UPPER(TRIM(carrier, ${SQL_JS_WS}))`;
+  const normColTracking = `TRIM(tracking, ${SQL_JS_WS})`;
+  const mergeNewSpansSql = `
+    INSERT OR REPLACE INTO track_cancelled_spans (order_id, carrier, tracking, start_at, end_at)
+    VALUES (
+      NEW.order_id, ${normNewCarrier}, ${normNewTracking},
+      COALESCE(
+        (SELECT CASE WHEN end_at IS NULL OR end_at >= NEW.created_at THEN start_at ELSE NEW.created_at END
+          FROM track_cancelled_spans
+          WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+            AND start_at <= NEW.created_at
+          ORDER BY start_at DESC LIMIT 1),
+        NEW.created_at
+      ),
+      CASE
+        WHEN NEW.cancelled_at IS NULL THEN NULL
+        WHEN (SELECT CASE WHEN end_at IS NULL THEN 1 ELSE 0 END FROM track_cancelled_spans
+               WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+                 AND start_at <= NEW.cancelled_at
+               ORDER BY start_at DESC LIMIT 1) = 1 THEN NULL
+        ELSE COALESCE(
+          (SELECT CASE WHEN end_at > NEW.cancelled_at THEN end_at ELSE NEW.cancelled_at END FROM track_cancelled_spans
+            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+              AND start_at <= NEW.cancelled_at
+            ORDER BY start_at DESC LIMIT 1),
+          NEW.cancelled_at
+        )
+      END
+    );
+    DELETE FROM track_cancelled_spans
+    WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+      AND start_at > (
+        SELECT start_at FROM track_cancelled_spans
+          WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+            AND start_at <= NEW.created_at
+          ORDER BY start_at DESC LIMIT 1
+      )
+      AND (
+        (SELECT end_at FROM track_cancelled_spans
+          WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+            AND start_at <= NEW.created_at
+          ORDER BY start_at DESC LIMIT 1) IS NULL
+        OR start_at <= (
+          SELECT end_at FROM track_cancelled_spans
+            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+              AND start_at <= NEW.created_at
+            ORDER BY start_at DESC LIMIT 1
+        )
+      );
+    INSERT OR REPLACE INTO ver_cancelled_spans (order_id, carrier, tracking, version, start_at, end_at)
+    VALUES (
+      NEW.order_id, ${normNewCarrier}, ${normNewTracking}, NEW.version,
+      COALESCE(
+        (SELECT CASE WHEN end_at IS NULL OR end_at >= NEW.created_at THEN start_at ELSE NEW.created_at END
+          FROM ver_cancelled_spans
+          WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
+            AND start_at <= NEW.created_at
+          ORDER BY start_at DESC LIMIT 1),
+        NEW.created_at
+      ),
+      CASE
+        WHEN NEW.cancelled_at IS NULL THEN NULL
+        WHEN (SELECT CASE WHEN end_at IS NULL THEN 1 ELSE 0 END FROM ver_cancelled_spans
+               WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
+                 AND start_at <= NEW.cancelled_at
+               ORDER BY start_at DESC LIMIT 1) = 1 THEN NULL
+        ELSE COALESCE(
+          (SELECT CASE WHEN end_at > NEW.cancelled_at THEN end_at ELSE NEW.cancelled_at END FROM ver_cancelled_spans
+            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
+              AND start_at <= NEW.cancelled_at
+            ORDER BY start_at DESC LIMIT 1),
+          NEW.cancelled_at
+        )
+      END
+    );
+    DELETE FROM ver_cancelled_spans
+    WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
+      AND start_at > (
+        SELECT start_at FROM ver_cancelled_spans
+          WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
+            AND start_at <= NEW.created_at
+          ORDER BY start_at DESC LIMIT 1
+      )
+      AND (
+        (SELECT end_at FROM ver_cancelled_spans
+          WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
+            AND start_at <= NEW.created_at
+          ORDER BY start_at DESC LIMIT 1) IS NULL
+        OR start_at <= (
+          SELECT end_at FROM ver_cancelled_spans
+            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
+              AND start_at <= NEW.created_at
+            ORDER BY start_at DESC LIMIT 1
+        )
+      );
+  `;
+  const rebuildSpansForSql = (ref: "OLD" | "NEW") => {
+    const cExpr = ref === "OLD" ? normOldCarrier : normNewCarrier;
+    const tExpr = ref === "OLD" ? normOldTracking : normNewTracking;
+    return `
+      DELETE FROM track_cancelled_spans
+        WHERE order_id = ${ref}.order_id AND carrier = ${cExpr} AND tracking = ${tExpr};
+      INSERT INTO track_cancelled_spans (order_id, carrier, tracking, start_at, end_at)
+      SELECT ${ref}.order_id, ${cExpr}, ${tExpr},
+        MIN(s), CASE WHEN MAX(e) = char(1114111) THEN NULL ELSE MAX(e) END
+      FROM (
+        SELECT s, e,
+          SUM(CASE WHEN prev_max_e IS NULL OR s > prev_max_e THEN 1 ELSE 0 END)
+            OVER (ORDER BY s ASC, e DESC ROWS UNBOUNDED PRECEDING) AS grp
+        FROM (
+          SELECT s, e,
+            MAX(e) OVER (ORDER BY s ASC, e DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_max_e
+          FROM (
+            SELECT created_at AS s, COALESCE(cancelled_at, char(1114111)) AS e
+            FROM labels
+            WHERE order_id = ${ref}.order_id AND ${normColCarrier} = ${cExpr} AND ${normColTracking} = ${tExpr}
+              AND status = 'cancelled' AND (cancelled_at IS NULL OR cancelled_at >= created_at)
+          )
+        )
+      )
+      GROUP BY grp;
+      DELETE FROM ver_cancelled_spans
+        WHERE order_id = ${ref}.order_id AND carrier = ${cExpr} AND tracking = ${tExpr} AND version = ${ref}.version;
+      INSERT INTO ver_cancelled_spans (order_id, carrier, tracking, version, start_at, end_at)
+      SELECT ${ref}.order_id, ${cExpr}, ${tExpr}, ${ref}.version,
+        MIN(s), CASE WHEN MAX(e) = char(1114111) THEN NULL ELSE MAX(e) END
+      FROM (
+        SELECT s, e,
+          SUM(CASE WHEN prev_max_e IS NULL OR s > prev_max_e THEN 1 ELSE 0 END)
+            OVER (ORDER BY s ASC, e DESC ROWS UNBOUNDED PRECEDING) AS grp
+        FROM (
+          SELECT s, e,
+            MAX(e) OVER (ORDER BY s ASC, e DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_max_e
+          FROM (
+            SELECT created_at AS s, COALESCE(cancelled_at, char(1114111)) AS e
+            FROM labels
+            WHERE order_id = ${ref}.order_id AND ${normColCarrier} = ${cExpr} AND ${normColTracking} = ${tExpr}
+              AND version = ${ref}.version AND status = 'cancelled' AND (cancelled_at IS NULL OR cancelled_at >= created_at)
+          )
+        )
+      )
+      GROUP BY grp;
+    `;
+  };
+
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_ai_track AFTER INSERT ON labels BEGIN
+    INSERT OR REPLACE INTO track_labels (label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at)
+    VALUES (NEW.label_id, NEW.order_id, ${normNewCarrier}, ${normNewTracking}, NEW.status, NEW.version, NEW.created_at, NEW.cancelled_at);
+    UPDATE bound_label_events
+      SET deliverable = CASE
+        WHEN NEW.status = 'bought'
+          AND EXISTS (SELECT 1 FROM label_events WHERE event_id = bound_label_events.event_id AND acked_at IS NULL AND retired = 0 AND held = 0)
+        THEN 1 ELSE 0 END
+      WHERE label_id = NEW.label_id;
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_au_track AFTER UPDATE OF status, cancelled_at, carrier, tracking, version, created_at ON labels BEGIN
+    INSERT OR REPLACE INTO track_labels (label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at)
+    VALUES (NEW.label_id, NEW.order_id, ${normNewCarrier}, ${normNewTracking}, NEW.status, NEW.version, NEW.created_at, NEW.cancelled_at);
+    UPDATE bound_label_events
+      SET deliverable = CASE
+        WHEN NEW.status = 'bought'
+          AND EXISTS (SELECT 1 FROM label_events WHERE event_id = bound_label_events.event_id AND acked_at IS NULL AND retired = 0 AND held = 0)
+        THEN 1 ELSE 0 END
+      WHERE label_id = NEW.label_id;
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_ad_track AFTER DELETE ON labels BEGIN
+    DELETE FROM track_labels WHERE label_id = OLD.label_id;
+    UPDATE bound_label_events SET deliverable = 0 WHERE label_id = OLD.label_id;
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_ai_cancel_spans AFTER INSERT ON labels
+    WHEN NEW.status = 'cancelled' AND (NEW.cancelled_at IS NULL OR NEW.cancelled_at >= NEW.created_at) BEGIN
+    ${mergeNewSpansSql}
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_au_cancel_spans_add AFTER UPDATE OF status, cancelled_at, carrier, tracking, version, created_at ON labels
+    WHEN OLD.status != 'cancelled' AND NEW.status = 'cancelled' AND (NEW.cancelled_at IS NULL OR NEW.cancelled_at >= NEW.created_at) BEGIN
+    ${mergeNewSpansSql}
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_au_cancel_spans_rebuild AFTER UPDATE OF status, cancelled_at, carrier, tracking, version, created_at ON labels
+    WHEN OLD.status = 'cancelled' BEGIN
+    ${rebuildSpansForSql("OLD")}
+    ${rebuildSpansForSql("NEW")}
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_ad_cancel_spans_rebuild AFTER DELETE ON labels
+    WHEN OLD.status = 'cancelled' BEGIN
+    ${rebuildSpansForSql("OLD")}
+  END`);
+
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_order AFTER INSERT ON label_events BEGIN
+    INSERT OR IGNORE INTO order_event_index (order_id, seq) VALUES (NEW.order_id, NEW.seq);
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_bound AFTER INSERT ON label_events
+    WHEN NEW.label_id IS NOT NULL AND substr(NEW.label_id, 1, 7) != 'record_' BEGIN
+    INSERT OR REPLACE INTO bound_label_events (label_id, event_id, seq, acked, deliverable)
+    VALUES (
+      NEW.label_id, NEW.event_id, NEW.seq,
+      CASE WHEN NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired') THEN 1 ELSE 0 END,
+      CASE WHEN NEW.acked_at IS NULL AND NEW.retired = 0 AND NEW.held = 0
+             AND EXISTS (SELECT 1 FROM labels WHERE label_id = NEW.label_id AND status = 'bought')
+           THEN 1 ELSE 0 END
+    );
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_au_bound AFTER UPDATE OF acked_at, retired, held, label_id ON label_events
+    WHEN NEW.label_id IS NOT NULL AND substr(NEW.label_id, 1, 7) != 'record_' BEGIN
+    INSERT OR REPLACE INTO bound_label_events (label_id, event_id, seq, acked, deliverable)
+    VALUES (
+      NEW.label_id, NEW.event_id, NEW.seq,
+      CASE WHEN NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired') THEN 1 ELSE 0 END,
+      CASE WHEN NEW.acked_at IS NULL AND NEW.retired = 0 AND NEW.held = 0
+             AND EXISTS (SELECT 1 FROM labels WHERE label_id = NEW.label_id AND status = 'bought')
+           THEN 1 ELSE 0 END
+    );
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_unbound_acked AFTER INSERT ON label_events
+    WHEN (NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_')
+      AND NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired') BEGIN
+    INSERT OR REPLACE INTO unbound_acked_events (event_id, order_id, version, carrier, tracking, created_at)
+    VALUES (NEW.event_id, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at);
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_au_unbound_acked AFTER UPDATE OF acked_at, retired, label_id ON label_events
+    WHEN NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_' BEGIN
+    DELETE FROM unbound_acked_events WHERE event_id = NEW.event_id AND (NEW.acked_at IS NULL OR NEW.acked_at IN ('held', 'retired'));
+    INSERT OR REPLACE INTO unbound_acked_events (event_id, order_id, version, carrier, tracking, created_at)
+    SELECT NEW.event_id, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at
+    WHERE NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired');
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_pending_unbound AFTER INSERT ON label_events
+    WHEN (NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_')
+      AND NEW.retired = 0 AND (NEW.acked_at IS NULL OR NEW.acked_at = 'held') BEGIN
+    INSERT OR REPLACE INTO pending_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at, is_null)
+    VALUES (NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at, CASE WHEN NEW.label_id IS NULL THEN 1 ELSE 0 END);
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_au_pending_unbound AFTER UPDATE OF acked_at, retired, held, label_id ON label_events
+    WHEN NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_' BEGIN
+    DELETE FROM pending_unbound_events WHERE event_id = NEW.event_id AND (NEW.retired != 0 OR (NEW.acked_at IS NOT NULL AND NEW.acked_at != 'held'));
+    INSERT OR REPLACE INTO pending_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at, is_null)
+    SELECT NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at, CASE WHEN NEW.label_id IS NULL THEN 1 ELSE 0 END
+    WHERE NEW.retired = 0 AND (NEW.acked_at IS NULL OR NEW.acked_at = 'held');
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_retired_unbound AFTER INSERT ON label_events
+    WHEN (NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_')
+      AND NEW.retired != 0 AND (NEW.acked_at IS NULL OR NEW.acked_at IN ('held', 'retired')) BEGIN
+    INSERT OR REPLACE INTO retired_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at)
+    VALUES (NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at);
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_au_retired_unbound AFTER UPDATE OF acked_at, retired, label_id ON label_events
+    WHEN NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_' BEGIN
+    DELETE FROM retired_unbound_events WHERE event_id = NEW.event_id AND (NEW.retired = 0 OR (NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired')));
+    INSERT OR REPLACE INTO retired_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at)
+    SELECT NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at
+    WHERE NEW.retired != 0 AND (NEW.acked_at IS NULL OR NEW.acked_at IN ('held', 'retired'));
+  END`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ad_cleanup AFTER DELETE ON label_events BEGIN
+    DELETE FROM order_event_index WHERE order_id = OLD.order_id AND seq = OLD.seq;
+    DELETE FROM bound_label_events WHERE event_id = OLD.event_id;
+    DELETE FROM unbound_acked_events WHERE event_id = OLD.event_id;
+    DELETE FROM pending_unbound_events WHERE event_id = OLD.event_id;
+    DELETE FROM retired_unbound_events WHERE event_id = OLD.event_id;
+  END`);
+}
+
+/**
  * TEST orders get free Pitney Bowes sandbox labels only while Ship runs on PB's
  * sandbox, checked here by name so a live setup can never buy postage for one.
  */
@@ -279,346 +653,7 @@ export class StoreShipping extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS orders (
-      order_id TEXT PRIMARY KEY, version INTEGER NOT NULL, record TEXT NOT NULL,
-      first_received_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS label_events (
-      seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, order_id TEXT NOT NULL,
-      version INTEGER NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
-      created_at TEXT NOT NULL, acked_at TEXT, label_id TEXT, retired INTEGER NOT NULL DEFAULT 0, polled_at TEXT, held INTEGER NOT NULL DEFAULT 0)`);
-    addLabelEventColumns(this.sql);
-    // Keep ONLY origin/main's existing index on label_events (zero table scans on upgrade!).
-    this.sql.exec("CREATE INDEX IF NOT EXISTS label_events_waiting ON label_events (acked_at, seq)");
-    this.sql.exec("CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS boxes (
-      box_id TEXT PRIMARY KEY, name TEXT NOT NULL, length_in REAL NOT NULL, width_in REAL NOT NULL,
-      height_in REAL NOT NULL, weight_oz REAL NOT NULL, created_at TEXT NOT NULL)`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS labels (
-      label_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL, test INTEGER NOT NULL,
-      service TEXT NOT NULL, box TEXT NOT NULL, weight_oz REAL NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
-      pdf BLOB NOT NULL, status TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, cancelled_at TEXT)`);
-    addLabelColumns(this.sql);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS purchases (
-      transaction_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL, service TEXT NOT NULL, box TEXT NOT NULL,
-      weight_oz REAL NOT NULL, state TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL)`);
-    addPurchaseColumns(this.sql);
-    // Keep ONLY origin/main's existing index on labels (zero table scans on upgrade!).
-    this.sql.exec("CREATE INDEX IF NOT EXISTS labels_by_order ON labels (order_id, created_at)");
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS shipped_emails (
-      order_id TEXT NOT NULL, completed_at TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-      next_at INTEGER NOT NULL, created_at INTEGER NOT NULL, sent_at INTEGER, PRIMARY KEY (order_id, completed_at))`);
-    this.sql.exec("CREATE INDEX IF NOT EXISTS shipped_emails_due ON shipped_emails (state, next_at)");
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS tracking_work (
-      label_id TEXT PRIMARY KEY, tracking TEXT NOT NULL, action TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-      next_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS sessions (
-      session_id TEXT PRIMARY KEY, uid TEXT NOT NULL, email TEXT NOT NULL, refresh_token TEXT NOT NULL,
-      checked_at INTEGER NOT NULL, refreshing_until INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`);
-
-    // Empty-on-upgrade sidecar tables + triggers (O(1) metadata DDL, zero existing rows scanned on upgrade!).
-    // Pre-upgrade rows up to the fixed watermark captured below are populated incrementally in <= 50-write chunks.
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS bound_label_events (
-      label_id TEXT PRIMARY KEY, event_id TEXT NOT NULL, seq INTEGER NOT NULL,
-      acked INTEGER NOT NULL DEFAULT 0, deliverable INTEGER NOT NULL DEFAULT 0)`);
-    this.sql.exec(`CREATE INDEX IF NOT EXISTS bound_label_events_deliverable
-      ON bound_label_events (seq) WHERE deliverable = 1`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS unbound_acked_events (
-      event_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL,
-      carrier TEXT NOT NULL, tracking TEXT NOT NULL, created_at TEXT NOT NULL)`);
-    this.sql.exec(`CREATE INDEX IF NOT EXISTS unbound_acked_events_lookup
-      ON unbound_acked_events (order_id, version, carrier, tracking, created_at)`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS pending_unbound_events (
-      event_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, order_id TEXT NOT NULL, version INTEGER NOT NULL,
-      carrier TEXT NOT NULL, tracking TEXT NOT NULL, created_at TEXT NOT NULL, is_null INTEGER NOT NULL)`);
-    this.sql.exec(`CREATE INDEX IF NOT EXISTS pending_unbound_by_track
-      ON pending_unbound_events (order_id, carrier, tracking, version, is_null, created_at, seq)`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS retired_unbound_events (
-      event_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, order_id TEXT NOT NULL, version INTEGER NOT NULL,
-      carrier TEXT NOT NULL, tracking TEXT NOT NULL, created_at TEXT NOT NULL)`);
-    this.sql.exec(`CREATE INDEX IF NOT EXISTS retired_unbound_by_track
-      ON retired_unbound_events (order_id, version, carrier, tracking, seq)`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS track_labels (
-      label_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
-      status TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL, cancelled_at TEXT)`);
-    this.sql.exec(`CREATE INDEX IF NOT EXISTS track_labels_lookup
-      ON track_labels (order_id, carrier, tracking, status, version, created_at)`);
-    this.sql.exec(`CREATE INDEX IF NOT EXISTS track_labels_cancelled_end
-      ON track_labels (order_id, carrier, tracking, status, cancelled_at DESC, created_at)`);
-    this.sql.exec(`CREATE INDEX IF NOT EXISTS track_labels_ver_cancelled_end
-      ON track_labels (order_id, carrier, tracking, status, version, cancelled_at DESC, created_at)`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS track_cancelled_spans (
-      order_id TEXT NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
-      start_at TEXT NOT NULL, end_at TEXT,
-      PRIMARY KEY (order_id, carrier, tracking, start_at)) WITHOUT ROWID`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS ver_cancelled_spans (
-      order_id TEXT NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL, version INTEGER NOT NULL,
-      start_at TEXT NOT NULL, end_at TEXT,
-      PRIMARY KEY (order_id, carrier, tracking, version, start_at)) WITHOUT ROWID`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS order_event_index (
-      order_id TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (order_id, seq))`);
-
-    const normNewCarrier = `UPPER(TRIM(NEW.carrier, ${SQL_JS_WS}))`;
-    const normNewTracking = `TRIM(NEW.tracking, ${SQL_JS_WS})`;
-    const normOldCarrier = `UPPER(TRIM(OLD.carrier, ${SQL_JS_WS}))`;
-    const normOldTracking = `TRIM(OLD.tracking, ${SQL_JS_WS})`;
-    const normColCarrier = `UPPER(TRIM(carrier, ${SQL_JS_WS}))`;
-    const normColTracking = `TRIM(tracking, ${SQL_JS_WS})`;
-    const mergeNewSpansSql = `
-      INSERT OR REPLACE INTO track_cancelled_spans (order_id, carrier, tracking, start_at, end_at)
-      VALUES (
-        NEW.order_id, ${normNewCarrier}, ${normNewTracking},
-        COALESCE(
-          (SELECT CASE WHEN end_at IS NULL OR end_at >= NEW.created_at THEN start_at ELSE NEW.created_at END
-            FROM track_cancelled_spans
-            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
-              AND start_at <= NEW.created_at
-            ORDER BY start_at DESC LIMIT 1),
-          NEW.created_at
-        ),
-        CASE
-          WHEN NEW.cancelled_at IS NULL THEN NULL
-          WHEN (SELECT CASE WHEN end_at IS NULL THEN 1 ELSE 0 END FROM track_cancelled_spans
-                 WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
-                   AND start_at <= NEW.cancelled_at
-                 ORDER BY start_at DESC LIMIT 1) = 1 THEN NULL
-          ELSE COALESCE(
-            (SELECT CASE WHEN end_at > NEW.cancelled_at THEN end_at ELSE NEW.cancelled_at END FROM track_cancelled_spans
-              WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
-                AND start_at <= NEW.cancelled_at
-              ORDER BY start_at DESC LIMIT 1),
-            NEW.cancelled_at
-          )
-        END
-      );
-      DELETE FROM track_cancelled_spans
-      WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
-        AND start_at > (
-          SELECT start_at FROM track_cancelled_spans
-            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
-              AND start_at <= NEW.created_at
-            ORDER BY start_at DESC LIMIT 1
-        )
-        AND (
-          (SELECT end_at FROM track_cancelled_spans
-            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
-              AND start_at <= NEW.created_at
-            ORDER BY start_at DESC LIMIT 1) IS NULL
-          OR start_at <= (
-            SELECT end_at FROM track_cancelled_spans
-              WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
-                AND start_at <= NEW.created_at
-              ORDER BY start_at DESC LIMIT 1
-          )
-        );
-      INSERT OR REPLACE INTO ver_cancelled_spans (order_id, carrier, tracking, version, start_at, end_at)
-      VALUES (
-        NEW.order_id, ${normNewCarrier}, ${normNewTracking}, NEW.version,
-        COALESCE(
-          (SELECT CASE WHEN end_at IS NULL OR end_at >= NEW.created_at THEN start_at ELSE NEW.created_at END
-            FROM ver_cancelled_spans
-            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-              AND start_at <= NEW.created_at
-            ORDER BY start_at DESC LIMIT 1),
-          NEW.created_at
-        ),
-        CASE
-          WHEN NEW.cancelled_at IS NULL THEN NULL
-          WHEN (SELECT CASE WHEN end_at IS NULL THEN 1 ELSE 0 END FROM ver_cancelled_spans
-                 WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-                   AND start_at <= NEW.cancelled_at
-                 ORDER BY start_at DESC LIMIT 1) = 1 THEN NULL
-          ELSE COALESCE(
-            (SELECT CASE WHEN end_at > NEW.cancelled_at THEN end_at ELSE NEW.cancelled_at END FROM ver_cancelled_spans
-              WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-                AND start_at <= NEW.cancelled_at
-              ORDER BY start_at DESC LIMIT 1),
-            NEW.cancelled_at
-          )
-        END
-      );
-      DELETE FROM ver_cancelled_spans
-      WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-        AND start_at > (
-          SELECT start_at FROM ver_cancelled_spans
-            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-              AND start_at <= NEW.created_at
-            ORDER BY start_at DESC LIMIT 1
-        )
-        AND (
-          (SELECT end_at FROM ver_cancelled_spans
-            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-              AND start_at <= NEW.created_at
-            ORDER BY start_at DESC LIMIT 1) IS NULL
-          OR start_at <= (
-            SELECT end_at FROM ver_cancelled_spans
-              WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-                AND start_at <= NEW.created_at
-              ORDER BY start_at DESC LIMIT 1
-          )
-        );
-    `;
-    const rebuildSpansForSql = (ref: "OLD" | "NEW") => {
-      const cExpr = ref === "OLD" ? normOldCarrier : normNewCarrier;
-      const tExpr = ref === "OLD" ? normOldTracking : normNewTracking;
-      return `
-        DELETE FROM track_cancelled_spans
-          WHERE order_id = ${ref}.order_id AND carrier = ${cExpr} AND tracking = ${tExpr};
-        INSERT INTO track_cancelled_spans (order_id, carrier, tracking, start_at, end_at)
-        SELECT ${ref}.order_id, ${cExpr}, ${tExpr},
-          MIN(s), CASE WHEN MAX(e) = char(1114111) THEN NULL ELSE MAX(e) END
-        FROM (
-          SELECT s, e,
-            SUM(CASE WHEN prev_max_e IS NULL OR s > prev_max_e THEN 1 ELSE 0 END)
-              OVER (ORDER BY s ASC, e DESC ROWS UNBOUNDED PRECEDING) AS grp
-          FROM (
-            SELECT s, e,
-              MAX(e) OVER (ORDER BY s ASC, e DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_max_e
-            FROM (
-              SELECT created_at AS s, COALESCE(cancelled_at, char(1114111)) AS e
-              FROM labels
-              WHERE order_id = ${ref}.order_id AND ${normColCarrier} = ${cExpr} AND ${normColTracking} = ${tExpr}
-                AND status = 'cancelled' AND (cancelled_at IS NULL OR cancelled_at >= created_at)
-            )
-          )
-        )
-        GROUP BY grp;
-        DELETE FROM ver_cancelled_spans
-          WHERE order_id = ${ref}.order_id AND carrier = ${cExpr} AND tracking = ${tExpr} AND version = ${ref}.version;
-        INSERT INTO ver_cancelled_spans (order_id, carrier, tracking, version, start_at, end_at)
-        SELECT ${ref}.order_id, ${cExpr}, ${tExpr}, ${ref}.version,
-          MIN(s), CASE WHEN MAX(e) = char(1114111) THEN NULL ELSE MAX(e) END
-        FROM (
-          SELECT s, e,
-            SUM(CASE WHEN prev_max_e IS NULL OR s > prev_max_e THEN 1 ELSE 0 END)
-              OVER (ORDER BY s ASC, e DESC ROWS UNBOUNDED PRECEDING) AS grp
-          FROM (
-            SELECT s, e,
-              MAX(e) OVER (ORDER BY s ASC, e DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_max_e
-            FROM (
-              SELECT created_at AS s, COALESCE(cancelled_at, char(1114111)) AS e
-              FROM labels
-              WHERE order_id = ${ref}.order_id AND ${normColCarrier} = ${cExpr} AND ${normColTracking} = ${tExpr}
-                AND version = ${ref}.version AND status = 'cancelled' AND (cancelled_at IS NULL OR cancelled_at >= created_at)
-            )
-          )
-        )
-        GROUP BY grp;
-      `;
-    };
-
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_ai_track AFTER INSERT ON labels BEGIN
-      INSERT OR REPLACE INTO track_labels (label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at)
-      VALUES (NEW.label_id, NEW.order_id, ${normNewCarrier}, ${normNewTracking}, NEW.status, NEW.version, NEW.created_at, NEW.cancelled_at);
-      UPDATE bound_label_events
-        SET deliverable = CASE
-          WHEN NEW.status = 'bought'
-            AND EXISTS (SELECT 1 FROM label_events WHERE event_id = bound_label_events.event_id AND acked_at IS NULL AND retired = 0 AND held = 0)
-          THEN 1 ELSE 0 END
-        WHERE label_id = NEW.label_id;
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_au_track AFTER UPDATE OF status, cancelled_at, carrier, tracking, version, created_at ON labels BEGIN
-      INSERT OR REPLACE INTO track_labels (label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at)
-      VALUES (NEW.label_id, NEW.order_id, ${normNewCarrier}, ${normNewTracking}, NEW.status, NEW.version, NEW.created_at, NEW.cancelled_at);
-      UPDATE bound_label_events
-        SET deliverable = CASE
-          WHEN NEW.status = 'bought'
-            AND EXISTS (SELECT 1 FROM label_events WHERE event_id = bound_label_events.event_id AND acked_at IS NULL AND retired = 0 AND held = 0)
-          THEN 1 ELSE 0 END
-        WHERE label_id = NEW.label_id;
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_ad_track AFTER DELETE ON labels BEGIN
-      DELETE FROM track_labels WHERE label_id = OLD.label_id;
-      UPDATE bound_label_events SET deliverable = 0 WHERE label_id = OLD.label_id;
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_ai_cancel_spans AFTER INSERT ON labels
-      WHEN NEW.status = 'cancelled' AND (NEW.cancelled_at IS NULL OR NEW.cancelled_at >= NEW.created_at) BEGIN
-      ${mergeNewSpansSql}
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_au_cancel_spans_add AFTER UPDATE OF status, cancelled_at, carrier, tracking, version, created_at ON labels
-      WHEN OLD.status != 'cancelled' AND NEW.status = 'cancelled' AND (NEW.cancelled_at IS NULL OR NEW.cancelled_at >= NEW.created_at) BEGIN
-      ${mergeNewSpansSql}
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_au_cancel_spans_rebuild AFTER UPDATE OF status, cancelled_at, carrier, tracking, version, created_at ON labels
-      WHEN OLD.status = 'cancelled' BEGIN
-      ${rebuildSpansForSql("OLD")}
-      ${rebuildSpansForSql("NEW")}
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_ad_cancel_spans_rebuild AFTER DELETE ON labels
-      WHEN OLD.status = 'cancelled' BEGIN
-      ${rebuildSpansForSql("OLD")}
-    END`);
-
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_order AFTER INSERT ON label_events BEGIN
-      INSERT OR IGNORE INTO order_event_index (order_id, seq) VALUES (NEW.order_id, NEW.seq);
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_bound AFTER INSERT ON label_events
-      WHEN NEW.label_id IS NOT NULL AND substr(NEW.label_id, 1, 7) != 'record_' BEGIN
-      INSERT OR REPLACE INTO bound_label_events (label_id, event_id, seq, acked, deliverable)
-      VALUES (
-        NEW.label_id, NEW.event_id, NEW.seq,
-        CASE WHEN NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired') THEN 1 ELSE 0 END,
-        CASE WHEN NEW.acked_at IS NULL AND NEW.retired = 0 AND NEW.held = 0
-               AND EXISTS (SELECT 1 FROM labels WHERE label_id = NEW.label_id AND status = 'bought')
-             THEN 1 ELSE 0 END
-      );
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_au_bound AFTER UPDATE OF acked_at, retired, held, label_id ON label_events
-      WHEN NEW.label_id IS NOT NULL AND substr(NEW.label_id, 1, 7) != 'record_' BEGIN
-      INSERT OR REPLACE INTO bound_label_events (label_id, event_id, seq, acked, deliverable)
-      VALUES (
-        NEW.label_id, NEW.event_id, NEW.seq,
-        CASE WHEN NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired') THEN 1 ELSE 0 END,
-        CASE WHEN NEW.acked_at IS NULL AND NEW.retired = 0 AND NEW.held = 0
-               AND EXISTS (SELECT 1 FROM labels WHERE label_id = NEW.label_id AND status = 'bought')
-             THEN 1 ELSE 0 END
-      );
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_unbound_acked AFTER INSERT ON label_events
-      WHEN (NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_')
-        AND NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired') BEGIN
-      INSERT OR REPLACE INTO unbound_acked_events (event_id, order_id, version, carrier, tracking, created_at)
-      VALUES (NEW.event_id, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at);
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_au_unbound_acked AFTER UPDATE OF acked_at, retired, label_id ON label_events
-      WHEN NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_' BEGIN
-      DELETE FROM unbound_acked_events WHERE event_id = NEW.event_id AND (NEW.acked_at IS NULL OR NEW.acked_at IN ('held', 'retired'));
-      INSERT OR REPLACE INTO unbound_acked_events (event_id, order_id, version, carrier, tracking, created_at)
-      SELECT NEW.event_id, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at
-      WHERE NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired');
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_pending_unbound AFTER INSERT ON label_events
-      WHEN (NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_')
-        AND NEW.retired = 0 AND (NEW.acked_at IS NULL OR NEW.acked_at = 'held') BEGIN
-      INSERT OR REPLACE INTO pending_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at, is_null)
-      VALUES (NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at, CASE WHEN NEW.label_id IS NULL THEN 1 ELSE 0 END);
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_au_pending_unbound AFTER UPDATE OF acked_at, retired, held, label_id ON label_events
-      WHEN NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_' BEGIN
-      DELETE FROM pending_unbound_events WHERE event_id = NEW.event_id AND (NEW.retired != 0 OR (NEW.acked_at IS NOT NULL AND NEW.acked_at != 'held'));
-      INSERT OR REPLACE INTO pending_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at, is_null)
-      SELECT NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at, CASE WHEN NEW.label_id IS NULL THEN 1 ELSE 0 END
-      WHERE NEW.retired = 0 AND (NEW.acked_at IS NULL OR NEW.acked_at = 'held');
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_retired_unbound AFTER INSERT ON label_events
-      WHEN (NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_')
-        AND NEW.retired != 0 AND (NEW.acked_at IS NULL OR NEW.acked_at IN ('held', 'retired')) BEGIN
-      INSERT OR REPLACE INTO retired_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at)
-      VALUES (NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at);
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_au_retired_unbound AFTER UPDATE OF acked_at, retired, label_id ON label_events
-      WHEN NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_' BEGIN
-      DELETE FROM retired_unbound_events WHERE event_id = NEW.event_id AND (NEW.retired = 0 OR (NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired')));
-      INSERT OR REPLACE INTO retired_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at)
-      SELECT NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ${SQL_JS_WS})), TRIM(NEW.tracking, ${SQL_JS_WS}), NEW.created_at
-      WHERE NEW.retired != 0 AND (NEW.acked_at IS NULL OR NEW.acked_at IN ('held', 'retired'));
-    END`);
-    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ad_cleanup AFTER DELETE ON label_events BEGIN
-      DELETE FROM order_event_index WHERE order_id = OLD.order_id AND seq = OLD.seq;
-      DELETE FROM bound_label_events WHERE event_id = OLD.event_id;
-      DELETE FROM unbound_acked_events WHERE event_id = OLD.event_id;
-      DELETE FROM pending_unbound_events WHERE event_id = OLD.event_id;
-      DELETE FROM retired_unbound_events WHERE event_id = OLD.event_id;
-    END`);
+    initializeStoreSchema(this.sql);
 
     // Capture a fixed O(1) upgrade watermark (PK rightmost-leaf MAX) BEFORE any post-upgrade
     // purchase fires triggers, so post-upgrade writes can neither skip historical rows nor stall
@@ -1102,7 +1137,7 @@ export class StoreShipping extends DurableObject<Env> {
     const expected = JSON.stringify({ recipient: config.recipient, generation: config.generation, site: config.site });
     if (kept && kept !== expected) throw new ServiceError(403, "FORBIDDEN", "storage generation does not match");
     if (!kept) {
-      if (this.sql.exec<{ n: number }>("SELECT (SELECT COUNT(*) FROM orders) + (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM labels) + (SELECT COUNT(*) FROM label_events) + (SELECT COUNT(*) FROM purchases) + (SELECT COUNT(*) FROM boxes) + (SELECT COUNT(*) FROM store_meta) + (SELECT COUNT(*) FROM shipped_emails) + (SELECT COUNT(*) FROM tracking_work) AS n").one().n) throw new ServiceError(403, "FORBIDDEN", "isolated storage must start empty");
+      if (this.sql.exec<{ n: number }>("SELECT (SELECT COUNT(*) FROM orders) + (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM labels) + (SELECT COUNT(*) FROM label_events) + (SELECT COUNT(*) FROM purchases) + (SELECT COUNT(*) FROM boxes) + (SELECT COUNT(*) FROM store_meta) + (SELECT COUNT(*) FROM shipped_emails) + (SELECT COUNT(*) FROM tracking_work) + (SELECT COUNT(*) FROM label_pdf_work) AS n").one().n) throw new ServiceError(403, "FORBIDDEN", "isolated storage must start empty");
       this.setMeta("isolation_tuple", expected);
     }
   }
@@ -1975,16 +2010,33 @@ export class StoreShipping extends DurableObject<Env> {
 
   /** Keeps a label Pitney Bowes sold, with a copy of its PDF, and queues it for Commerce. */
   private async finishPurchase(purchase: Purchase, bought: PbLabel): Promise<Label> {
+    // The original link's deadline runs from when Ship first asked Pitney Bowes for this
+    // label, never from a later recovery, download or print (provider-pdf-qualification).
+    const pdfExpiresAt = purchase.created_at + LABEL_PDF_WINDOW_MS;
     let pdf: Uint8Array = new Uint8Array();
-    try {
-      pdf = await downloadPdf(bought.pdfUrl);
-    } catch {
-      // The label is bought either way; its page fetches the PDF again when opened.
+    if (Date.now() < pdfExpiresAt) {
+      try {
+        pdf = await downloadPdf(bought.pdfUrl);
+      } catch {
+        // The label is bought either way; the alarm keeps trying the same original
+        // link below, so nobody has to open Print before it expires.
+      }
     }
     this.sql.exec("DELETE FROM purchases WHERE transaction_id = ?", purchase.transaction_id);
-    const kept = this.sql.exec<{ label_id: string }>("SELECT label_id FROM labels WHERE shipment_id = ?", bought.shipmentId).toArray()[0];
+    const kept = this.sql.exec<{ label_id: string; status: Label["status"]; pdf_len: number }>(
+      "SELECT label_id, status, length(pdf) AS pdf_len FROM labels WHERE shipment_id = ?", bought.shipmentId).toArray()[0];
     // Another page recorded this purchase while the PDF downloaded.
-    if (kept) return this.labelsFor(purchase.order_id).find(label => label.labelId === kept.label_id)!;
+    if (kept) {
+      if (kept.status === "bought") {
+        if (pdf.byteLength > 0) {
+          this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status = 'bought'", pdf, kept.label_id);
+          this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", kept.label_id);
+        } else if (kept.pdf_len === 0) {
+          await this.queueLabelPdf(kept.label_id, pdfExpiresAt);
+        }
+      }
+      return this.labelsFor(purchase.order_id).find(label => label.labelId === kept.label_id)!;
+    }
     const now = new Date().toISOString();
     const label: Label = {
       labelId: `label_${crypto.randomUUID()}`, orderId: purchase.order_id, version: purchase.version, test: purchase.test === 1,
@@ -1992,11 +2044,12 @@ export class StoreShipping extends DurableObject<Env> {
       tracking: bought.tracking, status: "bought", createdBy: purchase.created_by, createdAt: now, cancelledAt: null,
       practice: false, priceCents: bought.priceCents, refund: null, delivery: null,
     };
-    this.sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id, pdf_url)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bought', ?, ?, ?, ?, ?)`,
+    this.sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id, pdf_url, pdf_expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bought', ?, ?, ?, ?, ?, ?)`,
       label.labelId, label.orderId, label.version, purchase.test, label.service, purchase.box, label.weightOz, label.carrier, label.tracking, pdf,
-      label.createdBy, now, label.priceCents, bought.shipmentId, bought.pdfUrl);
+      label.createdBy, now, label.priceCents, bought.shipmentId, bought.pdfUrl, pdfExpiresAt);
     this.queueLabel({ orderId: label.orderId, version: label.version, carrier: label.carrier, tracking: label.tracking }, label.labelId);
+    if (pdf.byteLength === 0) await this.queueLabelPdf(label.labelId, pdfExpiresAt);
     // A live label's number goes in the tracking index, so the carrier's updates find this store (ship-tracking-001).
     if (!label.test) await this.queueTracking(label.labelId, label.tracking, "add");
     return label;
@@ -2039,6 +2092,77 @@ export class StoreShipping extends DurableObject<Env> {
 
   private async wakeForTracking(): Promise<void> {
     const next = this.sql.exec<{ next_at: number | null }>("SELECT MIN(next_at) AS next_at FROM tracking_work").one().next_at;
+    if (next !== null) await this.wakeAt(Math.max(next, Date.now() + 1000));
+  }
+
+  /**
+   * Background work for a bought label Ship has no PDF copy of yet: try the same
+   * original Pitney Bowes link again from the alarm, a bounded number of times
+   * and only inside that link's own 24 hours, whether or not anyone opens Print.
+   * It never buys, looks up or reprints a label; it only downloads that one file.
+   */
+  private async queueLabelPdf(labelId: string, expiresAt: number): Promise<void> {
+    const now = Date.now();
+    if (now >= expiresAt) return;
+    this.sql.exec("INSERT OR IGNORE INTO label_pdf_work (label_id, attempts, next_at, expires_at, created_at) VALUES (?, 0, ?, ?, ?)",
+      labelId, now + PDF_RETRY_MS[0]!, expiresAt, now);
+    await this.wakeForLabelPdfs();
+  }
+
+  /**
+   * When a cancel attempt returns a label from `cancel_pending` back to `bought`,
+   * a due alarm run while it was `cancel_pending` may have cleared `label_pdf_work`.
+   * Re-queue the background download if the PDF is still missing and its link is live.
+   */
+  private async restoreLabelPdfWorkIfMissing(labelId: string): Promise<void> {
+    const label = this.sql.exec<{ pdf_len: number; pdf_url: string | null; status: Label["status"]; created_at: string; pdf_expires_at: number | null }>(
+      "SELECT length(pdf) AS pdf_len, pdf_url, status, created_at, pdf_expires_at FROM labels WHERE label_id = ?", labelId).toArray()[0];
+    if (!label || label.status !== "bought" || label.pdf_len > 0 || !label.pdf_url) return;
+    const expiresAt = pdfExpiryMs(label.created_at, label.pdf_expires_at);
+    if (expiresAt !== null && expiresAt > Date.now()) {
+      await this.queueLabelPdf(labelId, expiresAt);
+    }
+  }
+
+  /** Tries the PDF downloads that are due; what fails waits for the alarm, and nothing is tried after its link expires. */
+  private async syncLabelPdfs(): Promise<void> {
+    const due = this.sql.exec<{ label_id: string; attempts: number; expires_at: number; pdf_url: string | null; status: string | null; created_at: string | null; pdf_expires_at: number | null; pdf_len: number | null }>(
+      `SELECT w.label_id, w.attempts, w.expires_at, l.pdf_url, l.status, l.created_at, l.pdf_expires_at, length(l.pdf) AS pdf_len
+         FROM label_pdf_work w LEFT JOIN labels l ON l.label_id = w.label_id
+        WHERE w.next_at <= ? ORDER BY w.next_at LIMIT ?`, Date.now(), PDFS_PER_ALARM).toArray();
+    for (const snapshot of due) {
+      const done = () => this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", snapshot.label_id);
+      // Re-read the queued row and label state right before this download: while an
+      // earlier label's download waited on the network, this one may have been
+      // cancelled (which deletes its queue row), printed, or expired. A stale
+      // snapshot must never issue the GET.
+      const row = this.sql.exec<{ label_id: string; attempts: number; expires_at: number; pdf_url: string | null; status: string | null; created_at: string | null; pdf_expires_at: number | null; pdf_len: number | null }>(
+        `SELECT w.label_id, w.attempts, w.expires_at, l.pdf_url, l.status, l.created_at, l.pdf_expires_at, length(l.pdf) AS pdf_len
+           FROM label_pdf_work w LEFT JOIN labels l ON l.label_id = w.label_id
+          WHERE w.label_id = ?`, snapshot.label_id).toArray()[0];
+      if (!row) continue;
+      // A cancelled label, one Ship already has the PDF of, or one that is gone needs no download.
+      if (!row.pdf_url || row.status !== "bought" || (row.pdf_len ?? 0) > 0) { done(); continue; }
+      const labelExpiry = pdfExpiryMs(row.created_at, row.pdf_expires_at);
+      const expiresAt = labelExpiry === null ? row.expires_at : Math.min(row.expires_at, labelExpiry);
+      if (Date.now() >= expiresAt) { done(); continue; }
+      try {
+        const pdf = await downloadPdf(row.pdf_url);
+        this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status = 'bought'", pdf, row.label_id);
+        done();
+      } catch (error) {
+        console.error("ship label PDF download failed", JSON.stringify({ attempts: row.attempts, message: error instanceof Error ? error.message : "unknown" }));
+        const current = this.sql.exec<{ status: Label["status"] }>("SELECT status FROM labels WHERE label_id = ?", row.label_id).toArray()[0];
+        const wait = PDF_RETRY_MS[row.attempts + 1];
+        if (!current || current.status !== "bought" || wait === undefined || Date.now() >= expiresAt) done();
+        else this.sql.exec("UPDATE label_pdf_work SET attempts = attempts + 1, next_at = ? WHERE label_id = ?", Date.now() + wait, row.label_id);
+      }
+    }
+    await this.wakeForLabelPdfs();
+  }
+
+  private async wakeForLabelPdfs(): Promise<void> {
+    const next = this.sql.exec<{ next_at: number | null }>("SELECT MIN(next_at) AS next_at FROM label_pdf_work").one().next_at;
     if (next !== null) await this.wakeAt(Math.max(next, Date.now() + 1000));
   }
 
@@ -2111,6 +2235,7 @@ export class StoreShipping extends DurableObject<Env> {
                 this.sql.exec("UPDATE label_events SET held = 0, acked_at = CASE WHEN acked_at = ? THEN NULL ELSE acked_at END WHERE event_id = ? AND held = 1", ACK_HELD, bound.eventId);
               }
               this.releaseTrackUnboundHoldsIfClear(row.order_id, normCarrier, normTracking);
+              await this.restoreLabelPdfWorkIfMissing(labelId);
               throw error;
             }
             refuse("CANCEL_UNCERTAIN", CANCEL_UNCERTAIN, 503);
@@ -2128,6 +2253,7 @@ export class StoreShipping extends DurableObject<Env> {
               this.recoverUnboundRetiredEvents(row.order_id, row.version, normCarrier, normTracking);
             }
             this.releaseTrackUnboundHoldsIfClear(row.order_id, normCarrier, normTracking);
+            await this.restoreLabelPdfWorkIfMissing(labelId);
             throw error;
           }
           // Any unknown/timeout/5xx, 401/403, or ambiguous 4xx refusal keeps cancel_pending
@@ -2139,6 +2265,8 @@ export class StoreShipping extends DurableObject<Env> {
       const now = new Date().toISOString();
       this.sql.exec("UPDATE labels SET status = 'cancelled', cancelled_at = ?, refund = ? WHERE label_id = ? AND status IN ('bought', 'cancel_pending')",
         now, refund, labelId);
+      // A cancelled label's PDF is never downloaded again.
+      this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", labelId);
       // Retire any unacknowledged event for the voided label in O(1) via bound_label_events
       // (using retired = 1 and acked_at = 'retired' sentinel so real Commerce ACKs stay untouched
       // and late ackLabel still records the ISO timestamp). Never scans acknowledged order history.
@@ -2179,20 +2307,24 @@ export class StoreShipping extends DurableObject<Env> {
   }
 
   /**
-   * The label's PDF; "not_ready" when Pitney Bowes's copy could not be downloaded yet.
-   * "cancel_pending" (ship#119) and "cancelled": the label may already be voided or
-   * has been voided, so its PDF is never handed out, even to a print link issued
-   * before the cancel started; the caller tells the merchant to Check cancellation
-   * or that the label is cancelled instead of serving the stored PDF.
+   * The label's PDF; "not_ready" when Pitney Bowes's copy could not be downloaded
+   * yet, and "expired" when Ship holds no copy and the original link's 24 hours
+   * have passed, so no later try can succeed. "cancel_pending" (ship#119) and
+   * "cancelled": the label may already be voided or has been voided, so its PDF
+   * is never handed out, even to a print link issued before the cancel started;
+   * a copy Ship already holds prints at any age for a live bought label.
    */
-  async labelPdf(labelId: string): Promise<ArrayBuffer | Uint8Array | "not_ready" | "cancel_pending" | "cancelled" | null> {
+  async labelPdf(labelId: string): Promise<ArrayBuffer | Uint8Array | "not_ready" | "expired" | "cancel_pending" | "cancelled" | null> {
     await this.admitLabel(labelId);
-    const row = this.sql.exec<{ pdf: ArrayBuffer; pdf_url: string | null; status: Label["status"] }>("SELECT pdf, pdf_url, status FROM labels WHERE label_id = ?", labelId).toArray()[0];
+    const row = this.sql.exec<{ pdf: ArrayBuffer; pdf_url: string | null; status: Label["status"]; created_at: string; pdf_expires_at: number | null }>(
+      "SELECT pdf, pdf_url, status, created_at, pdf_expires_at FROM labels WHERE label_id = ?", labelId).toArray()[0];
     if (!row) return null;
     if (row.status === "cancel_pending") return "cancel_pending";
     if (row.status === "cancelled") return "cancelled";
     if (row.pdf.byteLength > 0) return row.pdf;
-    if (!row.pdf_url) return "not_ready";
+    if (!row.pdf_url || row.status !== "bought") return "not_ready";
+    const expiresAt = pdfExpiryMs(row.created_at, row.pdf_expires_at);
+    if (expiresAt === null || Date.now() >= expiresAt) return "expired";
     try {
       const pdf = await downloadPdf(row.pdf_url);
       // The download await lets a cancel land meanwhile, so re-read the status before storing or serving the bytes, with no await in between.
@@ -2200,14 +2332,23 @@ export class StoreShipping extends DurableObject<Env> {
       if (!current) return null;
       if (current.status === "cancel_pending") return "cancel_pending";
       if (current.status === "cancelled") return "cancelled";
-      this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status NOT IN ('cancel_pending', 'cancelled')", pdf, labelId);
+      if (current.status !== "bought") return "not_ready";
+      this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status = 'bought'", pdf, labelId);
+      this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", labelId);
       return pdf;
     } catch {
-      // A concurrent cancel may have landed while the PDF download failed, so re-read status before reporting not_ready.
+      // A concurrent cancel may have landed while the PDF download failed, so re-read status before reporting not_ready or re-queueing.
       const current = this.sql.exec<{ status: Label["status"] }>("SELECT status FROM labels WHERE label_id = ?", labelId).toArray()[0];
       if (!current) return null;
       if (current.status === "cancel_pending") return "cancel_pending";
       if (current.status === "cancelled") return "cancelled";
+      if (current.status !== "bought") return "not_ready";
+      if (Date.now() >= expiresAt) {
+        this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", labelId);
+        return "expired";
+      }
+      // Opening Print without luck still leaves the background retry running.
+      await this.queueLabelPdf(labelId, expiresAt);
       return "not_ready";
     }
   }
@@ -2278,14 +2419,16 @@ export class StoreShipping extends DurableObject<Env> {
   }
 
   /**
-   * Finishes tracking-index work the index was not there for, then sends the
-   * shipped emails that are due and tries failed ones again later. A failed
-   * email never changes an order.
+   * Finishes tracking-index work the index was not there for, downloads label
+   * PDFs Pitney Bowes could not hand over at purchase while their original
+   * links still live, then sends the shipped emails that are due and tries
+   * failed ones again later. A failed email never changes an order.
    */
   override async alarm(): Promise<void> {
     this.checkIsolation();
     await this.advanceBackfill();
     await this.syncTracking();
+    await this.syncLabelPdfs();
     const sender = this.emailSender();
     if (!sender) return;
     const now = Date.now();
