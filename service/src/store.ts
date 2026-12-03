@@ -2074,6 +2074,21 @@ export class StoreShipping extends DurableObject<Env> {
     await this.wakeForLabelPdfs();
   }
 
+  /**
+   * When a cancel attempt returns a label from `cancel_pending` back to `bought`,
+   * a due alarm run while it was `cancel_pending` may have cleared `label_pdf_work`.
+   * Re-queue the background download if the PDF is still missing and its link is live.
+   */
+  private async restoreLabelPdfWorkIfMissing(labelId: string): Promise<void> {
+    const label = this.sql.exec<{ pdf_len: number; pdf_url: string | null; status: Label["status"]; created_at: string; pdf_expires_at: number | null }>(
+      "SELECT length(pdf) AS pdf_len, pdf_url, status, created_at, pdf_expires_at FROM labels WHERE label_id = ?", labelId).toArray()[0];
+    if (!label || label.status !== "bought" || label.pdf_len > 0 || !label.pdf_url) return;
+    const expiresAt = pdfExpiryMs(label.created_at, label.pdf_expires_at);
+    if (expiresAt !== null && expiresAt > Date.now()) {
+      await this.queueLabelPdf(labelId, expiresAt);
+    }
+  }
+
   /** Tries the PDF downloads that are due; what fails waits for the alarm, and nothing is tried after its link expires. */
   private async syncLabelPdfs(): Promise<void> {
     const due = this.sql.exec<{ label_id: string; attempts: number; expires_at: number; pdf_url: string | null; status: string | null; created_at: string | null; pdf_expires_at: number | null; pdf_len: number | null }>(
@@ -2185,6 +2200,7 @@ export class StoreShipping extends DurableObject<Env> {
                 this.sql.exec("UPDATE label_events SET held = 0, acked_at = CASE WHEN acked_at = ? THEN NULL ELSE acked_at END WHERE event_id = ? AND held = 1", ACK_HELD, bound.eventId);
               }
               this.releaseTrackUnboundHoldsIfClear(row.order_id, normCarrier, normTracking);
+              await this.restoreLabelPdfWorkIfMissing(labelId);
               throw error;
             }
             refuse("CANCEL_UNCERTAIN", CANCEL_UNCERTAIN, 503);
@@ -2202,6 +2218,7 @@ export class StoreShipping extends DurableObject<Env> {
               this.recoverUnboundRetiredEvents(row.order_id, row.version, normCarrier, normTracking);
             }
             this.releaseTrackUnboundHoldsIfClear(row.order_id, normCarrier, normTracking);
+            await this.restoreLabelPdfWorkIfMissing(labelId);
             throw error;
           }
           // Any unknown/timeout/5xx, 401/403, or ambiguous 4xx refusal keeps cancel_pending

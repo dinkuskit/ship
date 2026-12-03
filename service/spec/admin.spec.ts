@@ -23,6 +23,8 @@ let shipmentAnswer: (method: string) => Response | Promise<Response> | undefined
 let pbCalls: { method: string; path: string; body: unknown }[];
 /** A test's answer to Pitney Bowes's cancel (DELETE), or null for the usual INITIATED. */
 let pbCancel: (() => Response | Promise<Response>) | null;
+/** A test's answer to Pitney Bowes's OAuth sign-in (POST /oauth/token), or null for the usual token. */
+let pbOauth: (() => Response | Promise<Response>) | null;
 /** The shipmentId, tracking, and PDF URL returned by POST /v1/shipments (override per test). */
 let pbShipmentId: string;
 let pbTracking: string;
@@ -49,6 +51,7 @@ beforeEach(async () => {
   pbCalls = [];
   shipmentAnswer = () => undefined;
   pbCancel = null;
+  pbOauth = null;
   pbShipmentId = "SANDBOX-SHIPMENT-A";
   pbTracking = "SANDBOX-TRACKING-A";
   pbPdfUrl = LABEL_URL;
@@ -79,7 +82,7 @@ beforeEach(async () => {
       : undefined;
     const path = new URL(url).pathname, method = init?.method ?? "GET";
     pbCalls.push({ method, path, body });
-    if (path === "/oauth/token") return Response.json({ access_token: "synthetic-pb-pass", tokenType: "BearerToken", expiresIn: 36000 });
+    if (path === "/oauth/token") return pbOauth ? pbOauth() : Response.json({ access_token: "synthetic-pb-pass", tokenType: "BearerToken", expiresIn: 36000 });
     if (path === "/shippingservices/v1/shipments") {
       const answer = shipmentAnswer(method);
       if (answer) return answer;
@@ -2032,6 +2035,62 @@ test("cancelling the second due label while the first download is in flight issu
   expect(await pdf.text()).toBe("%PDF-1.4 sandbox label");
   expect(pdfGetsFor(LABEL_URL)).toBe(2);
   expect(pdfGetsFor(LABEL_URL_B)).toBe(1);
+});
+
+test("a cancel that fails auth with not_started after an alarm clears label_pdf_work restores PDF retry work", async () => {
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  expect(pdfGets).toBe(1);
+  expect(await pdfWorkRows()).toBe(1);
+
+  // Advance past the cached Pitney Bowes OAuth token TTL (10h) while staying well inside the 24h PDF link window.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 11 * 3_600_000;
+  const authEntered = barrier();
+  const authRelease = barrier();
+  pbOauth = async () => {
+    authEntered.resolve();
+    await authRelease.promise;
+    return new Response("auth unavailable", { status: 503 });
+  };
+
+  let cancelRun: ReturnType<typeof call> | null = null;
+  try {
+    try {
+      cancelRun = call("POST", `/v1/admin/labels/${labelId}/cancel`);
+      await authEntered.promise;
+      // cancelOnce has persisted cancel_pending before awaiting provider auth; a due alarm sees status !== 'bought' and deletes label_pdf_work.
+      expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "cancel_pending" });
+      await makePdfRetryDue();
+      await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+      expect(await pdfWorkRows()).toBe(0);
+      expect(pdfGets).toBe(1);
+    } finally {
+      authRelease.resolve();
+    }
+
+    const cancelled = await cancelRun!;
+    expect(cancelled.status).toBe(503);
+    expect(cancelled.json.error.code).toBe("PITNEY_BOWES_UNAVAILABLE");
+    // not_started restored status = 'bought' and re-queued label_pdf_work so the PDF is not stranded.
+    expect((await shipStore().orderSummary("order:abc"))!.labels[0]).toMatchObject({ status: "bought" });
+    expect(await pdfWorkRows()).toBe(1);
+    expect(await runInDurableObject(shipStore(), async (_, state) => state.storage.getAlarm())).not.toBeNull();
+
+    // A subsequent alarm downloads and caches the PDF cleanly.
+    pdfFails = false;
+    await makePdfRetryDue();
+    await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+    expect(pdfGets).toBe(2);
+    expect(await pdfWorkRows()).toBe(0);
+
+    const pdf = await printThroughLink(labelId);
+    expect(pdf.status).toBe(200);
+    expect(await pdf.text()).toBe("%PDF-1.4 sandbox label");
+    expect(pdfGets).toBe(2);
+  } finally {
+    Date.now = realNow;
+  }
 });
 
 test("a PDF retry due after the original link expired never calls the carrier and Print says so", async () => {
