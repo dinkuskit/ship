@@ -30,6 +30,19 @@ const b64 = value => Buffer.from(JSON.stringify(value)).toString("base64url");
 const pass = (claims = {}) => `${b64({ alg: "ES256" })}.${b64({ iss: "https://dinkuskit.com/account", aud: "dinkus-ship", sub: "biz", site_id: SITE,
   scope: "ship:admin", iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 300, ...claims })}.${b64("sig")}`;
 
+const kvRevisions = new WeakMap();
+function kvState(kv) {
+  let state = kvRevisions.get(kv);
+  if (!state) { state = { next: 1, revisions: new Map() }; kvRevisions.set(kv, state); }
+  return state;
+}
+function kvRevision(kv, name) {
+  const state = kvState(kv);
+  let revision = state.revisions.get(name);
+  if (!revision) { revision = String(state.next++); state.revisions.set(name, revision); }
+  return revision;
+}
+
 /** A host with the plugin's settings, a fake network, the plugin's KV (a Map, or null for a host without one), and an Editor at the Shipping page. */
 function host({ siteId = SITE, key = KEY, ship = {}, passes = () => Response.json({ access_token: pass(), token_type: "Bearer", expires_in: 300 }), role = 40, requestUrl = "",
   kv = new Map(), dinkus = {}, pluginId = "dinkus-ship", siteUrl = "https://shop.example.test", legacy = null, joinable = false, connection = null } = {}) {
@@ -61,7 +74,18 @@ function host({ siteId = SITE, key = KEY, ship = {}, passes = () => Response.jso
         return { applied: true };
       },
     },
-    ...(kv === null ? {} : { kv: { get: async name => kv.has(name) ? kv.get(name) : null, set: async (name, value) => { kv.set(name, value); }, delete: async name => kv.delete(name) } }),
+    ...(kv === null ? {} : { kv: {
+      get: async name => kv.has(name) ? kv.get(name) : null,
+      getVersioned: async name => kv.has(name) ? { value: kv.get(name), revision: kvRevision(kv, name) } : null,
+      set: async (name, value) => { kv.set(name, value); kvState(kv).revisions.set(name, String(kvState(kv).next++)); },
+      compareAndDelete: async (name, expectedRevision) => {
+        if (!kv.has(name) || kvRevision(kv, name) !== expectedRevision) return { applied: false };
+        kv.delete(name);
+        kvState(kv).revisions.delete(name);
+        return { applied: true };
+      },
+      delete: async name => { kvState(kv).revisions.delete(name); return kv.delete(name); },
+    } }),
     http: { fetch: async (url, init) => {
       const body = init?.body ? JSON.parse(init.body) : undefined;
       const adminPage = init?.headers?.["x-ship-admin-page"], adminUser = init?.headers?.["x-ship-admin-user"];
@@ -551,14 +575,17 @@ test("opening an order shows the form with the items plus box weight, then price
   const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: " 30.0 oz", kind: "sandbox" } });
   assert.deepEqual(sent[0], { version: 1, boxId: "box_small", weightOz: 30, by: "staff@example.test" });
   const buy = priced.blocks.find(block => block.type === "form");
-  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc");
-  assert.equal(buy.fields[1].initial_value, "30");
+  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc:review-sandbox:GA,PM:box_small:30");
+  assert.deepEqual(buy.fields.map(field => field.action_id), ["service"]);
+  assert.match(text(priced), /30 oz packed/);
+  assert.match(text(priced), /Pitney Bowes sandbox \(no charge\)/);
   const service = buy.fields.find(field => field.action_id === "service");
-  assert.deepEqual(service.options.map(option => option.label), ["USPS Ground Advantage · $5.10", "USPS Priority Mail · $9.35", "USPS Priority Mail Express · not available for this package"]);
-  assert.equal(service.type, "radio", "every service and its price stay in view, as Shopify and WooCommerce Shipping list rates");
+  assert.deepEqual(service.options.map(option => option.label), ["USPS Ground Advantage · $5.10", "USPS Priority Mail · $9.35"]);
+  assert.equal(service.initial_value, "GA");
+  assert.equal(service.type, "radio", "every quoted service and its price stay in view, as Shopify and WooCommerce Shipping list rates");
 
-  const bought = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, service: "PM", kind: "sandbox" } });
-  assert.deepEqual(sent[1], { version: 1, boxId: "box_small", weightOz: 30, service: "PM", by: "staff@example.test" });
+  const bought = await h.page({ type: "form_submit", action_id: buy.submit.action_id, values: { service: "PM" } });
+  assert.deepEqual(sent[1], { version: 1, boxId: "box_small", weightOz: 30, service: "PM", by: "staff@example.test", intent: "buy", kind: "sandbox" });
   assert.equal(bought.toast.message, "Label bought, $9.35 sandbox. Tracking SANDBOX-TRACKING-A.");
   // The page after buying is read from Ship again; the stand-in still has no label, so the form shows again.
   assert.ok(bought.blocks.some(block => block.type === "form"));
@@ -588,6 +615,227 @@ test("a labelled order shows the label with a five-minute print link and a guard
   const cancelled = await h.page({ type: "block_action", action_id: "cancel:order%3Aabc", value: "label_1" });
   assert.equal(h.calls.filter(call => call.url.endsWith("/cancel")).length, 1);
   assert.equal(cancelled.toast.message, "Label cancelled.");
+});
+
+test("a label whose cancellation Ship could not confirm shows Cancellation unconfirmed with Check cancellation, no print and no buy form", async () => {
+  const pending = label({ status: "cancel_pending" });
+  const cancelledLabel = label({ status: "cancelled", cancelledAt: "2026-10-19T22:30:00.000Z", refund: "INITIATED" });
+  let cancelAttempts = 0;
+  let resolved = false;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => Response.json({
+      order: resolved ? order({ label: null, labels: [cancelledLabel] }) : order({ label: pending, labels: [pending] }),
+      settings,
+    }),
+    "GET /v1/admin/orders": { orders: [row({ labelStatus: "cancel_pending" })], settings, open: null },
+    "POST /v1/admin/labels/label_1/print-link": () => Response.json(
+      { error: { code: "CANCEL_UNCERTAIN", message: "This label's cancellation is unconfirmed, so Ship cannot print it yet. Press Check cancellation on the order to ask Pitney Bowes again." } },
+      { status: 503 },
+    ),
+    "POST /v1/admin/labels/label_1/cancel": () => {
+      if (cancelAttempts++ === 0) {
+        return Response.json({ error: { code: "CANCEL_UNCERTAIN", message: "Ship asked Pitney Bowes to cancel this label but did not get a confirmed answer." } }, { status: 503 });
+      }
+      resolved = true;
+      return Response.json({ labelId: "label_1", refund: "INITIATED" });
+    },
+  } });
+  const listed = text(await h.page(load));
+  assert.match(listed, /🔴 Cancellation unconfirmed/);
+  const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  const actions = page.blocks.flatMap(block => block.type === "actions" ? block.elements : block.type === "section" && block.accessory ? [block.accessory] : []);
+  assert.match(text(page), /Cancellation unconfirmed/);
+  assert.match(text(page), /held back from Commerce/);
+  assert.match(text(page), /"tracking":"SANDBOX-TRACKING-A \(test, not trackable\)","status":"🔴 Cancellation unconfirmed"/);
+  assert.ok(!actions.some(element => element.label === "Print label"), "a possibly voided label is not printed");
+  assert.ok(!actions.some(element => element.label === "Cancel label"));
+  assert.equal(h.calls.filter(call => call.url.endsWith("/print-link")).length, 0, "opening a cancel_pending order does not request a print link");
+  const check = actions.find(element => element.label === "Check cancellation");
+  assert.equal(check.action_id, "cancel:order%3Aabc");
+  assert.equal(check.value, "label_1");
+  assert.ok(!page.blocks.some(block => block.type === "form"), "no replacement label while the cancel is unresolved");
+
+  // If Check cancellation is still unconfirmed (503), the merchant stays on the order page and can still trigger Check cancellation.
+  const stillPending = await h.page({ type: "block_action", action_id: "cancel:order%3Aabc", value: "label_1" });
+  const stillActions = stillPending.blocks.flatMap(block => block.type === "actions" ? block.elements : block.type === "section" && block.accessory ? [block.accessory] : []);
+  assert.match(text(stillPending), /did not get a confirmed answer/);
+  assert.ok(stillActions.some(element => element.label === "Check cancellation"));
+  assert.ok(!stillActions.some(element => element.label === "Print label"));
+
+  // Checking again confirms cancellation and renders the resolved order page (no Check cancellation, replacement buy form back).
+  const retried = await h.page({ type: "block_action", action_id: "cancel:order%3Aabc", value: "label_1" });
+  assert.equal(h.calls.filter(call => call.url.endsWith("/cancel")).length, 2);
+  assert.equal(retried.toast.message, "Label cancelled.");
+  assert.doesNotMatch(text(retried), /Cancellation unconfirmed|Check cancellation/);
+  assert.ok(retried.blocks.some(block => block.type === "form"), "resolved cancel allows buying a new label");
+});
+
+test("a manually completed order with order.label = null still shows Check cancellation when order.labels has a cancel_pending label", async () => {
+  const pending = label({ status: "cancel_pending" });
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => Response.json({
+      order: order({ status: "completed", label: null, labels: [pending] }),
+      settings,
+    }),
+    "POST /v1/admin/labels/label_1/cancel": () => Response.json({ labelId: "label_1", refund: "INITIATED" }),
+  } });
+  const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  const actions = page.blocks.flatMap(block => block.type === "actions" ? block.elements : []);
+  assert.match(text(page), /Cancellation unconfirmed/);
+  const check = actions.find(element => element.label === "Check cancellation");
+  assert.ok(check, "completed order with unpolled cancel_pending label retains Check cancellation");
+  assert.equal(check.action_id, "cancel:order%3Aabc");
+  assert.equal(check.value, "label_1");
+
+  // Cap extra pending-label control blocks at 50 (matching the table display cap) so large legacy orders stay under EmDash's 2,000-part limit.
+  const manyPending = Array.from({ length: 60 }, (_, i) => label({ labelId: `label_p_${i}`, status: "cancel_pending" }));
+  const hMany = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => Response.json({
+      order: order({ status: "completed", label: null, labels: manyPending }),
+      settings,
+    }),
+  } });
+  const manyPage = await hMany.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  const manyChecks = manyPage.blocks.flatMap(block => block.type === "actions" ? block.elements : []).filter(el => el.label === "Check cancellation");
+  assert.equal(manyChecks.length, 50);
+  assert.ok(manyPage.blocks.length < 300);
+  assert.match(text(manyPage), /Plus 10 more unconfirmed cancellations/);
+
+  // R22-5: When order.label itself is cancel_pending plus 55 additional cancel_pending labels (56 total),
+  // total Check cancellation controls MUST still cap strictly at 50 (1 primary + 49 extra, never 51)!
+  const manyWithPrimary = Array.from({ length: 56 }, (_, i) => label({ labelId: `label_pp_${i}`, status: "cancel_pending" }));
+  const hPrimary = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => Response.json({
+      order: order({ status: "processing", label: manyWithPrimary[0], labels: manyWithPrimary }),
+      settings,
+    }),
+  } });
+  const primaryPage = await hPrimary.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  const primaryChecks = primaryPage.blocks.flatMap(block => block.type === "actions" ? block.elements : []).filter(el => el.label === "Check cancellation");
+  assert.equal(primaryChecks.length, 50);
+  assert.match(text(primaryPage), /Plus 6 more unconfirmed cancellations/);
+});
+
+test("when print-link rejects with HTTP 503 CANCEL_UNCERTAIN during order open, the page refreshes to Cancellation unconfirmed with Check cancellation", async () => {
+  const bought = label({ status: "bought" });
+  const pending = label({ status: "cancel_pending" });
+  const cancelledLabel = label({ status: "cancelled", cancelledAt: "2026-10-19T22:30:00.000Z", refund: "INITIATED" });
+  let orderReads = 0;
+  let resolved = false;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => Response.json({
+      order: resolved
+        ? order({ label: null, labels: [cancelledLabel] })
+        : orderReads++ === 0 ? order({ label: bought, labels: [bought] }) : order({ label: pending, labels: [pending] }),
+      settings,
+    }),
+    "POST /v1/admin/labels/label_1/print-link": () => Response.json(
+      { error: { code: "CANCEL_UNCERTAIN", message: "This label's cancellation is unconfirmed, so Ship cannot print it yet. Press Check cancellation on the order to ask Pitney Bowes again." } },
+      { status: 503 },
+    ),
+    "POST /v1/admin/labels/label_1/cancel": () => {
+      resolved = true;
+      return Response.json({ labelId: "label_1", refund: "INITIATED" });
+    },
+  } });
+
+  const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  assert.equal(h.calls.filter(call => call.url.endsWith("/print-link")).length, 1, "exercises the real HTTP 503 print-link refusal");
+  assert.equal(orderReads, 2, "re-reads the order after HTTP 503 CANCEL_UNCERTAIN from print-link");
+  const actions = page.blocks.flatMap(block => block.type === "actions" ? block.elements : block.type === "section" && block.accessory ? [block.accessory] : []);
+  assert.match(text(page), /Cancellation unconfirmed/);
+  assert.ok(!actions.some(element => element.label === "Print label"));
+  const check = actions.find(element => element.label === "Check cancellation");
+  assert.equal(check.action_id, "cancel:order%3Aabc");
+  assert.equal(check.value, "label_1");
+
+  const retried = await h.page({ type: "block_action", action_id: "cancel:order%3Aabc", value: "label_1" });
+  assert.equal(retried.toast.message, "Label cancelled.");
+  assert.doesNotMatch(text(retried), /Cancellation unconfirmed|Check cancellation/);
+  assert.ok(retried.blocks.some(block => block.type === "form"));
+});
+
+test("when print-link rejects with HTTP 503 CANCEL_UNCERTAIN and the follow-up order refresh fails, the page still renders Do not mail and Check cancellation", async () => {
+  const bought = label({ status: "bought" });
+  let orderReads = 0;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => orderReads++ === 0
+      ? Response.json({ order: order({ label: bought, labels: [bought] }), settings })
+      : Response.json({ error: { code: "INTERNAL", message: "transient" } }, { status: 500 }),
+    "POST /v1/admin/labels/label_1/print-link": () => Response.json(
+      { error: { code: "CANCEL_UNCERTAIN", message: "This label's cancellation is unconfirmed, so Ship cannot print it yet. Press Check cancellation on the order to ask Pitney Bowes again." } },
+      { status: 503 },
+    ),
+  } });
+
+  const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  assert.equal(orderReads, 2);
+  const actions = page.blocks.flatMap(block => block.type === "actions" ? block.elements : block.type === "section" && block.accessory ? [block.accessory] : []);
+  assert.match(text(page), /Cancellation unconfirmed/);
+  assert.match(text(page), /Do not mail with this label/);
+  assert.ok(!actions.some(element => element.label === "Print label"));
+  assert.ok(!actions.some(element => element.label === "Cancel label"));
+  const check = actions.find(element => element.label === "Check cancellation");
+  assert.equal(check.action_id, "cancel:order%3Aabc");
+  assert.equal(check.value, "label_1");
+});
+
+test("when print-link rejects with HTTP 409 LABEL_CANCELLED and the follow-up order refresh fails, the page asks to reload instead of fabricating label: null", async () => {
+  const olderBought = label({ labelId: "label_0", version: 1, status: "bought" });
+  const newerBought = label({ labelId: "label_1", version: 2, status: "bought" });
+  let orderReads = 0;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => orderReads++ === 0
+      ? Response.json({ order: order({ version: 2, label: newerBought, labels: [olderBought, newerBought] }), settings })
+      : Response.json({ error: { code: "INTERNAL", message: "transient" } }, { status: 500 }),
+    "POST /v1/admin/labels/label_1/print-link": () => Response.json(
+      { error: { code: "LABEL_CANCELLED", message: "This label was cancelled and cannot be printed." } },
+      { status: 409 },
+    ),
+  } });
+
+  const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  assert.equal(orderReads, 2);
+  assert.match(text(page), /Order changed while opening/);
+  assert.ok(!page.blocks.some(block => block.type === "form"), "must not offer a replacement buy form on a failed reload");
+});
+
+test("when print-link rejects with HTTP 503 CANCEL_UNCERTAIN but the refreshed order resolved back to bought, openOrder mints one print link so Print label appears immediately", async () => {
+  const bought = label({ status: "bought" });
+  let printAttempts = 0;
+  let orderReads = 0;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => {
+      orderReads += 1;
+      return Response.json({ order: order({ label: bought, labels: [bought] }), settings });
+    },
+    "POST /v1/admin/labels/label_1/print-link": () => printAttempts++ === 0
+      ? Response.json({ error: { code: "CANCEL_UNCERTAIN", message: "Cancellation unconfirmed." } }, { status: 503 })
+      : Response.json({ url: "https://ship.dinkuskit.com/print/recovered.sig", expiresAt: "2026-10-19T22:05:00.000Z" }),
+  } });
+
+  const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  assert.equal(orderReads, 2);
+  assert.equal(printAttempts, 2, "retries print-link once when the refreshed order resolved back to bought");
+  const actions = page.blocks.flatMap(block => block.type === "actions" ? block.elements : block.type === "section" && block.accessory ? [block.accessory] : []);
+  const print = actions.find(element => element.label === "Print label");
+  assert.deepEqual(print?.target, { kind: "external", url: "https://ship.dinkuskit.com/print/recovered.sig" });
+});
+
+test("when the second print-link attempt rejects with HTTP 409 LABEL_CANCELLED, openOrder asks to reload instead of rendering Label bought", async () => {
+  const bought = label({ status: "bought" });
+  let printAttempts = 0;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order({ label: bought, labels: [bought] }), settings },
+    "POST /v1/admin/labels/label_1/print-link": () => printAttempts++ === 0
+      ? Response.json({ error: { code: "CANCEL_UNCERTAIN", message: "Cancellation unconfirmed." } }, { status: 503 })
+      : Response.json({ error: { code: "LABEL_CANCELLED", message: "This label was cancelled and cannot be printed." } }, { status: 409 }),
+  } });
+
+  const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
+  assert.equal(printAttempts, 2);
+  assert.match(text(page), /Order changed while opening/);
+  assert.doesNotMatch(text(page), /Label bought/);
 });
 
 test("cancelling a live label promises the USPS refund; a cancelled sandbox label never mentions one", async () => {
@@ -625,27 +873,55 @@ test("the live label's tracking number links to USPS, and every label's number s
   assert.match(text(page), /\$9\.35 from your Pitney Bowes postage account/);
 });
 
+const retryTransactionId = `shp${"a".repeat(22)}`;
+
 test("after \"tick Buy a new label\" the form stays on the buy step and the next buy carries the confirmation", async () => {
   const sent = [];
   let answers = 0;
   const h = host({ ship: {
     "GET /v1/admin/orders/order%3Aabc": { order: order({ test: false }), settings },
-    "POST /v1/admin/orders/order%3Aabc/labels": body => { sent.push(body); return answers++ === 0
-      ? Response.json({ error: { code: "CHECK_PITNEY_BOWES", message: "Pitney Bowes did not answer the last time." } }, { status: 409 })
+    "POST /v1/admin/orders/order%3Aabc/labels": body => { sent.push(body); return answers++ < 2
+      ? Response.json({ error: { code: "CHECK_PITNEY_BOWES", message: "Pitney Bowes did not answer the last time.", retryTransactionId } }, { status: 409 })
       : Response.json({ label: label({ test: false, service: body.service, tracking: "9400100000000000000003" }) }, { status: 201 }); },
     "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
   } });
-  const refused = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc", values: { boxId: "box_small", weightOz: 31, service: "PM" } });
+  const refused = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc:fresh:GA,PM:box_small:31", values: { boxId: "box_small", weightOz: 31, service: "PM" } });
   const form = refused.blocks.find(block => block.type === "form");
-  assert.equal(form.submit.action_id, "buy:1:order%3Aabc");
+  assert.equal(form.submit.action_id, `buy:1:order%3Aabc:${retryTransactionId}:GA,PM:box_small:31`);
   assert.equal(form.submit.label, "Buy label");
   assert.equal(form.fields.find(field => field.action_id === "service").initial_value, "PM");
   const toggle = form.fields.find(field => field.action_id === "buyAgain");
   assert.equal(toggle.initial_value, false);
-  const bought = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc", values: { boxId: "box_small", weightOz: 31, service: "PM", buyAgain: true } });
-  assert.deepEqual(sent[1], { version: 1, boxId: "box_small", weightOz: 31, service: "PM", buyAgain: true, by: "staff@example.test" });
+  const submit = buyAgain => h.page({ type: "form_submit", action_id: form.submit.action_id, values: { boxId: "box_small", weightOz: 31, service: "PM", buyAgain } });
+  await submit(false);
+  assert.equal(sent[1].retryTransactionId, retryTransactionId);
+  assert.equal(sent[1].buyAgain, undefined);
+  const bought = await submit(true);
+  assert.deepEqual(sent[2], { version: 1, boxId: "box_small", weightOz: 31, service: "PM", buyAgain: retryTransactionId, by: "staff@example.test" });
   assert.equal(h.calls.filter(call => call.url.endsWith("/prices")).length, 0);
   assert.match(bought.toast.message, /Label bought, \$9\.35\. Tracking 9400100000000000000003/);
+});
+
+test("a replacement that recovers an earlier revision does not claim a new purchase", async () => {
+  const older = label({ version: 1 });
+  let recovered = false;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": () => Response.json({ order: order({ version: 2, labels: recovered ? [older] : [] }), settings }),
+    "POST /v1/admin/orders/order%3Aabc/labels": body => {
+      if (body.buyAgain === retryTransactionId) {
+        recovered = true;
+        return Response.json({ label: older }, { status: 201 });
+      }
+      return Response.json({ error: { code: "CHECK_PITNEY_BOWES", message: "Check the prior label.", retryTransactionId } }, { status: 409 });
+    },
+  } });
+  const draft = { boxId: "box_small", weightOz: 31, service: "PM", kind: "sandbox" };
+  const checked = await h.page({ type: "form_submit", action_id: "buy:2:order%3Aabc:fresh:GA,PM:box_small:31", values: draft });
+  const form = checked.blocks.find(block => block.type === "form");
+  const result = await h.page({ type: "form_submit", action_id: form.submit.action_id, values: { ...draft, buyAgain: true } });
+  assert.match(result.toast?.message, /Label found for an earlier order revision.*label history/);
+  assert.doesNotMatch(result.toast?.message, /Label bought/);
+  assert.match(text(result), /SANDBOX-TRACKING-A/);
 });
 
 test("an invalid replacement label weight returns to prices without carrying purchase approval", async () => {
@@ -655,18 +931,19 @@ test("an invalid replacement label weight returns to prices without carrying pur
       "GET /v1/admin/orders/order%3Aabc": { order: order({ test: isTest }), settings },
       "POST /v1/admin/orders/order%3Aabc/labels": body => {
         sent.push({ route: "labels", body });
-        return Response.json({ error: { code: "CHECK_PITNEY_BOWES", message: "Pitney Bowes has no record of the last label." } }, { status: 409 });
+        return Response.json({ error: { code: "CHECK_PITNEY_BOWES", message: "Pitney Bowes has no record of the last label.", retryTransactionId } }, { status: 409 });
       },
       "POST /v1/admin/orders/order%3Aabc/prices": body => {
         sent.push({ route: "prices", body });
         return Response.json({ prices: { GA: 420, PM: 950, EM: null } });
       },
     } });
-    const replacement = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc", values: {
+    const replacement = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc:fresh:GA,PM:box_small:31", values: {
       boxId: "box_small", weightOz: 31, service: "PM",
     } });
-    assert.equal(replacement.blocks.find(block => block.type === "form").fields.find(field => field.action_id === "buyAgain").initial_value, false);
-    const refused = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc", values: {
+    const form = replacement.blocks.find(block => block.type === "form");
+    assert.equal(form.fields.find(field => field.action_id === "buyAgain").initial_value, false);
+    const refused = await h.page({ type: "form_submit", action_id: form.submit.action_id, values: {
       boxId: "box_small", weightOz: "31x", service: "PM", buyAgain: true,
     } });
     const retry = refused.blocks.find(block => block.type === "form");
@@ -735,13 +1012,13 @@ test("a practice label skips the prices step, since Pitney Bowes is not asked", 
   const chosen = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, kind: "practice" } });
   assert.equal(h.calls.filter(call => call.url.endsWith("/prices")).length, 0);
   const form = chosen.blocks.find(block => block.type === "form");
-  assert.equal(form.submit.action_id, "buy:1:order%3Aabc");
+  assert.equal(form.submit.action_id, "buy:1:order%3Aabc:fresh");
   assert.equal(form.submit.label, "Make practice label");
   assert.equal(form.fields.find(field => field.action_id === "kind").initial_value, "practice");
   assert.deepEqual(form.fields.find(field => field.action_id === "service").options.map(option => option.label), ["USPS Ground Advantage", "USPS Priority Mail", "USPS Priority Mail Express"]);
   assert.match(text(chosen), /no prices to see/);
-  const made = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, service: "GA", kind: "practice" } });
-  assert.deepEqual(sent[0], { version: 1, boxId: "box_small", weightOz: 30, service: "GA", kind: "practice", by: "staff@example.test" });
+  const made = await h.page({ type: "form_submit", action_id: form.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: "GA", kind: "practice" } });
+  assert.deepEqual(sent[0], { version: 1, boxId: "box_small", weightOz: 30, service: "GA", kind: "practice", by: "staff@example.test", intent: "buy" });
   assert.equal(made.toast.message, "Practice label made.");
 });
 
@@ -758,13 +1035,59 @@ test("a Completed order keeps its label's Print and Cancel, and gets no form", a
   assert.doesNotMatch(text(page), /Ship makes no label for it/);
 });
 
-test("Ship's refusals keep the order page, with the reason and what was typed", async () => {
+test("an unbound or out-of-date replacement form never carries purchase approval forward", async () => {
+  for (const [version, id] of [[1, undefined], [2, retryTransactionId]]) {
+    const purchases = [];
+    const h = host({ ship: {
+      "GET /v1/admin/orders/order%3Aabc": { order: order({ version, test: false }), settings },
+      "POST /v1/admin/orders/order%3Aabc/labels": body => {
+        purchases.push(body);
+        return Response.json({ error: { code: "CHECK_PITNEY_BOWES", message: "Pitney Bowes did not answer.", retryTransactionId: id } }, { status: 409 });
+      },
+    } });
+    const values = { boxId: "box_small", weightOz: 31, service: "PM" };
+    const press = extra => h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc:GA,PM:box_small:31", values: { ...values, ...extra } });
+    const refreshed = await press({});
+    assert.equal(refreshed.blocks.find(block => block.type === "form").fields.some(field => field.action_id === "buyAgain"), false);
+    assert.match(text(refreshed), version === 2 ? /The order changed in Commerce/ : /Open in Ship to check the last label/);
+    assert.doesNotMatch(text(refreshed), /Pitney Bowes did not answer/);
+    for (const buyAgain of [true, false]) {
+      assert.match(text(await press({ buyAgain })), /confirmation no longer applies/);
+    }
+    assert.equal(purchases.length, 1);
+    assert.equal(Object.hasOwn(purchases[0], "intent"), false, "old unchecked actions cannot authorize a first carrier POST");
+  }
+});
+
+test("a TEST replacement form does not offer practice or discard its binding when practice is submitted", async () => {
+  const sent = [];
   const h = host({ ship: {
     "GET /v1/admin/orders/order%3Aabc": { order: order(), settings },
-    "POST /v1/admin/orders/order%3Aabc/labels": () => Response.json({ error: { code: "CHECK_PITNEY_BOWES", message: "Pitney Bowes did not answer the last time." } }, { status: 409 }),
+    "POST /v1/admin/orders/order%3Aabc/labels": body => {
+      sent.push(body);
+      return Response.json({ error: body.kind === "practice"
+        ? { code: "LABEL_ATTEMPT_CHANGED", message: "This confirmation does not apply to a practice label." }
+        : { code: "CHECK_PITNEY_BOWES", message: "Pitney Bowes did not answer.", retryTransactionId } }, { status: 409 });
+    },
+  } });
+  const values = { boxId: "box_small", weightOz: 31, service: "GA" };
+  const prompt = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc:fresh:GA,PM:box_small:31", values });
+  const form = prompt.blocks.find(block => block.type === "form");
+  assert.ok(form.fields.some(field => field.action_id === "buyAgain"));
+  assert.ok(!form.fields.some(field => field.action_id === "kind"));
+  const refused = await h.page({ type: "form_submit", action_id: form.submit.action_id, values: { ...values, kind: "practice" } });
+  assert.match(text(refused), /confirmation does not apply to a practice label/);
+  assert.equal(sent[1].retryTransactionId, retryTransactionId);
+  assert.equal(sent[1].intent, undefined);
+});
+
+test("Ship's refusals keep the order page, with the reason and what was typed", async () => {
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order({ test: false }), settings },
+    "POST /v1/admin/orders/order%3Aabc/labels": () => Response.json({ error: { code: "CHECK_PITNEY_BOWES", message: "Pitney Bowes did not answer the last time.", retryTransactionId } }, { status: 409 }),
     "POST /v1/admin/orders/order%3Aabc/prices": () => Response.json({ error: { code: "ORDER_CHANGED", message: "The order changed in Commerce since this page opened." } }, { status: 409 }),
   } });
-  const refused = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc", values: { boxId: "box_small", weightOz: 31, service: "GA" } });
+  const refused = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc:fresh:GA,PM:box_small:31", values: { boxId: "box_small", weightOz: 31, service: "GA" } });
   assert.match(text(refused), /Pitney Bowes did not answer the last time/);
   const form = refused.blocks.find(block => block.type === "form");
   assert.ok(form.fields.some(field => field.action_id === "buyAgain"));
@@ -1086,7 +1409,11 @@ test("the label history return survives cancellation and a replacement label quo
   const quoted = await h.page({ type: "form_submit", action_id: retry.submit.action_id, values: { boxId: "box_small", weightOz: 28 } });
   assert.match(text(quoted), /USPS Ground Advantage · \$5\.10/);
   assert.deepEqual(returnAction(quoted), returnAction(details));
-  const back = await use(returnAction(quoted));
+  const edit = quoted.blocks.flatMap(block => block.type === "actions" ? block.elements : []).find(element => element.label === "Edit package");
+  const edited = await use(edit);
+  assert.deepEqual(returnAction(edited), returnAction(details));
+  assert.equal(edited.blocks.find(block => block.type === "form").submit.action_id, form.submit.action_id);
+  const back = await use(returnAction(edited));
   assert.match(back.blocks.find(block => block.type === "table").rows[0].status, /Cancelled/);
   assert.equal(new URL(h.calls.at(-1).url).searchParams.get("before"), cursor);
 });
@@ -1096,4 +1423,444 @@ test("until ship.dinkuskit.com lists labels, Label history points to Ship's own 
   const page = text(await h.page({ type: "block_action", action_id: "history" }));
   assert.match(page, /Label history is on Ship's page for now/);
   assert.match(page, /https:\/\/ship.dinkuskit.com\/stores\/site_demo\/orders/);
+});
+
+test("a pass older than the reuse window is refreshed before this page's next call", async () => {
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    // The list is forwarded to one order, so this page load makes two calls on one host instance.
+    const h = host({ ship: {
+      "GET /v1/admin/orders": () => {
+        now += 61_000;  // a minute passes while this page load finishes its first call
+        return Response.json({ orders: [row()], settings, open: "order:abc" });
+      },
+      "GET /v1/admin/orders/order%3Aabc": { order: order(), settings },
+    } });
+    await h.page(load);
+    const firstToken = h.calls.find(call => call.url.endsWith("/v1/admin/orders")).authorization;
+    const orderCall = h.calls.find(call => call.url.endsWith("/v1/admin/orders/order%3Aabc"));
+    assert.ok(orderCall);
+    assert.notEqual(orderCall.authorization, firstToken, "the next call never starts on the minute-old pass");
+    assert.equal(trades(h), 2, "the minute-old pass is traded again");
+    assert.equal(h.kv.get(PASS_KEY).token, orderCall.authorization.slice("Bearer ".length), "the refreshed pass is the one kept and used");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("a failed pass trade does not stick to the page's later calls", async () => {
+  let passTries = 0;
+  const h = host({
+    passes: () => {
+      passTries += 1;
+      if (passTries === 1) throw new Error("offline");
+      return Response.json({ access_token: pass(), token_type: "Bearer", expires_in: 300 });
+    },
+    ship: {
+      "POST /v1/admin/labels/label_1/cancel": { labelId: "label_1", refund: "INITIATED" },
+      "GET /v1/admin/orders/order%3Aabc": { order: order({ label: label(), labels: [label()] }), settings },
+      "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+    },
+  });
+  // The cancel's trade fails; the page still shows the order, reading it on a retried trade.
+  const cancelled = text(await h.page({ type: "block_action", action_id: "cancel:order%3Aabc", value: "label_1" }));
+  assert.match(cancelled, /#1001/, "the order page is read on a fresh trade, not blocked by the rejected one");
+  assert.equal(passTries, 2);
+});
+
+test("a 401 body Ship cannot read still drops the kept pass and retries on a fresh one", async () => {
+  const stale = pass();
+  let fresh = 0;
+  const h = host({
+    kv: new Map([[PASS_KEY, keptPass(stale)]]),
+    // Each trade signs a different pass, so the retry's fresh pass never equals the kept one.
+    passes: () => Response.json({ access_token: pass({ sub: `fresh-${++fresh}` }), token_type: "Bearer", expires_in: 300 }),
+    ship: { "GET /v1/admin/orders": () => h.calls.at(-1).authorization === `Bearer ${stale}`
+      ? new Response("not json", { status: 401 })
+      : Response.json({ orders: [row()], settings }) },
+  });
+  assert.match(text(await h.page(load)), /#1001/);
+  assert.equal(trades(h), 1, "the unreadable 401 still triggered one fresh trade");
+  assert.equal(h.calls.filter(call => call.url.endsWith("/v1/admin/orders")).length, 2, "one refused call, one retry");
+});
+
+test("a delayed 401 never drops a newer pass the cache already holds", async () => {
+  const kv = new Map();
+  const stale = pass({ sub: "old" });
+  kv.set(PASS_KEY, keptPass(stale));
+  const deletes = [];
+  // The first request's refusal arrives only after the second has already refreshed the pass.
+  let release;
+  const gate = new Promise(resolve => release = resolve);
+  let gated = false;
+  const delayed401 = () => Response.json({ error: { code: "UNAUTHORIZED", message: "Pass refused" } }, { status: 401 });
+  const hostA = host({ kv, ship: { "GET /v1/admin/orders": async () => {
+    if (hostA.calls.at(-1).authorization === `Bearer ${stale}`) { gated = true; await gate; return delayed401(); }
+    return Response.json({ orders: [row()], settings });
+  } } });
+  const first = hostA.page(load);
+  while (!gated) await new Promise(resolve => setImmediate(resolve));
+  hostA.ctx.kv.delete = async name => { deletes.push(kv.get(name)?.token); return kv.delete(name); };
+  const hostB = host({ kv, ship: { "GET /v1/admin/orders": () => hostB.calls.at(-1).authorization === `Bearer ${stale}` ? delayed401() : Response.json({ orders: [row()], settings }) } });
+  hostB.ctx.kv.delete = async name => { deletes.push(kv.get(name)?.token); return kv.delete(name); };
+  assert.match(text(await hostB.page(load)), /#1001/);
+  const refreshed = kv.get(PASS_KEY).token;
+  assert.notEqual(refreshed, stale, "the second request refreshes the pass");
+  release();
+  assert.match(text(await first), /#1001/);
+  assert.ok(!deletes.includes(refreshed), "the delayed refusal never deleted the refreshed pass");
+  assert.equal(hostB.calls.filter(call => call.url.endsWith("/v1/admin/orders")).length, 2, "one refused call, one retry");
+});
+
+test("two page loads at once share one pass trade while the cache is empty", async () => {
+  const kv = new Map();
+  let passTries = 0;
+  const parked = [];
+  const passes = () => {
+    passTries += 1;
+    return new Promise(resolve => parked.push(() => resolve(Response.json({ access_token: pass(), token_type: "Bearer", expires_in: 300 }))));
+  };
+  const shipAnswer = { "GET /v1/admin/orders": { orders: [row()], settings } };
+  const first = host({ kv, passes, ship: shipAnswer });
+  const second = host({ kv, passes, ship: shipAnswer });
+  const loads = Promise.all([first.page(load), second.page(load)]);
+  while (parked.length === 0) await new Promise(resolve => setImmediate(resolve));
+  for (const open of parked.splice(0)) open();
+  const [one, two] = await loads;
+  assert.match(text(one), /#1001/);
+  assert.match(text(two), /#1001/);
+  assert.equal(passTries, 1, "concurrent cache misses trade the key once");
+});
+
+test("a failed deadline refresh does not stick: the very next call trades again and succeeds", async () => {
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    let passTries = 0;
+    const h = host({
+      passes: () => {
+        passTries += 1;
+        // Trade 1 (the cancel) succeeds, trade 2 (the deadline refresh) fails, trade 3 recovers.
+        if (passTries === 2) throw new Error("offline");
+        return Response.json({ access_token: pass({ sub: `trade-${passTries}` }), token_type: "Bearer", expires_in: 300 });
+      },
+      ship: {
+        "POST /v1/admin/labels/label_1/cancel": () => {
+          now += 61_000;  // the kept pass crosses the reuse deadline during the first call
+          return Response.json({ labelId: "label_1", refund: "INITIATED" });
+        },
+        "GET /v1/admin/orders/order%3Aabc": { order: order({ label: label(), labels: [label()] }), settings },
+        "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+      },
+    });
+    // The cancel succeeds, reading the order back hits the failed deadline refresh, and the
+    // refusal path's immediate retry (the very next call on this page) must trade cleanly.
+    const cancelled = text(await h.page({ type: "block_action", action_id: "cancel:order%3Aabc", value: "label_1" }));
+    assert.match(cancelled, /#1001/, "the order page is read on a fresh trade, not blocked by the rejected deadline refresh");
+    assert.equal(passTries, 3, "cancel trade, failed deadline refresh, then a clean retry trade");
+    const orderCall = h.calls.findLast(call => call.url.endsWith("/v1/admin/orders/order%3Aabc"));
+    assert.ok(orderCall);
+    assert.equal(h.kv.get(PASS_KEY).token, orderCall.authorization.slice("Bearer ".length), "the recovered pass is the one kept and used");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("delayed 401 compareAndDelete never wipes a freshly rotated pass even after a slow getVersioned snapshot", async () => {
+  const stale = pass({ sub: "old" });
+  const kv = new Map([[PASS_KEY, keptPass(stale)]]);
+  let fresh = 0;
+  const nextPass = () => Response.json({ access_token: pass({ sub: `fresh-${++fresh}` }), token_type: "Bearer", expires_in: 300 });
+  const delayed401 = () => Response.json({ error: { code: "UNAUTHORIZED", message: "Pass refused" } }, { status: 401 });
+  let releaseSnapshot;
+  const snapshotGate = new Promise(resolve => { releaseSnapshot = resolve; });
+  let snapshotted = false;
+  const casOutcomes = [];
+  const hostA = host({
+    kv,
+    passes: nextPass,
+    ship: { "GET /v1/admin/orders": () => hostA.calls.at(-1).authorization === `Bearer ${stale}` ? delayed401() : Response.json({ orders: [row()], settings }) },
+  });
+  const realGetVersioned = hostA.ctx.kv.getVersioned;
+  hostA.ctx.kv.getVersioned = async name => {
+    const snap = await realGetVersioned(name);
+    snapshotted = true;
+    await snapshotGate;
+    return snap;
+  };
+  const realCompareAndDelete = hostA.ctx.kv.compareAndDelete;
+  hostA.ctx.kv.compareAndDelete = async (name, revision) => {
+    const result = await realCompareAndDelete(name, revision);
+    casOutcomes.push({ tokenAtCall: kv.get(name)?.token, result });
+    return result;
+  };
+  // hostA hits 401 on `stale` and snapshots revision 1 before pausing.
+  const first = hostA.page(load);
+  while (!snapshotted) await new Promise(resolve => setImmediate(resolve));
+  // Meanwhile hostB hits 401 on `stale`, evicts it, and rotates KV to a fresh replacement pass (new revision).
+  const hostB = host({
+    kv,
+    passes: nextPass,
+    ship: { "GET /v1/admin/orders": () => hostB.calls.at(-1).authorization === `Bearer ${stale}` ? delayed401() : Response.json({ orders: [row()], settings }) },
+  });
+  assert.match(text(await hostB.page(load)), /#1001/);
+  const rotated = kv.get(PASS_KEY)?.token;
+  assert.ok(rotated && rotated !== stale);
+  // hostA now resumes with its stale snapshot: compareAndDelete must fail CAS and leave `rotated` untouched.
+  releaseSnapshot();
+  assert.match(text(await first), /#1001/);
+  assert.equal(casOutcomes.length, 1);
+  assert.equal(casOutcomes[0].result.applied, false, "stale revision compareAndDelete must not apply");
+  assert.equal(casOutcomes[0].tokenAtCall, rotated, "the rotated pass was still intact when stale CAS ran");
+});
+
+test("401 evicts the rejected pass via compareAndDelete even when the follow-up fresh trade fails", async () => {
+  const stale = pass({ sub: "old" });
+  const kv = new Map([[PASS_KEY, keptPass(stale)]]);
+  let failTrade = true;
+  const h = host({
+    kv,
+    passes: () => {
+      if (failTrade) throw new Error("offline");
+      return Response.json({ access_token: pass({ sub: "recovered" }), token_type: "Bearer", expires_in: 300 });
+    },
+    ship: { "GET /v1/admin/orders": () => h.calls.at(-1).authorization === `Bearer ${stale}`
+      ? Response.json({ error: { code: "UNAUTHORIZED", message: "Pass refused" } }, { status: 401 })
+      : Response.json({ orders: [row()], settings }) },
+  });
+  assert.match(text(await h.page(load)), /DinkusKit\.com could not be reached/);
+  assert.equal(kv.has(PASS_KEY), false, "rejected pass was atomically evicted even though the retry trade failed");
+  failTrade = false;
+  assert.match(text(await h.page(load)), /#1001/);
+  assert.equal(h.calls.filter(call => call.url.endsWith("/v1/admin/orders") && call.authorization === `Bearer ${stale}`).length, 1, "the evicted stale pass is never sent again");
+});
+
+test("Edit package keeps the reviewed box and weight and lets staff get a new quote", async () => {
+  const tall = { ...box, boxId: "box_tall", name: "Tall", heightIn: 8 };
+  const prices = [];
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order(), settings: { ...settings, boxes: [box, tall] } },
+    "POST /v1/admin/orders/order%3Aabc/prices": body => {
+      prices.push([body.boxId, body.weightOz]);
+      return Response.json({ prices: { GA: null, PM: 950, EM: null } });
+    },
+  } });
+  const submit = (action_id, values) => h.page({ type: "form_submit", action_id, values });
+  const priced = await submit("prices:1:order%3Aabc", { boxId: "box_tall", weightOz: 31.5, kind: "sandbox" });
+  assert.match(text(priced), /Tall .*31\.5 oz packed/);
+  const edit = priced.blocks.flatMap(block => block.type === "actions" ? block.elements : []).find(element => element.label === "Edit package");
+  assert.ok(edit);
+  const edited = await h.page({ type: "block_action", action_id: edit.action_id, value: edit.value });
+  const editor = edited.blocks.find(block => block.type === "form");
+  assert.equal(editor.submit.label, "See prices");
+  assert.deepEqual(Object.fromEntries(editor.fields.map(field => [field.action_id, field.initial_value])), { boxId: "box_tall", weightOz: "31.5", kind: "sandbox" });
+  assert.deepEqual(prices, [["box_tall", 31.5]], "opening the editor does not request another quote");
+  const repriced = await submit(editor.submit.action_id, { boxId: "box_tall", weightOz: 32, kind: "sandbox" });
+  assert.match(text(repriced), /Tall .*32 oz packed/);
+  assert.deepEqual(prices, [["box_tall", 31.5], ["box_tall", 32]]);
+  assert.ok(!h.calls.some(call => call.url.endsWith("/labels")));
+});
+
+test("a quote for a box no longer in settings does not review a different box", async () => {
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order(), settings },
+    "POST /v1/admin/orders/order%3Aabc/prices": { prices: { GA: null, PM: 950, EM: null } },
+  } });
+  const response = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_removed", weightOz: 30, kind: "sandbox" } });
+  assert.match(text(response), /The quoted box is no longer in Shipping settings/);
+  const form = response.blocks.find(block => block.type === "form");
+  assert.equal(form.submit.label, "See prices");
+  assert.doesNotMatch(text(response), /\$9\.50/);
+});
+
+test("a quote that prices only Priority Mail offers only Priority Mail and buys it, never Ground Advantage", async () => {
+  const sent = [];
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order(), settings },
+    "POST /v1/admin/orders/order%3Aabc/prices": body => { sent.push({ route: "prices", body }); return Response.json({ prices: { GA: null, PM: 950, EM: null } }); },
+    "POST /v1/admin/orders/order%3Aabc/labels": body => { sent.push({ route: "labels", body }); return Response.json({ label: label({ service: body.service, priceCents: 950 }) }, { status: 201 }); },
+    "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+  } });
+  const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, kind: "sandbox" } });
+  const buy = priced.blocks.find(block => block.type === "form");
+  assert.equal(buy.submit.label, "Buy label");
+  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc:review-sandbox:PM:box_small:30");
+  const service = buy.fields.find(field => field.action_id === "service");
+  assert.deepEqual(service.options.map(option => option.value), ["PM"]);
+  assert.deepEqual(service.options.map(option => option.label), ["USPS Priority Mail · $9.50"]);
+  assert.equal(service.initial_value, "PM");
+  assert.doesNotMatch(text(priced), /not available for this package/);
+  const bought = await h.page({ type: "form_submit", action_id: buy.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: service.initial_value, kind: "sandbox" } });
+  assert.deepEqual(sent.at(-1), { route: "labels", body: { version: 1, boxId: "box_small", weightOz: 30, service: "PM", by: "staff@example.test", intent: "buy", kind: "sandbox" } });
+  assert.equal(bought.toast.message, "Label bought, $9.50 sandbox. Tracking SANDBOX-TRACKING-A.");
+  // A submit that names the unquoted Ground Advantage never reaches Ship.
+  const before = h.calls.length;
+  const rejected = await h.page({ type: "form_submit", action_id: buy.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: "GA", kind: "sandbox" } });
+  assert.match(text(rejected), /not available for this package/);
+  assert.equal(h.calls.slice(before).some(call => call.url.endsWith("/labels")), false);
+  const retry = rejected.blocks.find(block => block.type === "form");
+  assert.equal(retry.submit.label, "See prices");
+  assert.equal(retry.fields.find(field => field.action_id === "weightOz").initial_value, "30");
+});
+
+test("a quote that prices no service keeps the package editable and offers no Buy label", async () => {
+  let pricesAnswer = { GA: null, PM: null, EM: null };
+  let quotes = 0;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order(), settings },
+    "POST /v1/admin/orders/order%3Aabc/prices": () => { quotes += 1; return Response.json({ prices: pricesAnswer }); },
+    "POST /v1/admin/orders/order%3Aabc/labels": () => Response.json({ label: label() }, { status: 201 }),
+  } });
+  const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, kind: "sandbox" } });
+  assert.match(text(priced), /No USPS rate available/);
+  const form = priced.blocks.find(block => block.type === "form");
+  assert.equal(form.submit.label, "See prices");
+  assert.match(form.submit.action_id, /^prices:/);
+  assert.deepEqual(form.fields.map(field => field.action_id), ["boxId", "weightOz", "kind"]);
+  assert.equal(form.fields.some(field => field.action_id === "service"), false);
+  assert.equal(form.fields.find(field => field.action_id === "boxId").initial_value, "box_small");
+  assert.equal(form.fields.find(field => field.action_id === "weightOz").initial_value, "30");
+  assert.doesNotMatch(text(priced), /"label":"Buy label"/);
+  assert.equal(h.calls.some(call => call.url.endsWith("/labels")), false);
+  assert.equal(quotes, 1);
+  // The package stays editable to recheck prices.
+  pricesAnswer = { GA: null, PM: 950, EM: null };
+  const rechecked = await h.page({ type: "form_submit", action_id: form.submit.action_id, values: { boxId: "box_small", weightOz: 32, kind: "sandbox" } });
+  assert.equal(quotes, 2);
+  const buy = rechecked.blocks.find(block => block.type === "form");
+  assert.equal(buy.submit.label, "Buy label");
+  assert.equal(buy.fields.find(field => field.action_id === "service").initial_value, "PM");
+  assert.match(text(rechecked), /32 oz packed/);
+  assert.deepEqual(buy.fields.map(field => field.action_id), ["service"]);
+});
+
+test("a quote that prices Ground Advantage prefers it and omits the unquoted Express", async () => {
+  const sent = [];
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order(), settings },
+    "POST /v1/admin/orders/order%3Aabc/prices": body => { sent.push(body); return Response.json({ prices: { GA: 420, PM: 950, EM: null } }); },
+    "POST /v1/admin/orders/order%3Aabc/labels": body => { sent.push(body); return Response.json({ label: label({ service: body.service }) }, { status: 201 }); },
+    "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+  } });
+  const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, kind: "sandbox" } });
+  const buy = priced.blocks.find(block => block.type === "form");
+  assert.equal(buy.submit.action_id, "buy:1:order%3Aabc:review-sandbox:GA,PM:box_small:30");
+  const service = buy.fields.find(field => field.action_id === "service");
+  assert.deepEqual(service.options.map(option => option.value), ["GA", "PM"]);
+  assert.deepEqual(service.options.map(option => option.label), ["USPS Ground Advantage · $4.20", "USPS Priority Mail · $9.50"]);
+  assert.equal(service.initial_value, "GA");
+  const bought = await h.page({ type: "form_submit", action_id: buy.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: service.initial_value, kind: "sandbox" } });
+  assert.deepEqual(sent.at(-1), { version: 1, boxId: "box_small", weightOz: 30, service: "GA", by: "staff@example.test", intent: "buy", kind: "sandbox" });
+  assert.match(bought.toast.message, /Label bought/);
+  const before = h.calls.length;
+  const rejected = await h.page({ type: "form_submit", action_id: buy.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: "EM", kind: "sandbox" } });
+  assert.match(text(rejected), /not available for this package/);
+  assert.equal(h.calls.slice(before).some(call => call.url.endsWith("/labels")), false);
+});
+
+test("a practice label keeps every USPS service and needs no quote, even when sandbox answers no rate", async () => {
+  const sent = [];
+  let quotes = 0;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order(), settings },
+    "POST /v1/admin/orders/order%3Aabc/prices": () => { quotes += 1; return Response.json({ prices: { GA: null, PM: null, EM: null } }); },
+    "POST /v1/admin/orders/order%3Aabc/labels": body => { sent.push(body); return Response.json({ label: label({ practice: true, priceCents: null, service: body.service, tracking: "TEST000000000000000001" }) }, { status: 201 }); },
+    "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+  } });
+  const chosen = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, kind: "practice" } });
+  assert.equal(quotes, 0);
+  const form = chosen.blocks.find(block => block.type === "form");
+  assert.equal(form.submit.label, "Make practice label");
+  assert.equal(form.submit.action_id, "buy:1:order%3Aabc:fresh");
+  const service = form.fields.find(field => field.action_id === "service");
+  assert.deepEqual(service.options.map(option => option.value), ["GA", "PM", "EM"]);
+  assert.deepEqual(service.options.map(option => option.label), ["USPS Ground Advantage", "USPS Priority Mail", "USPS Priority Mail Express"]);
+  assert.equal(service.initial_value, "GA");
+  const made = await h.page({ type: "form_submit", action_id: form.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: "GA", kind: "practice" } });
+  assert.deepEqual(sent[0], { version: 1, boxId: "box_small", weightOz: 30, service: "GA", kind: "practice", by: "staff@example.test", intent: "buy" });
+  assert.equal(made.toast.message, "Practice label made.");
+});
+
+test("a missing-purchase confirmation keeps only quoted USPS services and still buys with the confirmation", async () => {
+  const sent = [];
+  let answers = 0;
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order({ test: false }), settings },
+    "POST /v1/admin/orders/order%3Aabc/prices": () => Response.json({ prices: { GA: 420, PM: 950, EM: null } }),
+    "POST /v1/admin/orders/order%3Aabc/labels": body => { sent.push(body); return answers++ === 0
+      ? Response.json({ error: { code: "CHECK_PITNEY_BOWES", message: "Pitney Bowes did not answer the last time.", retryTransactionId } }, { status: 409 })
+      : Response.json({ label: label({ test: false, service: body.service, priceCents: 950, tracking: "9400100000000000000003" }) }, { status: 201 }); },
+    "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+  } });
+  const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 31 } });
+  const pricedForm = priced.blocks.find(block => block.type === "form");
+  const refused = await h.page({ type: "form_submit", action_id: pricedForm.submit.action_id, values: { boxId: "box_small", weightOz: 31, service: "PM" } });
+  const form = refused.blocks.find(block => block.type === "form");
+  assert.equal(form.submit.label, "Buy label");
+  assert.equal(form.submit.action_id, `buy:1:order%3Aabc:${retryTransactionId}:GA,PM:box_small:31`);
+  const service = form.fields.find(field => field.action_id === "service");
+  assert.deepEqual(service.options.map(option => option.value), ["GA", "PM"]);
+  assert.equal(service.options.every(option => !option.label.includes("$")), true, "no quote, no prices shown");
+  assert.ok(form.fields.some(field => field.action_id === "buyAgain"));
+  // Even with buyAgain, an unquoted service cannot bypass the quoted service set.
+  const beforeBypass = h.calls.length;
+  const blocked = await h.page({ type: "form_submit", action_id: form.submit.action_id, values: { boxId: "box_small", weightOz: 31, service: "EM", buyAgain: true } });
+  assert.match(text(blocked), /not available for this package/);
+  assert.equal(h.calls.slice(beforeBypass).some(call => call.url.endsWith("/labels")), false);
+  const bought = await h.page({ type: "form_submit", action_id: form.submit.action_id, values: { boxId: "box_small", weightOz: 31, service: "PM", buyAgain: true } });
+  assert.deepEqual(sent[1], { version: 1, boxId: "box_small", weightOz: 31, service: "PM", buyAgain: retryTransactionId, by: "staff@example.test" });
+  assert.equal(h.calls.filter(call => call.url.endsWith("/prices")).length, 1);
+  assert.match(bought.toast.message, /Label bought/);
+});
+
+test("changing box or weight after quoting, skipping a quote, or sending prototype keys never reaches /labels", async () => {
+  const tall = { ...box, boxId: "box_tall", name: "Tall", heightIn: 8 };
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order({ test: false }), settings: { ...settings, boxes: [box, tall] } },
+    "POST /v1/admin/orders/order%3Aabc/prices": () => Response.json({ prices: { GA: 420, PM: 950, EM: null } }),
+    "POST /v1/admin/orders/order%3Aabc/labels": () => Response.json({ label: label({ test: false }) }, { status: 201 }),
+  } });
+  // A quote always defaults to Ground Advantage when GA has a price, even if PM was previously submitted.
+  const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, service: "PM" } });
+  const buyForm = priced.blocks.find(block => block.type === "form");
+  assert.equal(buyForm.submit.action_id, "buy:1:order%3Aabc:review:GA,PM:box_small:30");
+  assert.equal(buyForm.fields.find(field => field.action_id === "service").initial_value, "GA");
+
+  // Changing weight or box after quoting rejects the stale buy and returns to See prices with the edited draft.
+  const weightChanged = await h.page({ type: "form_submit", action_id: buyForm.submit.action_id, values: { boxId: "box_small", weightOz: 40, service: "GA" } });
+  assert.match(text(weightChanged), /Box or weight changed after checking prices/);
+  const weightRetry = weightChanged.blocks.find(block => block.type === "form");
+  assert.equal(weightRetry.submit.label, "See prices");
+  assert.equal(weightRetry.fields.find(field => field.action_id === "weightOz").initial_value, "40");
+
+  const boxChanged = await h.page({ type: "form_submit", action_id: buyForm.submit.action_id, values: { boxId: "box_tall", weightOz: 30, service: "GA" } });
+  assert.match(text(boxChanged), /Box or weight changed after checking prices/);
+  assert.equal(boxChanged.blocks.find(block => block.type === "form").fields.find(field => field.action_id === "boxId").initial_value, "box_tall");
+
+  // Unquoted live/sandbox buys are rejected, including fresh and replacement forms with buyAgain.
+  for (const actionId of ["buy:1:order%3Aabc", "buy:1:order%3Aabc:fresh"]) {
+    const unquoted = await h.page({ type: "form_submit", action_id: actionId, values: { boxId: "box_small", weightOz: 30, service: "GA" } });
+    assert.match(text(unquoted), /Press See prices before buying a label/);
+  }
+  for (const buyAgain of [false, true]) {
+    const unquotedReplacement = await h.page({ type: "form_submit", action_id: `buy:1:order%3Aabc:${retryTransactionId}`, values: { boxId: "box_small", weightOz: 30, service: "GA", buyAgain } });
+    assert.match(text(unquotedReplacement), /Press See prices before buying a label/);
+    const unbound = await h.page({ type: "form_submit", action_id: "buy:1:order%3Aabc", values: { boxId: "box_small", weightOz: 30, service: "GA", buyAgain } });
+    assert.match(text(unbound), /confirmation no longer applies/);
+  }
+
+  // Inherited Object.prototype property names are rejected in action_id and service value.
+  for (const proto of ["toString", "constructor", "__proto__"]) {
+    for (const badId of [`buy:1:order%3Aabc:${proto}:box_small:30`, `buy:1:order%3Aabc:fresh:${proto}:box_small:30`]) {
+      const badAction = await h.page({ type: "form_submit", action_id: badId, values: { boxId: "box_small", weightOz: 30, service: proto } });
+      assert.deepEqual(badAction, { blocks: [] });
+    }
+    const badService = await h.page({ type: "form_submit", action_id: buyForm.submit.action_id, values: { boxId: "box_small", weightOz: 30, service: proto } });
+    assert.match(text(badService), /Pick a USPS service/);
+  }
+
+  assert.equal(h.calls.some(call => call.url.endsWith("/labels")), false);
 });

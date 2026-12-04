@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { buy, findPurchase, PitneyError, PB_SANDBOX_LABEL_HOST, PB_SANDBOX_ORIGIN, type PbShipment } from "../src/pitney";
+import { buy, findPurchase, PitneyError, voidLabel, PB_SANDBOX_LABEL_HOST, PB_SANDBOX_ORIGIN, type PbShipment } from "../src/pitney";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -28,4 +28,199 @@ test("malformed label documents and rates preserve purchase and lookup error kin
     documents: [{ contentType: "URL", fileFormat: "PDF", contents: `https://${PB_SANDBOX_LABEL_HOST}/usps/sample/outbound/label/sample.pdf` }],
   };
   await expect(buy(config, shipment, "transaction-3")).rejects.toMatchObject({ kind: "unknown", detail: "it gave no price" });
+});
+
+test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth reply is not, and an already-cancelled label counts as cancelled", async () => {
+  const config = { apiKey: "synthetic-key", apiSecret: "synthetic-value", shipperId: "synthetic-shipper", origin: PB_SANDBOX_ORIGIN };
+  let answer: () => Response | Promise<Response> = () => Response.json({ carrier: "USPS", status: "INITIATED" });
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = new URL(new Request(input).url);
+    if (url.pathname === "/oauth/token") return Response.json({ access_token: "synthetic-pb-pass", expiresIn: 3600 });
+    expect(url.pathname).toBe("/shippingservices/v1/shipments/shipment-1");
+    return answer();
+  });
+
+  // Confirmed cancel.
+  await expect(voidLabel(config, "shipment-1")).resolves.toBe("INITIATED");
+
+  // A 4xx that does not show the shipment is still live. "Can no longer be voided" is not that proof.
+  answer = () => Response.json({ errors: [{ message: "This label can no longer be voided." }] }, { status: 422 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+
+  // HTTP 401 and 403 do not describe the shipment, even when the body carries a still-live code.
+  for (const status of [401, 403]) {
+    answer = () => Response.json({ errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }, { status });
+    await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+  }
+
+  // Pitney Bowes found the shipment and the void window has passed: the label is still live.
+  answer = () => Response.json({ errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }, { status: 400 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
+  answer = () => Response.json({ errors: [{ errorCode: "1070001" }] }, { status: 400 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
+  answer = () => Response.json({ errors: [{ errorCode: "1070001" }] }, { status: 200 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
+  answer = () => Response.json({ status: 200, errors: [{ errorCode: "1070001" }] }, { status: 200 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
+  answer = () => Response.json({ errors: [{ message: "Cancelshipment time limit has passed." }] }, { status: 400 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
+  answer = () => Response.json({ errors: [{ message: "Void window has passed." }] }, { status: 400 });
+  await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "refused", provesLabelValid: true });
+
+  // Ambiguous, uncertain, or merely-requested 400 messages must NOT be misclassified as cancelled OR as still-valid proof.
+  for (const ambiguous of [
+    "Cannot void a shipment already used",
+    "Cannot cancel a shipment already manifested",
+    "Cannot cancel shipment that has already been scanned",
+    "Cannot determine whether the shipment has already been cancelled",
+    "Unable to confirm if the label is already voided",
+    "Shipment may have already been cancelled",
+    "Refund already requested.",
+    "Cancellation already submitted.",
+    "Request time limit has passed",
+    "Time limit has passed",
+    "Cannot determine whether the void window has passed",
+    "Unable to tell if cancelshipment time limit has passed",
+    "Void window has not passed",
+  ]) {
+    answer = () => Response.json({ errors: [{ message: ambiguous }] }, { status: 400 });
+    await expect(voidLabel(config, "shipment-1"), ambiguous).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+  }
+
+  // Uncertain, negated, disagreeing, or cross-outcome contradictory payloads must NEVER classify as cancelled or valid.
+  for (const mixed of [
+    { message: "Cannot determine whether the shipment has already been cancelled", additionalInfo: "Refund already requested." },
+    { message: "Cannot determine whether the shipment has already been cancelled", additionalInfo: "Shipment has already been cancelled." },
+    { message: "Cannot determine whether the void window has passed", additionalInfo: "Void window has passed." },
+    { errorCode: "1070003", message: "Cannot determine whether the shipment has already been cancelled" },
+    { errorCode: "1070003", message: "Cannot confirm cancellation.", additionalInfo: "Refund already requested." },
+    { errorCode: "1070003", message: "Unexpected carrier error." },
+    { errorCode: "1070003", additionalInfo: "Shipment is still active." },
+    { errorCode: "1070003", errorDescription: "Refund for transaction already posted!", additionalInfo: "Void window has passed." },
+    { errorCode: "1070003", errorDescription: "Refund for transaction already posted!", additionalInfo: "Unexpected carrier state." },
+    { errorCode: "1070001", message: "Void window has not passed" },
+    { errorCode: "1070001", message: "Unexpected carrier error." },
+    { errorCode: "1070001", additionalInfo: "Shipment has already been cancelled." },
+    { errorCode: "1070001", moreInformation: "Refund initiated." },
+    { errorCode: "1070001", additionalInfo: "Shipment not found." },
+    { errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed.", additionalInfo: "Shipment not found." },
+    { errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed.", additionalInfo: "Shipment could not be found." },
+    { errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed.", additionalInfo: "Shipment has already been cancelled." },
+    { errorCode: "9999999", message: "Shipment has already been cancelled." },
+  ]) {
+    answer = () => Response.json({ errors: [mixed] }, { status: 400 });
+    await expect(voidLabel(config, "shipment-1"), JSON.stringify(mixed)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+  }
+
+  // Mixed errors arrays containing plain string or non-object entries must also fail closed.
+  for (const mixedArray of [
+    [{ errorCode: "1070001" }, "Shipment not found."],
+    [{ errorCode: "1070003" }, "Shipment is still active."],
+    [{ errorCode: "1070001" }, 42],
+  ]) {
+    answer = () => Response.json({ errors: mixedArray }, { status: 400 });
+    await expect(voidLabel(config, "shipment-1"), JSON.stringify(mixedArray)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+  }
+
+  // Non-string known fields (e.g. additionalInfo array) must mark the payload malformed so neither outcome passes.
+  for (const malformed of [
+    { errorCode: "1070001", additionalInfo: ["Shipment could not be found."] },
+    { errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed.", additionalInfo: ["Shipment could not be found."] },
+    { errorCode: "1070003", additionalInfo: ["Shipment is still active."] },
+    { errorCode: "1070003", message: { detail: "Not cancelled" } },
+    { errorCode: "1070001", moreInformation: ["https://example.invalid/not-found"] },
+    { errorCode: 1070001, errorDescription: "Cancelshipment time limit has passed." },
+    { errorCode: ["1070003"], message: "Shipment has already been cancelled." },
+  ]) {
+    answer = () => Response.json({ errors: [malformed] }, { status: 400 });
+    await expect(voidLabel(config, "shipment-1"), JSON.stringify(malformed)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+  }
+
+  // Root-level contradictory, conflicting-status, or malformed fields alongside errors[] on a 400 must fail closed.
+  for (const rootMixed of [
+    { errors: [{ errorCode: "1070001" }], additionalInfo: ["Shipment has already been cancelled."] },
+    { errors: [{ errorCode: "1070001" }], additionalInfo: "Shipment has already been cancelled." },
+    { errors: [{ errorCode: "1070001" }], error: "Shipment has already been cancelled." },
+    { errors: [{ errorCode: "1070001" }], error: "cancelled" },
+    { errors: [{ errorCode: "1070001" }], errorCode: "1070003" },
+    { errors: [{ errorCode: "1070003" }], additionalInfo: ["Shipment is still active."] },
+    { errors: [{ errorCode: "1070003" }], message: "Shipment is still active." },
+    { errors: [{ errorCode: "1070003" }], error: "Shipment is still active." },
+    { status: "VOIDED", errors: [{ errorCode: "1070001" }] },
+    { status: "CANCELLED", errors: [{ errorCode: "1070001" }] },
+    { status: "INITIATED", errors: [{ errorCode: "1070001" }] },
+    { status: ["VOIDED"], errors: [{ errorCode: "1070001" }] },
+    { refundStatus: "INITIATED", errors: [{ errorCode: "1070001" }] },
+    { errors: [{ errorCode: "1070001", status: "VOIDED" }] },
+    { errors: [{ errorCode: "1070001", refundStatus: "INITIATED" }] },
+    { errors: [{ errorCode: "1070001", errors: [{ errorCode: "1070003" }] }] },
+    { errors: [{ errorCode: "1070003", refundStatus: "DENIED" }] },
+    { errors: [{ status: "VOIDED" }] },
+    { status: "ACTIVE", errors: [{ errorCode: "1070003" }] },
+  ]) {
+    answer = () => Response.json(rootMixed, { status: 400 });
+    await expect(voidLabel(config, "shipment-1"), JSON.stringify(rootMixed)).rejects.toMatchObject({ kind: "refused", provesLabelValid: false });
+  }
+
+  // The cancel was sent but no confirmed answer came back: Pitney Bowes may have voided it.
+  for (const lost of [
+    () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 }),
+    () => Response.json({}, { status: 408 }),
+    () => Response.json({}, { status: 429 }),
+    () => Response.json({ carrier: "USPS", status: "SOMETHING_ELSE" }),
+    () => Response.json({ status: 200 }),
+    () => Response.json({ carrier: "USPS", status: "APPROVED", refundStatus: "DENIED" }),
+    () => Response.json({ carrier: "USPS", status: "INITIATED", refundStatus: "REJECTED" }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", refundStatus: ["INITIATED"] }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", errorCode: [] }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", message: [] }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", errors: [{ errorCode: "1070001" }] }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", errors: [{ errorCode: "1070003", errors: [{ errorCode: "1070001" }] }] }),
+    () => Response.json({ carrier: "USPS", status: "INITIATED", errors: [{ errorCode: "1070001", errorDescription: "Cancelshipment time limit has passed." }] }),
+    () => Response.json({ carrier: "USPS", status: "APPROVED", errorCode: "1070001" }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", error: "still active" }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", message: "Shipment is still active." }),
+    () => Response.json({ carrier: "USPS", status: "VOIDED", errors: [{}] }),
+    () => Response.json({ carrier: "USPS", refundStatus: "APPROVED", errors: [{}] }),
+    () => Response.json({ carrier: "USPS", errors: [{ status: "VOIDED" }] }),
+    () => Response.json({ carrier: "USPS", status: "INITIATED", errors: "malformed" }),
+    () => { throw new TypeError("fetch failed"); },
+  ]) {
+    answer = lost;
+    await expect(voidLabel(config, "shipment-1")).rejects.toMatchObject({ kind: "unknown", provesLabelValid: false });
+  }
+
+  // A retry that finds the label already cancelled/voided is a confirmed cancel, not a refusal.
+  for (const cancelledText of [
+    "Shipment has already been cancelled.",
+    "Label is already voided.",
+    "Cancellation already initiated.",
+  ]) {
+    answer = () => Response.json({ errors: [{ message: cancelledText }] }, { status: 400 });
+    await expect(voidLabel(config, "shipment-1"), cancelledText).resolves.toBe("INITIATED");
+  }
+  // Agreeing cancellation signals (400 or 200) confirm cancellation and preserve explicit refundStatus.
+  for (const [httpStatus, confirmed, expected] of [
+    [400, { errors: [{ errorCode: "1070003", errorDescription: "Refund for transaction already posted!" }] }, "INITIATED"],
+    [400, { errorCode: "1070003" }, "INITIATED"],
+    [400, { errorCode: "1070003", refundStatus: "APPROVED" }, "APPROVED"],
+    [400, { errors: [{ errorCode: "1070003", refundStatus: "APPROVED" }] }, "APPROVED"],
+    [400, { errors: [{ errorCode: "1070003", status: "APPROVED" }] }, "APPROVED"],
+    [400, { errorCode: "1070003", errorDescription: "Refund for transaction already posted!" }, "INITIATED"],
+    [400, { errors: [{ errorCode: "1070003" }], error: "Shipment has already been cancelled." }, "INITIATED"],
+    [400, { status: "VOIDED", errors: [{ errorCode: "1070003" }] }, "INITIATED"],
+    [400, { errors: [{ errorCode: "1070003", status: "VOIDED" }] }, "INITIATED"],
+    [400, { errorCode: "1070003", errors: [{ status: "VOIDED" }] }, "INITIATED"],
+    [200, { errorCode: "1070003", refundStatus: "APPROVED" }, "APPROVED"],
+    [200, { status: 200, errorCode: "1070003", refundStatus: "APPROVED" }, "APPROVED"],
+    [200, { refundStatus: "APPROVED" }, "APPROVED"],
+    [200, { refundStatus: "APPROVED", errors: [{ status: "VOIDED" }] }, "APPROVED"],
+    [200, { status: "VOIDED", errors: [{ status: "VOIDED" }] }, "INITIATED"],
+    [200, { status: "VOIDED", message: "Shipment has already been cancelled." }, "INITIATED"],
+    [200, { status: "VOIDED", refundStatus: "APPROVED" }, "APPROVED"],
+    [200, { status: "APPROVED", refundStatus: "INITIATED" }, "INITIATED"],
+  ] as const) {
+    answer = () => Response.json(confirmed, { status: httpStatus });
+    await expect(voidLabel(config, "shipment-1"), `${httpStatus} ${JSON.stringify(confirmed)}`).resolves.toBe(expected);
+  }
 });

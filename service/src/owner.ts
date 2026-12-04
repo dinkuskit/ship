@@ -1,5 +1,5 @@
 import { ServiceError, type Outcome } from "./errors.js";
-import { html, messagePage, orderPage, ordersPage, settingsPage } from "./pages.js";
+import { html, messagePage, orderPage, ordersPage, settingsPage, type BoxDraft } from "./pages.js";
 import { finishSignIn, openPrintLink, readSession, requireSameOrigin, signInConfigured, signOut, startSignIn, type OwnerSession } from "./session.js";
 import type { Quotes, StoreShipping } from "./store.js";
 
@@ -45,13 +45,29 @@ const ROUTES: PageRoute[] = [
       if (outcome.ok) return see(`${storePath(site)}/orders/${encodeURIComponent(params[0]!)}`);
       const summary = await store.orderSummary(params[0]!);
       if (!summary) return messagePage("Order not found", outcome.message, { href: `${storePath(site)}/orders`, text: "Back to orders" }, 404);
-      return html(orderPage(site, session.email, summary, await store.getSettings(),
-        { error: outcome.message, fields, askBuyAgain: outcome.code === "CHECK_PITNEY_BOWES" }), errorStatus(outcome));
+      const retry = outcome.detail?.retryTransactionId;
+      // A pre-upgrade form without intent may enter lookup, never come back as a new buy.
+      const recovering = fields.intent !== "buy" || fields.retryTransactionId !== undefined || fields.buyAgain !== undefined ||
+        outcome.detail?.labelLookup === true || outcome.code === "PITNEY_BOWES_NO_ANSWER" || outcome.code === "CHECK_PITNEY_BOWES";
+      const changedOrder = recovering && Number(fields.version) !== summary.order.version;
+      const pending = Boolean(summary.pendingPackage);
+      const retryTransactionId = pending && outcome.code === "CHECK_PITNEY_BOWES" && !changedOrder && typeof retry === "string" ? retry : undefined;
+      const reopenLabel = recovering || ["LABEL_FORM_EXPIRED", "LABEL_IN_PROGRESS", "LABEL_ATTEMPT_CHANGED", "TEST_ORDER", "SANDBOX_UNAVAILABLE", "POSTAGE_ACCOUNT_CHANGED", "LABEL_ACCOUNT_UNVERIFIED"].includes(outcome.code);
+      const nextAction = pending ? "Check the last label against the updated order." : "Check the updated details before buying a label.";
+      return html(orderPage(site, session.email, summary, await store.getSettings(), {
+        error: changedOrder ? `The order changed in Commerce. ${nextAction}` : outcome.message,
+        fields, retryTransactionId, reopenLabel: !retryTransactionId && reopenLabel,
+      }), errorStatus(outcome));
     },
   },
   {
     method: "POST", pattern: new RegExp(`^/stores/${SEGMENT}/orders/${SEGMENT}/prices$`),
     handle: async ({ site, session, store, params, fields }) => {
+      // Older open forms offered See prices during a retry. Never turn one of those submissions into a fresh-buy form.
+      if (fields.intent !== "buy" || fields.retryTransactionId !== undefined || fields.buyAgain !== undefined) {
+        const base = `${storePath(site)}/orders/${encodeURIComponent(params[0]!)}`;
+        return messagePage("Reopen label options", "Check the last label before asking for prices or approving another purchase.", { href: base, text: "Reopen order" }, 409);
+      }
       const outcome = await outcomeOf(store.quoteLabel({ orderId: params[0]!, fields }));
       const summary = await store.orderSummary(params[0]!);
       if (!summary) return messagePage("Order not found", "Ship has not received this order.", { href: `${storePath(site)}/orders`, text: "Back to orders" }, 404);
@@ -61,7 +77,7 @@ const ROUTES: PageRoute[] = [
   },
   {
     method: "GET", pattern: new RegExp(`^/stores/${SEGMENT}/labels/${SEGMENT}\\.pdf$`),
-    handle: async ({ store, params }) => labelPdf(store, params[0]!),
+    handle: async ({ site, store, params }) => labelPdf(store, params[0]!, site),
   },
   {
     method: "POST", pattern: new RegExp(`^/stores/${SEGMENT}/labels/${SEGMENT}/cancel$`),
@@ -69,8 +85,12 @@ const ROUTES: PageRoute[] = [
       const label = await store.labelOrder(params[0]!);
       const outcome = await outcomeOf(store.cancelLabel(params[0]!));
       if (!outcome.ok || !label) {
-        return messagePage("Label not cancelled", outcome.ok ? "This store has no such label." : outcome.message,
-          { href: `${storePath(site)}/orders`, text: "Back to orders" }, outcome.ok ? 404 : errorStatus(outcome));
+        // An unconfirmed cancel (ship#119) is not "not cancelled": Pitney Bowes may have
+        // voided the label. Send the owner back to the order, where Check cancellation is.
+        const uncertain = !outcome.ok && outcome.code === "CANCEL_UNCERTAIN" && label;
+        return messagePage(uncertain ? "Cancellation not confirmed" : "Label not cancelled", outcome.ok ? "This store has no such label." : outcome.message,
+          uncertain ? { href: `${storePath(site)}/orders/${encodeURIComponent(label)}`, text: "Back to the order" }
+            : { href: `${storePath(site)}/orders`, text: "Back to orders" }, outcome.ok ? 404 : errorStatus(outcome));
       }
       return see(`${storePath(site)}/orders/${encodeURIComponent(label)}`);
     },
@@ -89,7 +109,8 @@ const ROUTES: PageRoute[] = [
   },
   {
     method: "POST", pattern: new RegExp(`^/stores/${SEGMENT}/settings/boxes$`),
-    handle: async ({ site, session, store, fields }) => settingsResult(site, session, store, await outcomeOf(store.addBox(fields))),
+    handle: async ({ site, session, store, fields }) => settingsResult(site, session, store, await outcomeOf(store.addBox(fields)),
+      { name: fields.name, lengthIn: fields.lengthIn, widthIn: fields.widthIn, heightIn: fields.heightIn, weightOz: fields.weightOz }),
   },
   {
     method: "POST", pattern: new RegExp(`^/stores/${SEGMENT}/settings/postage$`),
@@ -106,10 +127,21 @@ const ROUTES: PageRoute[] = [
 ];
 
 /** The label's PDF, for printing; the owner's page and the plugin's print link both end here. */
-async function labelPdf(store: Store, labelId: string): Promise<Response> {
+async function labelPdf(store: Store, labelId: string, site?: string): Promise<Response> {
   const pdf = await store.labelPdf(labelId);
   if (!pdf) return messagePage("Label not found", "This store has no such label.", undefined, 404);
+  if (pdf === "cancel_pending") {
+    const orderId = site ? await store.labelOrder(labelId) : null;
+    const back = site && orderId ? { href: `${storePath(site)}/orders/${encodeURIComponent(orderId)}`, text: "Back to the order" } : undefined;
+    return messagePage("Cancellation not confirmed", "Ship cannot print this label yet because its cancellation is unconfirmed. The label may already be voided. Press Check cancellation on the order to ask Pitney Bowes again before printing.", back, 503);
+  }
+  if (pdf === "cancelled") {
+    const orderId = site ? await store.labelOrder(labelId) : null;
+    const back = site && orderId ? { href: `${storePath(site)}/orders/${encodeURIComponent(orderId)}`, text: "Back to the order" } : undefined;
+    return messagePage("Label cancelled", "This label was cancelled and cannot be printed. Buy a new label on the order if you need one.", back, 409);
+  }
   if (pdf === "not_ready") return messagePage("Label PDF not ready", "The label is bought, but Ship could not download its PDF from Pitney Bowes yet. Try again in a minute.", undefined, 503);
+  if (pdf === "expired") return messagePage("Label PDF link expired", "The label is bought, but Pitney Bowes's PDF link for it has expired and Ship could not download a copy in time, so this label can no longer be printed. Cancel this label, then buy a new label for the order.", undefined, 410);
   return new Response(pdf, { headers: {
     "content-type": "application/pdf", "content-disposition": `inline; filename="label-${labelId.replace(/[^A-Za-z0-9_-]/g, "")}.pdf"`,
     "cache-control": "private, no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
@@ -135,9 +167,9 @@ export async function handlePrint(request: Request, env: Env): Promise<Response>
   }
 }
 
-async function settingsResult(site: string, session: OwnerSession, store: Store, outcome: Outcome): Promise<Response> {
+async function settingsResult(site: string, session: OwnerSession, store: Store, outcome: Outcome, boxDraft?: BoxDraft): Promise<Response> {
   if (outcome.ok) return see(`${storePath(site)}/settings`);
-  return html(settingsPage(site, session.email, await store.getSettings(), outcome.message), errorStatus(outcome));
+  return html(settingsPage(site, session.email, await store.getSettings(), { message: outcome.message, boxDraft }), errorStatus(outcome));
 }
 
 async function readForm(request: Request): Promise<Fields> {
