@@ -73,7 +73,7 @@ On Ship's own order page, **Labels** keeps the full tracking number, package, po
 
 If a label purchase's answer is lost, **Check last label** on Ship's own order page looks for the original without buying postage. If Pitney Bowes has no record, **Buy a new label** confirms only the attempt and order details Ship just checked. To see prices or switch to practice, go back to the label options first. If someone already retried, a check is still in progress, or the order or postage account changed, reopen the order and review the current details rather than reusing the old confirmation.
 
-Ship keeps its own copy of each label's PDF. If Pitney Bowes cannot hand the PDF over when the label is bought, Ship keeps trying Pitney Bowes's original link for that label in the background while the link lasts (24 hours), so the label is printable later even if nobody opened Print in time. Trying again never buys another label. If the link expires before Ship gets a copy, Print says the link has expired and to cancel that label and buy a new label for the order, instead of asking you to try again.
+Ship keeps its own copy of each label's PDF. If Pitney Bowes cannot hand the PDF over when the label is bought, Ship keeps trying Pitney Bowes's original link for that label in the background while the link lasts (24 hours), so the label is printable later even if nobody opened Print in time. Trying again never buys another label. If the link expires before Ship gets a copy, Print tells you to check the order status instead of asking you to retry. Ship cannot buy a replacement for a completed order. Only consider cancelling the label if the order is still processing and the parcel has not been mailed.
 
 ## Sandbox and practice labels
 
