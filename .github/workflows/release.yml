@@ -117,6 +117,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.release_version }}
           FIX_COMMIT: ${{ inputs.fix_commit }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           if [ -z "$RELEASE_VERSION" ] || [ -z "$FIX_COMMIT" ]; then
             echo "::error title=Add fix to beta needs a version and a commit::Fill in release_version (the X.Y.Z of release/X.Y.Z) and fix_commit (the fix's merge commit on main)."
