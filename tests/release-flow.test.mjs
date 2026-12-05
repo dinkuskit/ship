@@ -697,7 +697,8 @@ test(`verify-release-tag accepts a stable tag on its release branch and ${releas
         if (args[0] === "release" && args[1] === "view" && !released) throw new Error("release not found");
         return "";
       },
-      actor: "dinkus-release[bot]",
+      actor: "dinkuskit-release[bot]",
+      eventName: "push",
       log: () => {},
     });
 
@@ -894,6 +895,29 @@ test("test_revoked_between_enqueue_and_publish_yields_zero_effects", async () =>
     const tagRun = await runReleaseFlowCli(["verify-release-tag", "--ref", "refs/tags/v0.1.1"], deps);
     assert.equal(tagRun.githubReleaseCreated, true);
     assert.deepEqual(githubWrites, ["pr create --base", "release create v0.1.1"]);
+
+    // Only the trusted release App on a tag push is exempt from collaborator lookup; any other
+    // bot or any non-push event (such as workflow_dispatch retry-publish) must pass a fresh check.
+    const writesBeforeBot = githubWrites.length;
+    for (const untrusted of [
+      { actor: "unrelated-app[bot]", eventName: "push" },
+      { actor: "unrelated-app[bot]", eventName: "workflow_dispatch" },
+      { actor: "dinkuskit-release[bot]", eventName: "workflow_dispatch" },
+    ]) {
+      await assert.rejects(
+        () => runReleaseFlowCli(["verify-release-tag", "--ref", "refs/tags/v0.1.1"], { ...deps, ...untrusted }),
+        /Refusing to create the v0\.1\.1 GitHub Release: .* no longer has write access/,
+        `${untrusted.actor} on ${untrusted.eventName}`,
+      );
+    }
+    assert.equal(githubWrites.length, writesBeforeBot, "untrusted bot reached gh release create");
+
+    const trustedPush = await runReleaseFlowCli(["verify-release-tag", "--ref", "refs/tags/v0.1.1"], {
+      ...deps,
+      actor: "dinkuskit-release[bot]",
+      eventName: "push",
+    });
+    assert.equal(trustedPush.githubReleaseCreated, true);
 
     // No actor, or an access lookup that fails, is never write access.
     for (const brokenDeps of [{ ...deps, actor: "" }, { ...deps, ghExec: () => { throw new Error("HTTP 404"); } }]) {

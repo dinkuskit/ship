@@ -1092,6 +1092,7 @@ function checkGithubReleaseExists(tag, root = repositoryRoot, ghExec = defaultGh
 // over from the button press or the merge: someone whose access is removed while the run is going
 // stops it at the next effect. GitHub reports maintain as write and triage as read.
 const WRITE_PERMISSIONS = new Set(["admin", "write"]);
+export const TRUSTED_RELEASE_APP_ACTOR = "dinkuskit-release[bot]";
 
 export function verifyWriteAuthority({ actor, repository, effect, root = repositoryRoot, ghExec = defaultGh }) {
   if (!actor) {
@@ -1127,6 +1128,10 @@ export async function runReleaseFlowCli(argv, deps = {}) {
   const log = deps.log || ((line) => console.log(line));
   // The person who pressed the button (or re-ran it), or who merged the ci: release PR.
   const actor = String(deps.actor ?? process.env.GITHUB_TRIGGERING_ACTOR ?? process.env.GITHUB_ACTOR ?? "").trim();
+  const eventName = String(deps.eventName ?? process.env.GITHUB_EVENT_NAME ?? "").trim();
+  const trustedReleaseAppActor = String(
+    deps.trustedReleaseAppActor ?? (process.env.RELEASE_APP_ACTOR || TRUSTED_RELEASE_APP_ACTOR),
+  ).trim();
   const repository = deps.repository || process.env.GITHUB_REPOSITORY || "dinkuskit/ship";
   const requireWriteAuthority = (effect) => verifyWriteAuthority({ actor, repository, effect, root, ghExec });
 
@@ -1702,10 +1707,14 @@ export async function runReleaseFlowCli(argv, deps = {}) {
         const notes =
           extractChangelogSection(gitExec(["show", `${tagSha}:CHANGELOG.md`], root), version) ||
           `Release ${PACKAGE_NAME} ${version}`;
-        // The release App's own tag push starts this run, and GitHub has no collaborator access to
-        // read for an App; the merger was checked right before that push. A retry-publish press is
-        // a person's, checked again here.
-        if (!/\[bot\]$/.test(actor)) requireWriteAuthority(`create the ${tag} GitHub Release`);
+        // Owner decision: an accepted version tag push by the trusted release App is final
+        // authority to create its GitHub Release (the merger's write access was checked right
+        // before that push). Any other event (such as a manual retry-publish workflow_dispatch)
+        // or any other actor — including unrelated [bot] accounts — must pass a fresh
+        // write-authority check.
+        const isTrustedReleaseTagPush =
+          eventName === "push" && Boolean(trustedReleaseAppActor) && actor === trustedReleaseAppActor;
+        if (!isTrustedReleaseTagPush) requireWriteAuthority(`create the ${tag} GitHub Release`);
         ghExec(["release", "create", tag, "--title", tag, "--notes", notes, "--verify-tag"], root);
         result.githubReleaseCreated = true;
       }
