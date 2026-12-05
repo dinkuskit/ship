@@ -2093,7 +2093,7 @@ test("a cancel that fails auth with not_started after an alarm clears label_pdf_
   }
 });
 
-test("a PDF retry due after the original link expired never calls the carrier and Print says so", async () => {
+test("an expired PDF on a completed order does not ask staff to cancel and replace it", async () => {
   pdfFails = true;
   const labelId = await buySandboxLabel();
   expect(pdfGets).toBe(1);
@@ -2109,18 +2109,30 @@ test("a PDF retry due after the original link expired never calls the carrier an
   expect(pdfGets).toBe(1);
   expect(await pdfWorkRows()).toBe(0);
 
-  const realNow = Date.now;
-  Date.now = () => realNow() + 25 * 3_600_000;
-  try {
-    const page = await printThroughLink(labelId);
-    expect(page.status).toBe(410);
-    const text = await page.text();
-    expect(text).toContain("expired");
-    expect(text).toContain("Cancel this label, then buy a new label for the order.");
-    expect(text).not.toContain("Try again in a minute");
-  } finally { Date.now = realNow; }
+  const [event] = (await call("GET", "/v1/labels", { scope: "ship:orders" })).json;
+  expect(event.tracking).toBe("SANDBOX-TRACKING-A");
+  await sendOrder({ version: 2, status: "completed", completed: { at: new Date().toISOString(), carrier: "USPS", tracking: event.tracking } });
+  const page = await printThroughLink(labelId);
+  expect(page.status).toBe(410);
+  const text = await page.text();
+  const order = (await call("GET", "/v1/admin/orders/order%3Aabc")).json.order;
+  expect(order).toMatchObject({ status: "completed", version: 2 });
+  const boxId = (await shipStore().getSettings()).boxes[0]!.boxId;
+  const replacement = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: {
+    version: 2, boxId, weightOz: 28, service: "PM", intent: "buy", by: "staff@example.test",
+  } });
+  expect(replacement).toMatchObject({ status: 409, json: { error: { code: "ALREADY_COMPLETED" } } });
+  expect(await shipStore().orderSummary("order:abc")).toMatchObject({
+    order: { completed: { tracking: event.tracking } },
+    labels: [{ status: "bought", tracking: event.tracking }],
+  });
   expect(pdfGets).toBe(1);
   expect(shipmentPosts()).toHaveLength(1);
+  expect(text).toContain("Label PDF link expired");
+  expect(text).toContain("Ship cannot buy a replacement for a completed order.");
+  expect(text).toContain("Only consider cancelling if the order is still processing and the parcel has not been mailed.");
+  expect(text).not.toContain("Cancel this label, then buy a new label for the order.");
+  expect(text).not.toContain("Try again in a minute");
 });
 
 test("finishPurchase queues the Commerce label event synchronously before awaiting setAlarm for PDF retry", async () => {
