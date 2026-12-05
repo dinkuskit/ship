@@ -14,6 +14,8 @@ const ORIGIN = "https://ship.example.invalid";
 const PB = "https://shipping-api-sandbox.pitneybowes.com";
 const LABEL_URL = "https://stg-labels-cls.gcs.pitneybowes.com/usps/sample/outbound/label/sample.pdf";
 const LABEL_URL_B = "https://stg-labels-cls.gcs.pitneybowes.com/usps/sample/outbound/label/sample-b.pdf";
+const REPRINT_LABEL_URL = "https://stg-labels-cls.gcs.pitneybowes.com/usps/sample/outbound/label/reprint.pdf";
+const REPRINT_LABEL_URL_B = "https://stg-labels-cls.gcs.pitneybowes.com/usps/sample/outbound/label/reprint-b.pdf";
 const PB_PRICES: Record<string, number> = { UGA: 5.1, PM: 9.35, EM: 31.2 };
 let site: string;
 let issuer: string;
@@ -23,6 +25,8 @@ let shipmentAnswer: (method: string) => Response | Promise<Response> | undefined
 let pbCalls: { method: string; path: string; body: unknown }[];
 /** A test's answer to Pitney Bowes's cancel (DELETE), or null for the usual INITIATED. */
 let pbCancel: (() => Response | Promise<Response>) | null;
+/** A test's answer to Pitney Bowes's reprint (GET /v1/shipments/{shipmentId}), or null for the usual URL PDF. */
+let pbReprint: ((shipmentId: string, url: URL) => Response | Promise<Response>) | null;
 /** A test's answer to Pitney Bowes's OAuth sign-in (POST /oauth/token), or null for the usual token. */
 let pbOauth: (() => Response | Promise<Response>) | null;
 /** The shipmentId, tracking, and PDF URL returned by POST /v1/shipments (override per test). */
@@ -51,6 +55,7 @@ beforeEach(async () => {
   pbCalls = [];
   shipmentAnswer = () => undefined;
   pbCancel = null;
+  pbReprint = null;
   pbOauth = null;
   pbShipmentId = "SANDBOX-SHIPMENT-A";
   pbTracking = "SANDBOX-TRACKING-A";
@@ -64,7 +69,7 @@ beforeEach(async () => {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new Request(input, init).url;
     if (url === `${issuer}/jwks`) return Response.json({ keys: [jwk] });
-    if (url === LABEL_URL || url === LABEL_URL_B) {
+    if (url === LABEL_URL || url === LABEL_URL_B || url === REPRINT_LABEL_URL || url === REPRINT_LABEL_URL_B) {
       pdfGets++;
       pdfGetUrls.push(url);
       if (pdfGateUrl === url && pdfGateWait) {
@@ -74,7 +79,12 @@ beforeEach(async () => {
         await wait;
       }
       if (pdfFails) return new Response("busy", { status: 503 });
-      return new Response("%PDF-1.4 sandbox label", { headers: { "content-type": "application/pdf" } });
+      const content = url === REPRINT_LABEL_URL_B
+        ? "%PDF-1.4 second reprinted sandbox label"
+        : url === REPRINT_LABEL_URL
+          ? "%PDF-1.4 reprinted sandbox label"
+          : "%PDF-1.4 sandbox label";
+      return new Response(content, { headers: { "content-type": "application/pdf" } });
     }
     if (!url.startsWith(`${PB}/`)) throw new Error(`unexpected fetch ${url}`);
     const body = typeof init?.body === "string" && init.body.startsWith("{")
@@ -102,6 +112,14 @@ beforeEach(async () => {
       });
     }
     if (method === "DELETE" && path.startsWith("/shippingservices/v1/shipments/")) return pbCancel ? pbCancel() : Response.json({ carrier: "USPS", status: "INITIATED", totalCarrierCharge: 9.35 });
+    if (method === "GET" && path.startsWith("/shippingservices/v1/shipments/")) {
+      const shipmentId = decodeURIComponent(path.slice("/shippingservices/v1/shipments/".length));
+      if (pbReprint) return pbReprint(shipmentId, new URL(url));
+      return Response.json({
+        shipmentId, parcelTrackingNumber: pbTracking,
+        documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: REPRINT_LABEL_URL }],
+      });
+    }
     throw new Error(`unexpected Pitney Bowes call ${method} ${path}`);
   });
 });
@@ -124,6 +142,7 @@ async function call(method: string, path: string, options: { body?: unknown; sco
 const shipStore = () => env.SHIP_STORES.get(env.SHIP_STORES.idFromName(site));
 
 const shipmentPosts = () => pbCalls.filter(c => c.method === "POST" && c.path === "/shippingservices/v1/shipments");
+const shipmentReprints = () => pbCalls.filter(c => c.method === "GET" && c.path.startsWith("/shippingservices/v1/shipments/"));
 const pdfGetsFor = (url: string) => pdfGetUrls.filter(got => got === url).length;
 const makePdfRetryDue = () => runInDurableObject(shipStore(), async (_, state) => state.storage.sql.exec("UPDATE label_pdf_work SET next_at = 0"));
 const pdfWorkRows = () => runInDurableObject(shipStore(), async (_, state) => state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM label_pdf_work").one().n);
@@ -2093,11 +2112,12 @@ test("a cancel that fails auth with not_started after an alarm clears label_pdf_
   }
 });
 
-test("an expired PDF on a completed order does not ask staff to cancel and replace it", async () => {
+test("an expired PDF on a completed order does not ask staff to cancel and replace it when reprint is refused", async () => {
   pdfFails = true;
   const labelId = await buySandboxLabel();
   expect(pdfGets).toBe(1);
   pdfFails = false;
+  pbReprint = () => Response.json({ errors: [{ message: "Shipment not found" }] }, { status: 404 });
 
   // The retry only becomes due after the original 24 hours have passed.
   await runInDurableObject(shipStore(), async (_, state) => {
@@ -2107,6 +2127,7 @@ test("an expired PDF on a completed order does not ask staff to cancel and repla
   });
   await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
   expect(pdfGets).toBe(1);
+  expect(shipmentReprints()).toHaveLength(0);
   expect(await pdfWorkRows()).toBe(0);
 
   const [event] = (await call("GET", "/v1/labels", { scope: "ship:orders" })).json;
@@ -2127,8 +2148,10 @@ test("an expired PDF on a completed order does not ask staff to cancel and repla
     labels: [{ status: "bought", tracking: event.tracking }],
   });
   expect(pdfGets).toBe(1);
+  expect(shipmentReprints()).toHaveLength(1);
   expect(shipmentPosts()).toHaveLength(1);
   expect(text).toContain("Label PDF link expired");
+  expect(text).toContain("could not reprint");
   expect(text).toContain("Ship cannot buy a replacement for a completed order.");
   expect(text).toContain("Only consider cancelling if the order is still processing and the parcel has not been mailed.");
   expect(text).not.toContain("Cancel this label, then buy a new label for the order.");
@@ -2265,9 +2288,11 @@ test("finishPurchase skips initial PDF download and retry queue when recovering 
   expect(recovered.status).toBe(201);
   expect(pdfGets).toBe(0);
   expect(await pdfWorkRows()).toBe(0);
+  pbReprint = () => Response.json({ errors: [{ message: "Shipment not found" }] }, { status: 404 });
   const labelId = recovered.json.label.labelId as string;
   expect(await shipStore().labelPdf(labelId)).toBe("expired");
   expect(pdfGets).toBe(0);
+  expect(shipmentReprints()).toHaveLength(1);
 });
 
 test("syncLabelPdfs and labelPdf never fetch at exact expiresAt and never store PDF bytes after concurrent cancel", async () => {
@@ -2277,8 +2302,10 @@ test("syncLabelPdfs and labelPdf never fetch at exact expiresAt and never store 
   const expiresAt = await runInDurableObject(shipStore(), async (_, state) =>
     state.storage.sql.exec<{ pdf_expires_at: number }>("SELECT pdf_expires_at FROM labels WHERE label_id = ?", labelId).one().pdf_expires_at);
 
-  // At exact boundary Date.now() === expiresAt, neither alarm nor labelPdf issues a GET.
+  // At exact boundary Date.now() === expiresAt, alarm drops work without fetching or reprinting,
+  // and labelPdf skips the original URL and falls back cleanly to Reprint Shipment (410 if PB refuses).
   pdfFails = false;
+  pbReprint = () => Response.json({ errors: [{ message: "Shipment not found" }] }, { status: 404 });
   const realNow = Date.now;
   Date.now = () => expiresAt;
   try {
@@ -2287,9 +2314,11 @@ test("syncLabelPdfs and labelPdf never fetch at exact expiresAt and never store 
     });
     await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
     expect(pdfGets).toBe(1);
+    expect(shipmentReprints()).toHaveLength(0);
     expect(await pdfWorkRows()).toBe(0);
     expect(await shipStore().labelPdf(labelId)).toBe("expired");
     expect(pdfGets).toBe(1);
+    expect(shipmentReprints()).toHaveLength(1);
   } finally {
     Date.now = realNow;
   }
@@ -2329,6 +2358,469 @@ test("syncLabelPdfs and labelPdf never fetch at exact expiresAt and never store 
   });
   expect(await pdfWorkRows()).toBe(0);
   expect(await shipStore().labelPdf(raceId)).toBe("cancelled");
+});
+
+test("expired pdf_url with valid shipment_id recovers PDF via Reprint Shipment, caches in SQLite, and serves subsequent prints with zero carrier calls", async () => {
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  expect(pdfGetsFor(LABEL_URL)).toBe(1);
+  expect(shipmentPosts()).toHaveLength(1);
+  pdfFails = false;
+
+  const seenReprintUrls: string[] = [];
+  pbReprint = (shipmentId, url) => {
+    seenReprintUrls.push(url.toString());
+    return Response.json({
+      shipmentId, parcelTrackingNumber: pbTracking,
+      documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: REPRINT_LABEL_URL }],
+    });
+  };
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 25 * 3_600_000;
+  try {
+    // Background alarm drops expired work and never burns Pitney Bowes reprint attempts.
+    await makePdfRetryDue();
+    await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+    expect(await pdfWorkRows()).toBe(0);
+    expect(shipmentReprints()).toHaveLength(0);
+
+    // First Print after 24h expiry triggers GET /v1/shipments/{shipmentId}?carrier=USPS, downloads & caches PDF.
+    const first = await printThroughLink(labelId);
+    expect(first.status).toBe(200);
+    expect(first.headers.get("content-type")).toBe("application/pdf");
+    expect(first.headers.get("cache-control")).toBe("private, no-store");
+    expect(await first.text()).toBe("%PDF-1.4 reprinted sandbox label");
+    expect(seenReprintUrls).toEqual([`${PB}/shippingservices/v1/shipments/SANDBOX-SHIPMENT-A?carrier=USPS`]);
+    expect(pdfGetsFor(REPRINT_LABEL_URL)).toBe(1);
+    expect(pdfGetsFor(LABEL_URL)).toBe(1);
+    expect(shipmentPosts()).toHaveLength(1);
+
+    // Subsequent prints serve directly from SQLite with 0 Pitney Bowes calls and 0 PDF downloads.
+    for (let index = 0; index < 2; index++) {
+      const cached = await printThroughLink(labelId);
+      expect(cached.status).toBe(200);
+      expect(cached.headers.get("content-type")).toBe("application/pdf");
+      expect(await cached.text()).toBe("%PDF-1.4 reprinted sandbox label");
+    }
+    expect(shipmentReprints()).toHaveLength(1);
+    expect(pdfGetsFor(REPRINT_LABEL_URL)).toBe(1);
+    expect(shipmentPosts()).toHaveLength(1);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("reprint fallback handles BASE64 PDF response and caches bytes directly in SQLite", async () => {
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  pdfFails = false;
+  pbReprint = shipmentId => Response.json({
+    shipmentId,
+    documents: [{ type: "SHIPPING_LABEL", contentType: "BASE64", fileFormat: "PDF", pages: [{ contents: btoa("%PDF-1.4 base64 reprinted label") }] }],
+  });
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 25 * 3_600_000;
+  try {
+    const first = await printThroughLink(labelId);
+    expect(first.status).toBe(200);
+    expect(await first.text()).toBe("%PDF-1.4 base64 reprinted label");
+    expect(shipmentReprints()).toHaveLength(1);
+    expect(pdfGetsFor(REPRINT_LABEL_URL)).toBe(0);
+    expect(shipmentPosts()).toHaveLength(1);
+
+    const second = await printThroughLink(labelId);
+    expect(second.status).toBe(200);
+    expect(await second.text()).toBe("%PDF-1.4 base64 reprinted label");
+    expect(shipmentReprints()).toHaveLength(1);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("concurrent cancel during reprint fetch or reprint PDF download never stores or serves bytes and returns 409/503", async () => {
+  // Case 1: confirmed cancel while GET /v1/shipments/{shipmentId} is in flight -> 409, nothing stored.
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  pdfFails = false;
+  const reprintEntered = barrier();
+  const reprintGate = barrier();
+  pbReprint = async shipmentId => {
+    reprintEntered.resolve();
+    await reprintGate.promise;
+    return Response.json({
+      shipmentId,
+      documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", contents: REPRINT_LABEL_URL }],
+    });
+  };
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 25 * 3_600_000;
+  try {
+    const printPromise = (async () => {
+      const response = await printThroughLink(labelId);
+      return { status: response.status, body: await response.text() };
+    })();
+    try {
+      await reprintEntered.promise;
+      const cancelled = await call("POST", `/v1/admin/labels/${labelId}/cancel`);
+      expect(cancelled.status).toBe(200);
+    } finally {
+      reprintGate.resolve();
+    }
+    const result = await printPromise;
+    expect(result.status).toBe(409);
+    expect(result.body).toContain("Label cancelled");
+    expect(result.body).not.toContain("%PDF-");
+    // Re-read after reprint stopped before even downloading REPRINT_LABEL_URL.
+    expect(pdfGetsFor(REPRINT_LABEL_URL)).toBe(0);
+    const stored = await runInDurableObject(shipStore(), async (_, state) =>
+      state.storage.sql.exec<{ status: string; pdf_len: number }>("SELECT status, length(pdf) AS pdf_len FROM labels WHERE label_id = ?", labelId).one());
+    expect(stored).toEqual({ status: "cancelled", pdf_len: 0 });
+  } finally {
+    Date.now = realNow;
+  }
+
+  // Case 2: uncertain cancel (cancel_pending) while downloadPdf(REPRINT_LABEL_URL) is in flight -> 503, nothing stored.
+  await sendOrder({ orderId: "order:reprint-race-2", number: 1102 });
+  const boxId = (await shipStore().getSettings()).boxes[0]!.boxId;
+  pbShipmentId = "SANDBOX-SHIPMENT-B";
+  pbTracking = "SANDBOX-TRACKING-B";
+  pbPdfUrl = LABEL_URL_B;
+  pdfFails = true;
+  const boughtB = await call("POST", "/v1/admin/orders/order%3Areprint-race-2/labels", { body: { version: 1, boxId, weightOz: 28, service: "PM", intent: "buy", by: "staff@example.test" } });
+  expect(boughtB.status).toBe(201);
+  const labelB = boughtB.json.label.labelId as string;
+  pdfFails = false;
+  pbReprint = null;
+  pbCancel = () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 });
+  const downloadEntered = barrier();
+  const downloadGate = barrier();
+  pdfGateUrl = REPRINT_LABEL_URL;
+  pdfGateEntered = downloadEntered.resolve;
+  pdfGateWait = downloadGate.promise;
+
+  Date.now = () => realNow() + 25 * 3_600_000;
+  try {
+    const printPromise = (async () => {
+      const response = await printThroughLink(labelB);
+      return { status: response.status, body: await response.text() };
+    })();
+    try {
+      await downloadEntered.promise;
+      const cancelPending = await call("POST", `/v1/admin/labels/${labelB}/cancel`);
+      expect(cancelPending.status).toBe(503);
+      expect(cancelPending.json.error.code).toBe("CANCEL_UNCERTAIN");
+    } finally {
+      downloadGate.resolve();
+    }
+    const result = await printPromise;
+    expect(result.status).toBe(503);
+    expect(result.body).toContain("Cancellation not confirmed");
+    expect(result.body).not.toContain("%PDF-");
+    const stored = await runInDurableObject(shipStore(), async (_, state) =>
+      state.storage.sql.exec<{ status: string; pdf_len: number }>("SELECT status, length(pdf) AS pdf_len FROM labels WHERE label_id = ?", labelB).one());
+    expect(stored).toEqual({ status: "cancel_pending", pdf_len: 0 });
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("reprint refusal, 3-attempt cap, concurrent double-click coalescing, and OAuth not_started preservation", async () => {
+  await sendOrder();
+  await sendOrder({ orderId: "order:cap", number: 1002 });
+  await sendOrder({ orderId: "order:coalesce", number: 1003 });
+  const boxId = await setUp();
+  const buy = async (orderId: string, shipId: string, tracking: string) => {
+    pbShipmentId = shipId;
+    pbTracking = tracking;
+    pdfFails = true;
+    const res = await call("POST", `/v1/admin/orders/${encodeURIComponent(orderId)}/labels`, { body: { version: 1, boxId, weightOz: 28, service: "PM", intent: "buy", by: "staff@example.test" } });
+    expect(res.status).toBe(201);
+    pdfFails = false;
+    return res.json.label.labelId as string;
+  };
+  const refusedId = await buy("order:abc", "SANDBOX-SHIPMENT-REFUSED", "TRACK-REFUSED");
+  const cappedId = await buy("order:cap", "SANDBOX-SHIPMENT-CAPPED", "TRACK-CAPPED");
+  const coalescedId = await buy("order:coalesce", "SANDBOX-SHIPMENT-COALESCE", "TRACK-COALESCE");
+  const postsBefore = shipmentPosts().length;
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 25 * 3_600_000;
+  try {
+    // 1) Permanent 404 refusal returns 410 immediately and exhausts further reprint calls.
+    pbReprint = () => Response.json({ errors: [{ message: "Shipment not found" }] }, { status: 404 });
+    const refusedFirst = await printThroughLink(refusedId);
+    expect(refusedFirst.status).toBe(410);
+    expect(await refusedFirst.text()).toContain("expired");
+    const refusedCalls = shipmentReprints().filter(c => c.path.endsWith("/SANDBOX-SHIPMENT-REFUSED")).length;
+    expect(refusedCalls).toBe(1);
+    const refusedSecond = await printThroughLink(refusedId);
+    expect(refusedSecond.status).toBe(410);
+    expect(shipmentReprints().filter(c => c.path.endsWith("/SANDBOX-SHIPMENT-REFUSED"))).toHaveLength(1);
+
+    // 2) OAuth failure (not_started) returns 503 without burning any of the 3 reprint attempts.
+    // Advance past the 10-hour cached OAuth token TTL so reprintShipment must call /oauth/token.
+    Date.now = () => realNow() + 36 * 3_600_000;
+    pbOauth = () => new Response("auth unavailable", { status: 503 });
+    pbReprint = () => Response.json({ errors: [{ message: "server busy" }] }, { status: 503 });
+    const oauthDown = await printThroughLink(cappedId);
+    expect(oauthDown.status).toBe(503);
+    expect(shipmentReprints().filter(c => c.path.endsWith("/SANDBOX-SHIPMENT-CAPPED"))).toHaveLength(0);
+    const attemptsAfterOauthFail = await runInDurableObject(shipStore(), async (_, state) =>
+      state.storage.sql.exec<{ pdf_reprint_attempts: number | null }>("SELECT pdf_reprint_attempts FROM labels WHERE label_id = ?", cappedId).one().pdf_reprint_attempts);
+    expect(attemptsAfterOauthFail ?? 0).toBe(0);
+    pbOauth = null;
+
+    // 3) Transient 503 counts each sent GET up to PB's 3-reprint cap, then returns 410 with 0 further PB calls.
+    expect((await printThroughLink(cappedId)).status).toBe(503);
+    expect((await printThroughLink(cappedId)).status).toBe(503);
+    expect((await printThroughLink(cappedId)).status).toBe(410);
+    expect(shipmentReprints().filter(c => c.path.endsWith("/SANDBOX-SHIPMENT-CAPPED"))).toHaveLength(3);
+    expect((await printThroughLink(cappedId)).status).toBe(410);
+    expect(shipmentReprints().filter(c => c.path.endsWith("/SANDBOX-SHIPMENT-CAPPED"))).toHaveLength(3);
+
+    // 4) Concurrent rapid double-clicks share one in-flight reprint call and burn only 1 attempt.
+    const entered = barrier();
+    const gate = barrier();
+    pbReprint = async shipmentId => {
+      entered.resolve();
+      await gate.promise;
+      return Response.json({
+        shipmentId,
+        documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", contents: REPRINT_LABEL_URL }],
+      });
+    };
+    const printA = (async () => { const r = await printThroughLink(coalescedId); return { status: r.status, text: await r.text() }; })();
+    const printB = (async () => { const r = await printThroughLink(coalescedId); return { status: r.status, text: await r.text() }; })();
+    try {
+      await entered.promise;
+    } finally {
+      gate.resolve();
+    }
+    const [resA, resB] = await Promise.all([printA, printB]);
+    expect(resA).toEqual({ status: 200, text: "%PDF-1.4 reprinted sandbox label" });
+    expect(resB).toEqual({ status: 200, text: "%PDF-1.4 reprinted sandbox label" });
+    expect(shipmentReprints().filter(c => c.path.endsWith("/SANDBOX-SHIPMENT-COALESCE"))).toHaveLength(1);
+    const attemptsCoalesced = await runInDurableObject(shipStore(), async (_, state) =>
+      state.storage.sql.exec<{ pdf_reprint_attempts: number | null }>("SELECT pdf_reprint_attempts FROM labels WHERE label_id = ?", coalescedId).one().pdf_reprint_attempts);
+    expect(attemptsCoalesced).toBe(1);
+
+    // Never bought any new shipment during any reprint flow.
+    expect(shipmentPosts()).toHaveLength(postsBefore);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("reprint URL is persisted before download so transient 503 retries that URL across DO recreation without burning another reprint", async () => {
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  expect(pdfGetsFor(LABEL_URL)).toBe(1);
+  expect(shipmentPosts()).toHaveLength(1);
+
+  const realNow = Date.now;
+  const baseNow = realNow();
+  const reprintNow = baseNow + 25 * 3_600_000;
+  Date.now = () => reprintNow;
+  try {
+    // Drop the expired original work row via alarm; alarm must never burn reprint attempts.
+    await makePdfRetryDue();
+    await runInDurableObject(shipStore(), async instance => { await instance.alarm(); });
+    expect(await pdfWorkRows()).toBe(0);
+    expect(shipmentReprints()).toHaveLength(0);
+
+    // 1) First Print after 24h expiry: PB reprint succeeds with REPRINT_LABEL_URL,
+    //    but downloading REPRINT_LABEL_URL fails with 503 -> returns 503 (not_ready),
+    //    counts 1 reprint attempt, and persists REPRINT_LABEL_URL + fresh 24h pdf_expires_at in SQLite.
+    const failedDownload = await printThroughLink(labelId);
+    expect(failedDownload.status).toBe(503);
+    expect(await failedDownload.text()).toContain("Label PDF not ready");
+    expect(shipmentReprints()).toHaveLength(1);
+    expect(pdfGetsFor(REPRINT_LABEL_URL)).toBe(1);
+
+    const persisted = await runInDurableObject(shipStore(), async (_, state) =>
+      state.storage.sql.exec<{ pdf_url: string | null; pdf_expires_at: number | null; pdf_reprint_attempts: number | null; pdf_len: number }>(
+        "SELECT pdf_url, pdf_expires_at, pdf_reprint_attempts, length(pdf) AS pdf_len FROM labels WHERE label_id = ?", labelId).one());
+    expect(persisted).toEqual({
+      pdf_url: REPRINT_LABEL_URL,
+      pdf_expires_at: reprintNow + 24 * 3_600_000,
+      pdf_reprint_attempts: 1,
+      pdf_len: 0,
+    });
+    expect(await pdfWorkRows()).toBe(1);
+
+    // 2) Three more Prints while the PDF host is still returning 503 retry the persisted
+    //    REPRINT_LABEL_URL directly without burning any additional Pitney Bowes reprints or returning 410.
+    for (let retry = 2; retry <= 4; retry++) {
+      Date.now = () => reprintNow + retry * 10_000;
+      const stillUnavailable = await printThroughLink(labelId);
+      expect(stillUnavailable.status).toBe(503);
+      expect(shipmentReprints()).toHaveLength(1);
+      expect(pdfGetsFor(REPRINT_LABEL_URL)).toBe(retry);
+    }
+
+    // 3) PDF host recovers; simulate Durable Object recreation (fresh StoreShipping over the same SQLite DB)
+    //    and print again: retries the persisted REPRINT_LABEL_URL directly with 0 extra PB reprint calls!
+    pdfFails = false;
+    Date.now = () => reprintNow + 60_000;
+    const recoveredBytes = await runInDurableObject(shipStore(), async (_, state) => {
+      const recreated = new StoreShipping(state, configured());
+      return recreated.labelPdf(labelId);
+    });
+    expect(typeof recoveredBytes === "string" || recoveredBytes === null).toBe(false);
+    expect(new TextDecoder().decode(new Uint8Array(recoveredBytes as ArrayBuffer))).toBe("%PDF-1.4 reprinted sandbox label");
+    expect(shipmentReprints()).toHaveLength(1);
+    expect(pdfGetsFor(REPRINT_LABEL_URL)).toBe(5);
+    expect(await pdfWorkRows()).toBe(0);
+
+    const afterRecovery = await runInDurableObject(shipStore(), async (_, state) =>
+      state.storage.sql.exec<{ pdf_reprint_attempts: number | null; pdf_len: number }>(
+        "SELECT pdf_reprint_attempts, length(pdf) AS pdf_len FROM labels WHERE label_id = ?", labelId).one());
+    expect(afterRecovery.pdf_reprint_attempts).toBe(1);
+    expect(afterRecovery.pdf_len).toBeGreaterThan(0);
+
+    // 4) Subsequent Print through the HTTP link serves from SQLite with 0 downloads and 0 reprints.
+    const cached = await printThroughLink(labelId);
+    expect(cached.status).toBe(200);
+    expect(cached.headers.get("content-type")).toBe("application/pdf");
+    expect(await cached.text()).toBe("%PDF-1.4 reprinted sandbox label");
+    expect(shipmentReprints()).toHaveLength(1);
+    expect(pdfGetsFor(REPRINT_LABEL_URL)).toBe(5);
+    expect(shipmentPosts()).toHaveLength(1);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("3rd reprint URL with transient 503 download still recovers across DO recreation without exhausting into 410, and only reprints again if a persisted reprint URL later expires", async () => {
+  await sendOrder();
+  await sendOrder({ orderId: "order:reprint-reexpire", number: 1004 });
+  const boxId = await setUp();
+  const buy = async (orderId: string, shipId: string, tracking: string) => {
+    pbShipmentId = shipId;
+    pbTracking = tracking;
+    pdfFails = true;
+    const res = await call("POST", `/v1/admin/orders/${encodeURIComponent(orderId)}/labels`, { body: { version: 1, boxId, weightOz: 28, service: "PM", intent: "buy", by: "staff@example.test" } });
+    expect(res.status).toBe(201);
+    return res.json.label.labelId as string;
+  };
+  const thirdAttemptId = await buy("order:abc", "SANDBOX-SHIPMENT-THIRD", "TRACK-THIRD");
+  const reexpireId = await buy("order:reprint-reexpire", "SANDBOX-SHIPMENT-REEXPIRE", "TRACK-REEXPIRE");
+
+  const realNow = Date.now;
+  const baseNow = realNow();
+  const t25h = baseNow + 25 * 3_600_000;
+  Date.now = () => t25h;
+  try {
+    // Part A: 3rd-attempt edge case:
+    //   Attempts 1 and 2 fail at PB (503).
+    pbReprint = () => Response.json({ errors: [{ message: "server busy" }] }, { status: 503 });
+    expect((await printThroughLink(thirdAttemptId)).status).toBe(503);
+    expect((await printThroughLink(thirdAttemptId)).status).toBe(503);
+    expect(shipmentReprints().filter(c => c.path.endsWith("/SANDBOX-SHIPMENT-THIRD"))).toHaveLength(2);
+
+    //   Attempt 3 succeeds at PB with REPRINT_LABEL_URL, but the PDF host transiently returns 503.
+    //   Must return 503 (NOT 410!) because the 3rd reprint URL is persisted and still valid!
+    pbReprint = shipmentId => Response.json({
+      shipmentId,
+      documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: REPRINT_LABEL_URL }],
+    });
+    pdfFails = true;
+    const thirdTransient = await printThroughLink(thirdAttemptId);
+    expect(thirdTransient.status).toBe(503);
+    expect(await thirdTransient.text()).toContain("Label PDF not ready");
+    expect(shipmentReprints().filter(c => c.path.endsWith("/SANDBOX-SHIPMENT-THIRD"))).toHaveLength(3);
+    expect(pdfGetsFor(REPRINT_LABEL_URL)).toBe(1);
+
+    //   PDF host recovers and DO is recreated -> Print recovers from the persisted 3rd reprint URL with 0 extra reprints!
+    pdfFails = false;
+    Date.now = () => t25h + 60_000;
+    const recovered = await runInDurableObject(shipStore(), async (_, state) => {
+      const recreated = new StoreShipping(state, configured());
+      return recreated.labelPdf(thirdAttemptId);
+    });
+    expect(typeof recovered === "string" || recovered === null).toBe(false);
+    expect(new TextDecoder().decode(new Uint8Array(recovered as ArrayBuffer))).toBe("%PDF-1.4 reprinted sandbox label");
+    expect(shipmentReprints().filter(c => c.path.endsWith("/SANDBOX-SHIPMENT-THIRD"))).toHaveLength(3);
+    expect(pdfGetsFor(REPRINT_LABEL_URL)).toBe(2);
+
+    //   Subsequent HTTP print uses cached SQLite bytes with 0 extra downloads or reprints.
+    const cachedThird = await printThroughLink(thirdAttemptId);
+    expect(cachedThird.status).toBe(200);
+    expect(await cachedThird.text()).toBe("%PDF-1.4 reprinted sandbox label");
+    expect(shipmentReprints().filter(c => c.path.endsWith("/SANDBOX-SHIPMENT-THIRD"))).toHaveLength(3);
+    expect(pdfGetsFor(REPRINT_LABEL_URL)).toBe(2);
+
+    // Part B: If a persisted reprint URL itself expires (>24h after reprint), a later Print requests a 2nd reprint.
+    Date.now = () => t25h;
+    pdfFails = true;
+    pbReprint = shipmentId => Response.json({
+      shipmentId,
+      documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: REPRINT_LABEL_URL }],
+    });
+    expect((await printThroughLink(reexpireId)).status).toBe(503);
+    expect(shipmentReprints().filter(c => c.path.endsWith("/SANDBOX-SHIPMENT-REEXPIRE"))).toHaveLength(1);
+
+    // Still inside the 1st reprint URL's 24h window: another failed Print retries REPRINT_LABEL_URL without a 2nd reprint.
+    Date.now = () => t25h + 12 * 3_600_000;
+    expect((await printThroughLink(reexpireId)).status).toBe(503);
+    expect(shipmentReprints().filter(c => c.path.endsWith("/SANDBOX-SHIPMENT-REEXPIRE"))).toHaveLength(1);
+
+    // 25h after the 1st reprint: the 1st reprint URL expired, so now Print requests a 2nd reprint and caches it.
+    Date.now = () => t25h + 25 * 3_600_000;
+    pdfFails = false;
+    pbReprint = shipmentId => Response.json({
+      shipmentId,
+      documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: REPRINT_LABEL_URL_B }],
+    });
+    const secondReprint = await printThroughLink(reexpireId);
+    expect(secondReprint.status).toBe(200);
+    expect(await secondReprint.text()).toBe("%PDF-1.4 second reprinted sandbox label");
+    expect(shipmentReprints().filter(c => c.path.endsWith("/SANDBOX-SHIPMENT-REEXPIRE"))).toHaveLength(2);
+    expect(pdfGetsFor(REPRINT_LABEL_URL_B)).toBe(1);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("completed order with expired pdf_url still recovers its existing bought label PDF via Reprint Shipment", async () => {
+  pdfFails = true;
+  const labelId = await buySandboxLabel();
+  expect(shipmentPosts()).toHaveLength(1);
+  pdfFails = false;
+
+  // Commerce picks up and acknowledges the label, then completes the order (version 2).
+  const events = await call("GET", "/v1/labels", { scope: "ship:orders" });
+  expect(events.status).toBe(200);
+  expect(events.json).toHaveLength(1);
+  expect((await call("POST", "/v1/labels/ack", { scope: "ship:orders", body: { eventId: events.json[0].eventId } })).status).toBe(200);
+  await sendOrder({
+    version: 2, status: "completed",
+    completed: { at: new Date().toISOString(), carrier: "USPS", tracking: "SANDBOX-TRACKING-A" },
+  });
+
+  // 25 hours later, original pdf_url expired; printing the completed order's label reprints and caches it without buying a new label.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 25 * 3_600_000;
+  try {
+    const printed = await printThroughLink(labelId);
+    expect(printed.status).toBe(200);
+    expect(printed.headers.get("content-type")).toBe("application/pdf");
+    expect(await printed.text()).toBe("%PDF-1.4 reprinted sandbox label");
+    expect(shipmentReprints()).toHaveLength(1);
+    expect(shipmentPosts()).toHaveLength(1);
+
+    // Second print serves directly from SQLite with zero carrier calls.
+    const again = await printThroughLink(labelId);
+    expect(again.status).toBe(200);
+    expect(await again.text()).toBe("%PDF-1.4 reprinted sandbox label");
+    expect(shipmentReprints()).toHaveLength(1);
+    expect(shipmentPosts()).toHaveLength(1);
+  } finally {
+    Date.now = realNow;
+  }
 });
 
 test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed tracking match, backfill polled recovery, and O(1) recordLabel", async () => {

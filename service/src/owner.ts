@@ -141,7 +141,7 @@ async function labelPdf(store: Store, labelId: string, site?: string): Promise<R
     return messagePage("Label cancelled", "This label was cancelled and cannot be printed. Buy a new label on the order if you need one.", back, 409);
   }
   if (pdf === "not_ready") return messagePage("Label PDF not ready", "The label is bought, but Ship could not download its PDF from Pitney Bowes yet. Try again in a minute.", undefined, 503);
-  if (pdf === "expired") return messagePage("Label PDF link expired", "Pitney Bowes's download link expired before Ship saved a copy. Return to the order and check its status. Ship cannot buy a replacement for a completed order. Only consider cancelling if the order is still processing and the parcel has not been mailed.", undefined, 410);
+  if (pdf === "expired") return messagePage("Label PDF link expired", "Pitney Bowes's download link expired before Ship saved a copy, and Pitney Bowes could not reprint it. Return to the order and check its status. Ship cannot buy a replacement for a completed order. Only consider cancelling if the order is still processing and the parcel has not been mailed.", undefined, 410);
   return new Response(pdf, { headers: {
     "content-type": "application/pdf", "content-disposition": `inline; filename="label-${labelId.replace(/[^A-Za-z0-9_-]/g, "")}.pdf"`,
     "cache-control": "private, no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",

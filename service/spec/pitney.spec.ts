@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { buy, findPurchase, PitneyError, voidLabel, PB_SANDBOX_LABEL_HOST, PB_SANDBOX_ORIGIN, type PbShipment } from "../src/pitney";
+import { buy, findPurchase, PitneyError, reprintShipment, voidLabel, PB_SANDBOX_LABEL_HOST, PB_SANDBOX_ORIGIN, type PbShipment } from "../src/pitney";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -222,5 +222,106 @@ test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth
   ] as const) {
     answer = () => Response.json(confirmed, { status: httpStatus });
     await expect(voidLabel(config, "shipment-1"), `${httpStatus} ${JSON.stringify(confirmed)}`).resolves.toBe(expected);
+  }
+});
+
+test("reprintShipment: parses URL and base64 PDFs, validates host and shipmentId, and classifies errors", async () => {
+  const config = { apiKey: `reprint-key-${crypto.randomUUID()}`, apiSecret: "synthetic-value", shipperId: "synthetic-shipper", origin: PB_SANDBOX_ORIGIN };
+  const labelUrl = `https://${PB_SANDBOX_LABEL_HOST}/usps/sample/outbound/label/reprint.pdf`;
+  const pdfBase64 = btoa("%PDF-1.4 reprinted bytes");
+  let oauthCount = 0;
+  let oauthFails = false;
+  let seenUrls: URL[] = [];
+  let answer: () => Response | Promise<Response> = () => Response.json({
+    shipmentId: "shipment-1",
+    documents: [
+      { type: "RECEIPT", contentType: "URL", fileFormat: "PDF", contents: `https://${PB_SANDBOX_LABEL_HOST}/receipt.pdf` },
+      { type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", contents: labelUrl },
+    ],
+  });
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const req = new Request(input, init);
+    const url = new URL(req.url);
+    if (url.pathname === "/oauth/token") {
+      oauthCount++;
+      if (oauthFails) return new Response("auth down", { status: 503 });
+      return Response.json({ access_token: `synthetic-pb-pass-${oauthCount}`, expiresIn: 3600 });
+    }
+    expect(req.method).toBe("GET");
+    seenUrls.push(url);
+    return answer();
+  });
+
+  // URL document skips RECEIPT and returns SHIPPING_LABEL with carrier query param.
+  await expect(reprintShipment(config, "shipment-1")).resolves.toEqual({ kind: "url", url: labelUrl });
+  expect(seenUrls.at(-1)?.pathname).toBe("/shippingservices/v1/shipments/shipment-1");
+  expect(seenUrls.at(-1)?.searchParams.get("carrier")).toBe("USPS");
+
+  // Custom carrier is normalized and passed through.
+  answer = () => Response.json({
+    shipmentId: "ship/1",
+    documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", contents: labelUrl }],
+  });
+  await expect(reprintShipment(config, "ship/1", " usps ")).resolves.toEqual({ kind: "url", url: labelUrl });
+  expect(seenUrls.at(-1)?.pathname).toBe("/shippingservices/v1/shipments/ship%2F1");
+  expect(seenUrls.at(-1)?.searchParams.get("carrier")).toBe("USPS");
+
+  // BASE64 PDF via contents and via single-page pages[0].contents.
+  answer = () => Response.json({
+    shipmentId: "shipment-1",
+    documents: [{ type: "SHIPPING_LABEL", contentType: "BASE64", fileFormat: "PDF", contents: pdfBase64 }],
+  });
+  const direct = await reprintShipment(config, "shipment-1");
+  expect(direct.kind).toBe("bytes");
+  expect(new TextDecoder().decode(direct.kind === "bytes" ? direct.bytes : new Uint8Array())).toBe("%PDF-1.4 reprinted bytes");
+
+  answer = () => Response.json({
+    shipmentId: "shipment-1",
+    documents: [{ type: "SHIPPING_LABEL", contentType: "BASE64", fileFormat: "PDF", pages: [{ contents: pdfBase64 }] }],
+  });
+  const paged = await reprintShipment(config, "shipment-1");
+  expect(paged.kind).toBe("bytes");
+  expect(new TextDecoder().decode(paged.kind === "bytes" ? paged.bytes : new Uint8Array())).toBe("%PDF-1.4 reprinted bytes");
+
+  // Permanent 4xx refusals (excluding 401/408/429) throw kind "refused".
+  for (const status of [400, 403, 404, 410, 422]) {
+    answer = () => Response.json({ errors: [{ message: "Reprint unavailable" }] }, { status });
+    await expect(reprintShipment(config, "shipment-1"), `HTTP ${status}`).rejects.toMatchObject({ kind: "refused" });
+  }
+
+  // 401 clears cached token and throws "not_started" so the next call re-authenticates.
+  const oauthBefore401 = oauthCount;
+  answer = () => Response.json({ errors: [{ message: "expired token" }] }, { status: 401 });
+  await expect(reprintShipment(config, "shipment-1")).rejects.toMatchObject({ kind: "not_started" });
+  answer = () => Response.json({
+    shipmentId: "shipment-1",
+    documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", contents: labelUrl }],
+  });
+  await expect(reprintShipment(config, "shipment-1")).resolves.toEqual({ kind: "url", url: labelUrl });
+  expect(oauthCount).toBe(oauthBefore401 + 1);
+
+  // OAuth failure before sending GET throws "not_started" without calling /v1/shipments.
+  const callsBeforeOauthFail = seenUrls.length;
+  const freshConfig = { ...config, apiKey: `reprint-key-fail-${crypto.randomUUID()}` };
+  oauthFails = true;
+  await expect(reprintShipment(freshConfig, "shipment-1")).rejects.toMatchObject({ kind: "not_started" });
+  expect(seenUrls.length).toBe(callsBeforeOauthFail);
+  oauthFails = false;
+
+  // Transient failures and malformed/untrusted 200 payloads throw "unknown".
+  for (const bad of [
+    () => Response.json({}, { status: 408 }),
+    () => Response.json({}, { status: 429 }),
+    () => Response.json({}, { status: 503 }),
+    () => { throw new TypeError("fetch failed"); },
+    () => Response.json({ shipmentId: "other-shipment", documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", contents: labelUrl }] }),
+    () => Response.json({ shipmentId: "shipment-1", documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", contents: "https://evil.example/label.pdf" }] }),
+    () => Response.json({ shipmentId: "shipment-1", documents: [{ type: "SHIPPING_LABEL", contentType: "BASE64", fileFormat: "PDF", contents: btoa("not a pdf") }] }),
+    () => Response.json({ shipmentId: "shipment-1", documents: [{ type: "SHIPPING_LABEL", contentType: "BASE64", fileFormat: "PDF", pages: [{ contents: pdfBase64 }, { contents: pdfBase64 }] }] }),
+    () => Response.json({ shipmentId: "shipment-1", errors: [{ message: "bad" }], documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", contents: labelUrl }] }),
+    () => Response.json({ shipmentId: "shipment-1", documents: [] }),
+  ]) {
+    answer = bad;
+    await expect(reprintShipment(config, "shipment-1")).rejects.toMatchObject({ kind: "unknown" });
   }
 });
