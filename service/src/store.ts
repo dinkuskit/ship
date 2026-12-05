@@ -3,7 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import { ok, ServiceError, toOutcome, type Outcome } from "./errors.js";
 import { labelAddress, type LabelAddress } from "./address.js";
 import { NOT_ONE_LINE, parseShipOrder, type ShipOrder } from "./order.js";
-import { authorizeMerchant, buy, downloadPdf, findPurchase, newTransactionId, PitneyError, pitneyConfig, quote, voidLabel, type PbConfig, type PbLabel, type PbShipment } from "./pitney.js";
+import { authorizeMerchant, buy, downloadPdf, findPurchase, newTransactionId, PitneyError, pitneyConfig, quote, reprintShipment, voidLabel, type PbConfig, type PbLabel, type PbReprintDocument, type PbShipment } from "./pitney.js";
 import { practiceLabelPdf } from "./practice-pdf.js";
 import { DEFAULT_FROM, shippedEmail } from "./shipped-email.js";
 import { GRACE_SECONDS, REFRESH_SECONDS } from "./session.js";
@@ -122,6 +122,8 @@ const EMAILS_PER_ALARM = 25;
 const TRACKING_RETRY_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000, 12 * 3_600_000];
 /** How long Pitney Bowes keeps a bought label's original PDF link (provider-pdf-qualification). */
 export const LABEL_PDF_WINDOW_MS = 24 * 3_600_000;
+/** Pitney Bowes allows at most three reprint calls per bought shipment (GET /v1/shipments/{shipmentId}). */
+export const MAX_PDF_REPRINTS = 3;
 /** Waits between background tries at that original link; after the last one Ship gives up, still inside its 24 hours. */
 const PDF_RETRY_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000, 6 * 3_600_000, 12 * 3_600_000];
 const PDFS_PER_ALARM = 25;
@@ -182,7 +184,7 @@ function historyCursor(value: string): { createdAt: string; labelId: string } {
 }
 
 /** Columns labels gained with Pitney Bowes postage; a store made before then gets them added once. */
-const LABEL_COLUMNS = { price_cents: "INTEGER", shipment_id: "TEXT", pdf_url: "TEXT", pdf_expires_at: "INTEGER", refund: "TEXT", delivery_state: "TEXT", delivery_at: "TEXT", delivery_note: "TEXT" } as const;
+const LABEL_COLUMNS = { price_cents: "INTEGER", shipment_id: "TEXT", pdf_url: "TEXT", pdf_expires_at: "INTEGER", refund: "TEXT", delivery_state: "TEXT", delivery_at: "TEXT", delivery_note: "TEXT", pdf_reprint_attempts: "INTEGER" } as const;
 
 /**
  * When a label's original Pitney Bowes PDF link stops working: the deadline kept
@@ -635,6 +637,8 @@ export interface LabelEvent {
   tracking: string;
 }
 
+export type LabelPdfResult = ArrayBuffer | Uint8Array | "not_ready" | "expired" | "cancel_pending" | "cancelled" | null;
+
 /**
  * One store's shipping: the latest version of each Commerce order and the
  * labels Commerce has not picked up yet. One Durable Object per store id, so
@@ -644,6 +648,8 @@ export class StoreShipping extends DurableObject<Env> {
   private readonly sql: SqlStorage;
   /** Cancels in progress, by label, so a second press waits for the first. */
   private readonly cancels = new Map<string, Promise<Outcome>>();
+  /** Reprint fallbacks in progress, by label, so rapid or concurrent prints share one carrier call. */
+  private readonly pdfReprints = new Map<string, Promise<LabelPdfResult>>();
   /** Allow only one active carrier lookup per purchase, not one per browser tab. */
   private readonly purchaseLookups = new Set<string>();
   private readonly purchaseWrites = new Set<string>();
@@ -2308,49 +2314,134 @@ export class StoreShipping extends DurableObject<Env> {
 
   /**
    * The label's PDF; "not_ready" when Pitney Bowes's copy could not be downloaded
-   * yet, and "expired" when Ship holds no copy and the original link's 24 hours
-   * have passed, so no later try can succeed. "cancel_pending" (ship#119) and
-   * "cancelled": the label may already be voided or has been voided, so its PDF
-   * is never handed out, even to a print link issued before the cancel started;
-   * a copy Ship already holds prints at any age for a live bought label.
+   * yet, and "expired" when Ship holds no copy, the original link's 24 hours have
+   * passed, and Pitney Bowes cannot reprint the shipment (or its three-reprint cap
+   * is spent). "cancel_pending" (ship#119) and "cancelled": the label may already
+   * be voided or has been voided, so its PDF is never handed out, even to a print
+   * link issued before the cancel started; a copy Ship already holds prints at any
+   * age for a live bought label with zero carrier calls.
    */
-  async labelPdf(labelId: string): Promise<ArrayBuffer | Uint8Array | "not_ready" | "expired" | "cancel_pending" | "cancelled" | null> {
+  async labelPdf(labelId: string): Promise<LabelPdfResult> {
     await this.admitLabel(labelId);
-    const row = this.sql.exec<{ pdf: ArrayBuffer; pdf_url: string | null; status: Label["status"]; created_at: string; pdf_expires_at: number | null }>(
-      "SELECT pdf, pdf_url, status, created_at, pdf_expires_at FROM labels WHERE label_id = ?", labelId).toArray()[0];
+    const row = this.sql.exec<{ pdf: ArrayBuffer; pdf_url: string | null; status: Label["status"]; created_at: string; pdf_expires_at: number | null; shipment_id: string | null }>(
+      "SELECT pdf, pdf_url, status, created_at, pdf_expires_at, shipment_id FROM labels WHERE label_id = ?", labelId).toArray()[0];
     if (!row) return null;
     if (row.status === "cancel_pending") return "cancel_pending";
     if (row.status === "cancelled") return "cancelled";
     if (row.pdf.byteLength > 0) return row.pdf;
-    if (!row.pdf_url || row.status !== "bought") return "not_ready";
+    if (row.status !== "bought") return "not_ready";
+    if (!row.pdf_url && !row.shipment_id) return "not_ready";
     const expiresAt = pdfExpiryMs(row.created_at, row.pdf_expires_at);
-    if (expiresAt === null || Date.now() >= expiresAt) return "expired";
-    try {
-      const pdf = await downloadPdf(row.pdf_url);
-      // The download await lets a cancel land meanwhile, so re-read the status before storing or serving the bytes, with no await in between.
-      const current = this.sql.exec<{ status: Label["status"] }>("SELECT status FROM labels WHERE label_id = ?", labelId).toArray()[0];
-      if (!current) return null;
-      if (current.status === "cancel_pending") return "cancel_pending";
-      if (current.status === "cancelled") return "cancelled";
-      if (current.status !== "bought") return "not_ready";
-      this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status = 'bought'", pdf, labelId);
-      this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", labelId);
-      return pdf;
-    } catch {
-      // A concurrent cancel may have landed while the PDF download failed, so re-read status before reporting not_ready or re-queueing.
-      const current = this.sql.exec<{ status: Label["status"] }>("SELECT status FROM labels WHERE label_id = ?", labelId).toArray()[0];
-      if (!current) return null;
-      if (current.status === "cancel_pending") return "cancel_pending";
-      if (current.status === "cancelled") return "cancelled";
-      if (current.status !== "bought") return "not_ready";
-      if (Date.now() >= expiresAt) {
+    if (row.pdf_url && expiresAt !== null && Date.now() < expiresAt) {
+      try {
+        const pdf = await downloadPdf(row.pdf_url);
+        // The download await lets a cancel land meanwhile, so re-read the status before storing or serving the bytes, with no await in between.
+        const current = this.sql.exec<{ status: Label["status"] }>("SELECT status FROM labels WHERE label_id = ?", labelId).toArray()[0];
+        if (!current) return null;
+        if (current.status === "cancel_pending") return "cancel_pending";
+        if (current.status === "cancelled") return "cancelled";
+        if (current.status !== "bought") return "not_ready";
+        this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status = 'bought'", pdf, labelId);
         this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", labelId);
+        return pdf;
+      } catch {
+        // A concurrent cancel may have landed while the PDF download failed, so re-read status before reporting not_ready or re-queueing.
+        const current = this.sql.exec<{ status: Label["status"] }>("SELECT status FROM labels WHERE label_id = ?", labelId).toArray()[0];
+        if (!current) return null;
+        if (current.status === "cancel_pending") return "cancel_pending";
+        if (current.status === "cancelled") return "cancelled";
+        if (current.status !== "bought") return "not_ready";
+        if (Date.now() < expiresAt) {
+          // Opening Print without luck still leaves the background retry running.
+          await this.queueLabelPdf(labelId, expiresAt);
+          return "not_ready";
+        }
+        this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", labelId);
+        return this.reprintLabelPdf(labelId);
+      }
+    }
+    this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", labelId);
+    return this.reprintLabelPdf(labelId);
+  }
+
+  /**
+   * Falls back to Pitney Bowes's Reprint Shipment API (GET /v1/shipments/{shipmentId})
+   * when a bought label has no local PDF and its original 24-hour link is missing or
+   * expired. Never buys a new label, coalesces concurrent requests per label, and
+   * enforces Pitney Bowes's three-reprint cap durably in SQLite.
+   */
+  private reprintLabelPdf(labelId: string): Promise<LabelPdfResult> {
+    const running = this.pdfReprints.get(labelId);
+    if (running) return running;
+    const pending = this.reprintLabelPdfOnce(labelId).finally(() => this.pdfReprints.delete(labelId));
+    this.pdfReprints.set(labelId, pending);
+    return pending;
+  }
+
+  private currentLabelPdfState(labelId: string): { bought: true } | { bought: false; result: LabelPdfResult } {
+    const current = this.sql.exec<{ status: Label["status"]; pdf: ArrayBuffer }>(
+      "SELECT status, pdf FROM labels WHERE label_id = ?", labelId).toArray()[0];
+    if (!current) return { bought: false, result: null };
+    if (current.status === "cancel_pending") return { bought: false, result: "cancel_pending" };
+    if (current.status === "cancelled") return { bought: false, result: "cancelled" };
+    if (current.pdf.byteLength > 0) return { bought: false, result: current.pdf };
+    if (current.status !== "bought") return { bought: false, result: "not_ready" };
+    return { bought: true };
+  }
+
+  private async reprintLabelPdfOnce(labelId: string): Promise<LabelPdfResult> {
+    const row = this.sql.exec<{ pdf: ArrayBuffer; status: Label["status"]; shipment_id: string | null; carrier: string; pdf_reprint_attempts: number | null }>(
+      "SELECT pdf, status, shipment_id, carrier, pdf_reprint_attempts FROM labels WHERE label_id = ?", labelId).toArray()[0];
+    if (!row) return null;
+    if (row.status === "cancel_pending") return "cancel_pending";
+    if (row.status === "cancelled") return "cancelled";
+    if (row.pdf.byteLength > 0) return row.pdf;
+    if (row.status !== "bought") return "not_ready";
+    const attempts = row.pdf_reprint_attempts ?? 0;
+    const config = pitneyConfig(this.env);
+    if (!row.shipment_id || !config || attempts >= MAX_PDF_REPRINTS) return "expired";
+    const nextAttempts = attempts + 1;
+    // Count the attempt before awaiting Pitney Bowes so an eviction mid-request never exceeds the 3-reprint cap.
+    this.sql.exec("UPDATE labels SET pdf_reprint_attempts = ? WHERE label_id = ? AND status = 'bought'", nextAttempts, labelId);
+    let doc: PbReprintDocument;
+    try {
+      doc = await reprintShipment(config, row.shipment_id, row.carrier);
+    } catch (error) {
+      const state = this.currentLabelPdfState(labelId);
+      if (!state.bought) return state.result;
+      if (error instanceof PitneyError && error.kind === "not_started") {
+        // OAuth failed (or token was rejected with 401) before PB processed the reprint; restore the attempt.
+        this.sql.exec("UPDATE labels SET pdf_reprint_attempts = CASE WHEN COALESCE(pdf_reprint_attempts, 0) > 0 THEN pdf_reprint_attempts - 1 ELSE 0 END WHERE label_id = ? AND status = 'bought'", labelId);
+        return "not_ready";
+      }
+      if (error instanceof PitneyError && error.kind === "refused") {
+        // PB refused the reprint (404, purged, cancelled, or cap reached); stop retrying and report expired.
+        this.sql.exec("UPDATE labels SET pdf_reprint_attempts = ? WHERE label_id = ? AND status = 'bought'", MAX_PDF_REPRINTS, labelId);
         return "expired";
       }
-      // Opening Print without luck still leaves the background retry running.
-      await this.queueLabelPdf(labelId, expiresAt);
-      return "not_ready";
+      return nextAttempts >= MAX_PDF_REPRINTS ? "expired" : "not_ready";
     }
+    // Re-read status before downloading a returned PDF URL so a concurrent cancel stops immediately.
+    const afterReprint = this.currentLabelPdfState(labelId);
+    if (!afterReprint.bought) return afterReprint.result;
+    let pdf: Uint8Array;
+    if (doc.kind === "bytes") {
+      pdf = doc.bytes;
+    } else {
+      try {
+        pdf = await downloadPdf(doc.url);
+      } catch {
+        const state = this.currentLabelPdfState(labelId);
+        if (!state.bought) return state.result;
+        return nextAttempts >= MAX_PDF_REPRINTS ? "expired" : "not_ready";
+      }
+    }
+    // Final synchronous check before persisting or serving bytes so a concurrent cancel is never overwritten.
+    const finalState = this.currentLabelPdfState(labelId);
+    if (!finalState.bought) return finalState.result;
+    this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status = 'bought'", pdf, labelId);
+    this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", labelId);
+    return pdf;
   }
 
   /**

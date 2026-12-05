@@ -32,6 +32,8 @@ export interface PbShipment {
   weightOz: number; lengthIn: number; widthIn: number; heightIn: number;
 }
 export interface PbLabel { shipmentId: string; tracking: string; priceCents: number; pdfUrl: string }
+/** A printable label PDF returned by Pitney Bowes's Reprint Shipment endpoint. */
+export type PbReprintDocument = { kind: "url"; url: string } | { kind: "bytes"; bytes: Uint8Array };
 /** A store owner's own PB postage account, as PB describes it once they connect it. */
 export interface PbMerchant { shipperId: string; company: string | null; email: string | null; accountNumber: string | null }
 /** What Ship already knows about the owner, filled into PB's sign-up form. */
@@ -555,6 +557,93 @@ export async function downloadPdf(url: string): Promise<Uint8Array> {
   } catch {
     throw new PitneyError("not_started", "Ship could not download the label PDF yet. Try again in a minute.");
   }
+}
+
+const MAX_PDF_BASE64_CHARS = Math.ceil(MAX_PDF_BYTES * 4 / 3) + 4;
+
+function decodePdfBase64(raw: string): Uint8Array | null {
+  const compact = raw.replace(/\s+/g, "");
+  if (!compact || compact.length > MAX_PDF_BASE64_CHARS || compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    return null;
+  }
+  let decoded: string;
+  try {
+    decoded = atob(compact);
+  } catch {
+    return null;
+  }
+  if (decoded.length < 5 || decoded.length > MAX_PDF_BYTES) return null;
+  const bytes = new Uint8Array(decoded.length);
+  for (let index = 0; index < decoded.length; index++) bytes[index] = decoded.charCodeAt(index);
+  if (new TextDecoder().decode(bytes.subarray(0, 5)) !== "%PDF-") return null;
+  return bytes;
+}
+
+function readReprintDocument(body: unknown, expectedShipmentId: string): PbReprintDocument | null {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
+  if (hasErrorPayload(body)) return null;
+  const value = body as Record<string, unknown>;
+  if (value.shipmentId !== undefined && value.shipmentId !== null) {
+    if (typeof value.shipmentId !== "string" || value.shipmentId !== expectedShipmentId) return null;
+  }
+  const documents = Array.isArray(value.documents) ? value.documents : [];
+  const shippingDocs = documents.filter((item): item is Record<string, unknown> =>
+    typeof item === "object" && item !== null && !Array.isArray(item)
+    && item.fileFormat === "PDF"
+    && (item.type === undefined || item.type === "SHIPPING_LABEL"),
+  );
+  const urlDoc = shippingDocs.find(item => item.contentType === "URL" && isLabelUrl(item.contents));
+  if (urlDoc) return { kind: "url", url: urlDoc.contents as string };
+  for (const item of shippingDocs) {
+    if (item.contentType !== "BASE64") continue;
+    if (typeof item.contents === "string") {
+      const bytes = decodePdfBase64(item.contents);
+      if (bytes) return { kind: "bytes", bytes };
+    }
+    if (Array.isArray(item.pages) && item.pages.length === 1) {
+      const page = item.pages[0] as Record<string, unknown> | null | undefined;
+      if (page && typeof page === "object" && typeof page.contents === "string") {
+        const bytes = decodePdfBase64(page.contents);
+        if (bytes) return { kind: "bytes", bytes };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Reprints an existing bought shipment's label PDF (GET /v1/shipments/{shipmentId}).
+ * Pitney Bowes allows at most three reprint calls per shipment and never buys new postage.
+ * - `not_started`: OAuth failed or PB rejected our token (401) before processing the reprint.
+ * - `refused`: PB answered 4xx (e.g. 404 not found, 400/403/422 cap reached or voided).
+ * - `unknown`: the GET was sent and failed transiently (network, timeout, 408, 429, 5xx) or
+ *   returned no usable PDF document; PB may have counted one of the three reprint attempts.
+ */
+export async function reprintShipment(config: PbConfig, shipmentId: string, carrier = "USPS"): Promise<PbReprintDocument> {
+  const normalizedCarrier = carrier.trim().toUpperCase() || "USPS";
+  // Sign in before sending the GET so an auth outage never counts as a reprint attempt.
+  await accessToken(config);
+  let response: Response;
+  try {
+    response = await call(config, "GET", `/v1/shipments/${encodeURIComponent(shipmentId)}?carrier=${encodeURIComponent(normalizedCarrier)}`);
+  } catch (error) {
+    if (error instanceof PitneyError) throw error;
+    throw new PitneyError("unknown", "Ship asked Pitney Bowes to reprint this label but got no answer.");
+  }
+  if (response.status === 401) {
+    if (cachedToken?.key === config.apiKey) cachedToken = undefined;
+    throw new PitneyError("not_started", "Ship could not sign in to Pitney Bowes. Try again in a minute.");
+  }
+  const answer = await readJson(response);
+  if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+    throw new PitneyError("refused", refusalText(answer));
+  }
+  if (response.ok) {
+    const doc = readReprintDocument(answer, shipmentId);
+    if (doc) return doc;
+  }
+  console.error("ship pitney reprint unconfirmed", JSON.stringify({ status: response.status }));
+  throw new PitneyError("unknown", "Pitney Bowes did not return a printable label PDF.");
 }
 
 /**

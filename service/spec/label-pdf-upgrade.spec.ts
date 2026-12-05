@@ -70,6 +70,7 @@ beforeEach(async () => {
       });
     }
     if (method === "DELETE" && path.startsWith("/shippingservices/v1/shipments/")) return Response.json({ carrier: "USPS", status: "INITIATED", totalCarrierCharge: 9.35 });
+    if (method === "GET" && path.startsWith("/shippingservices/v1/shipments/")) return Response.json({ errors: [{ message: "Shipment not found" }] }, { status: 404 });
     throw new Error(`unexpected Pitney Bowes call ${method} ${path}`);
   });
 });
@@ -152,8 +153,8 @@ function createV031Schema(sql: SqlStorage): void {
 }
 
 const V031_LABEL_COLUMNS = ["label_id", "order_id", "version", "test", "service", "box", "weight_oz", "carrier", "tracking", "pdf", "status", "created_by", "created_at", "cancelled_at", "price_cents", "shipment_id", "pdf_url", "refund", "delivery_state", "delivery_at", "delivery_note"];
-// ALTER TABLE appends, so the upgrade's new column lands after the earlier revision's columns.
-const CURRENT_LABEL_COLUMNS = [...V031_LABEL_COLUMNS, "pdf_expires_at"];
+// ALTER TABLE appends, so the upgrade's new columns land after the earlier revision's columns.
+const CURRENT_LABEL_COLUMNS = [...V031_LABEL_COLUMNS, "pdf_expires_at", "pdf_reprint_attempts"];
 const V031_PURCHASE_COLUMNS = ["transaction_id", "order_id", "version", "service", "box", "weight_oz", "state", "created_by", "created_at", "test"];
 const CURRENT_PURCHASE_COLUMNS = [...V031_PURCHASE_COLUMNS, "retry_id", "retry_version", "retry_ship_from", "shipper_id", "carrier_origin"];
 const V031_LABEL_EVENT_COLUMNS = ["seq", "event_id", "order_id", "version", "carrier", "tracking", "created_at", "acked_at"];
@@ -251,7 +252,7 @@ test("current initialization runs against v0.3.1 storage with settings and label
     expect(tableInfo(sql, "purchases")).toEqual(CURRENT_PURCHASE_COLUMNS);
     expect(tableInfo(sql, "label_events")).toEqual(CURRENT_LABEL_EVENT_COLUMNS);
     expect(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'label_pdf_work'").one().n).toBe(1);
-    expect(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM labels WHERE pdf_expires_at IS NOT NULL").one().n).toBe(0);
+    expect(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM labels WHERE pdf_expires_at IS NOT NULL OR pdf_reprint_attempts IS NOT NULL").one().n).toBe(0);
     initializeStoreSchema(sql);
     expect(tableInfo(sql, "labels")).toEqual(CURRENT_LABEL_COLUMNS);
     expect(tableInfo(sql, "purchases")).toEqual(CURRENT_PURCHASE_COLUMNS);
@@ -337,15 +338,17 @@ test("current initialization runs against v0.3.1 storage with settings and label
   }
   expect(pdfGets).toBe(3);
 
-  // A label whose link expired before the upgrade stays expired: Print says so
-  // with a 410, and no download is attempted.
+  // A label whose link expired before the upgrade tries Reprint Shipment once,
+  // falls back cleanly to 410 when Pitney Bowes refuses, and never calls PB again on repeat Print.
   expect(await store.labelPdf(expired.labelId)).toBe("expired");
+  const reprintsAfterFirst = pbCalls.filter(c => c.method === "GET" && c.path === `/shippingservices/v1/shipments/${expired.shipmentId}`).length;
+  expect(reprintsAfterFirst).toBe(1);
   const expiredPrint = await printThroughLink(expired.labelId);
   expect(expiredPrint.status).toBe(410);
   expect(await expiredPrint.text()).toContain("expired");
+  expect(pbCalls.filter(c => c.method === "GET" && c.path === `/shippingservices/v1/shipments/${expired.shipmentId}`)).toHaveLength(1);
   expect(pdfGets).toBe(3);
 
   // Nothing in this whole upgrade path ever bought a label.
   expect(pbCalls.filter(c => c.method === "POST" && c.path === "/shippingservices/v1/shipments")).toEqual([]);
-  expect(pbCalls).toEqual([]);
 });
