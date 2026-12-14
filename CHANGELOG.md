@@ -1,5 +1,53 @@
 # @dinkuskit/ship
 
+## 0.4.0
+
+### Minor Changes
+
+- [#101](https://github.com/dinkuskit/ship/pull/101) [`1582781`](https://github.com/dinkuskit/ship/commit/1582781770897bbb52ae99db95bd43749c3ad972) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - The Shipments page offers **Finish setup** when the store is already connected to DinkusKit: one press by an Administrator, no second approval at DinkusKit.com, and Ship turns on. The orders page says which business the store is connected to and which DinkusKit plugins share it, and uninstalling Ship cancels only its own DinkusKit key. A store whose Ship is off at DinkusKit.com is asked to press Connect again, which turns it on. Needs DinkusKit.com with the Finish setup routes; until then the page shows Connect as before.
+
+- [#98](https://github.com/dinkuskit/ship/pull/98) [`22a564e`](https://github.com/dinkuskit/ship/commit/22a564ef731dfdf51328b2c597aee80900d4ac00) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Lay out the Shipments page like the Commerce order page: To ship, Fix address and On the way counts above a list whose order number opens the order; an order page with Ship to beside the package or label, an Items table with weights in pounds and ounces, USPS services listed with their prices, statuses marked with a coloured dot, and every label in one Labels table.
+
+- [#102](https://github.com/dinkuskit/ship/pull/102) [`b526a66`](https://github.com/dinkuskit/ship/commit/b526a6662448659d93c16e6daecd8ae880f38798) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Add a Shipping settings page to the Store folder (Administrators only): the ship-from address, the Pitney Bowes postage account (sign-up link, connect with username and password, disconnect), the shipped email's reply-to address and box sizes, saved on hosted Ship. The Shipments page gains Label history, every label the store bought, 50 at a time. No new permission or host; until ship.dinkuskit.com has the new routes both link to Ship's own pages.
+
+### Patch Changes
+
+- [#113](https://github.com/dinkuskit/ship/pull/113) [`7fa9e65`](https://github.com/dinkuskit/ship/commit/7fa9e65095714153032f3547847a1da5b78334c3) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Hosted Ship: refuse labels for territory and military ZIP codes whatever state was typed, cancel a label only once when Cancel label is pressed twice, give the DinkusKit.com token check 10 seconds, keep one tracking update that cannot be recorded from failing the rest, and treat a status like "constructor" as unknown.
+
+- [#120](https://github.com/dinkuskit/ship/pull/120) [`09aa00e`](https://github.com/dinkuskit/ship/commit/09aa00e20155065eb8511dd64086ebe233c87112) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - A label cancellation Pitney Bowes does not confirm — its answer lost after Ship asked — no longer leaves the label looking bought while Commerce completes the order with tracking that may already be voided. Ship holds the label as `cancel_pending`: `GET /v1/labels` keeps its unacknowledged event from Commerce, the Shipments page and Ship's own order page show **Cancellation unconfirmed** with **Check cancellation** and no Print or replacement label, and checking asks Pitney Bowes again — a confirmed or already-cancelled answer finishes the cancel, and only a refusal carrying authoritative evidence that the label is still active (the void window has passed) makes the label bought again so its tracking goes to Commerce as before. HTTP 401, HTTP 403 and generic refusals keep `cancel_pending` and its tracking held back. Confirmed cancels and definite refusals of a bought label behave exactly as before, and a label Commerce already picked up is never rewritten.
+
+- [#100](https://github.com/dinkuskit/ship/pull/100) [`bcfb0ae`](https://github.com/dinkuskit/ship/commit/bcfb0aecac54fe34f53280c530e54b4f2d48efbc) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Build and test against EmDash 1.5.0 (blocks 1.5.0, plugin CLI 0.13.6, plugin types 0.6.1). The runtime peer moves to exact `emdash` 1.5.0. The Ship plugin builds byte for byte the same (28,523 bytes), and the hosted Ship service does not change.
+
+- [#112](https://github.com/dinkuskit/ship/pull/112) [`167b1e4`](https://github.com/dinkuskit/ship/commit/167b1e49956d6ed3aa6c748b7948aadffbb02f8e) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Build and test against EmDash 1.6.0 (blocks 1.6.0, plugin CLI 0.13.7, plugin types 0.6.1). The runtime peer moves to exact `emdash` 1.6.0. The Ship plugin builds byte for byte the same (`dist/plugin.mjs` 43,930 bytes, SHA-256 `1ff87e06…`), so stores on EmDash 1.5 and 1.6 run the same Ship, and the hosted Ship service does not change.
+
+- [#129](https://github.com/dinkuskit/ship/pull/129) [`a7e2a31`](https://github.com/dinkuskit/ship/commit/a7e2a31d4f2af0f79ef0ba72c8a89c92982731ec) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Build and test against EmDash 1.7.1 (blocks 1.7.1, plugin CLI 0.13.9, plugin types 0.6.1). The runtime peer moves to exact `emdash` 1.7.1. The Ship plugin builds byte for byte the same (`dist/plugin.mjs` 51,534 bytes, SHA-256 `2a395f33…`), and the hosted Ship service does not change.
+
+- [#123](https://github.com/dinkuskit/ship/pull/123) [`acc308b`](https://github.com/dinkuskit/ship/commit/acc308b1eff902383b78401dde4e84d283cd5679) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Preserve replacement refresh tokens across verifier outages and harden credential cache deadline, rejection, and 401 recovery handling.
+
+- [#125](https://github.com/dinkuskit/ship/pull/125) [`d97d719`](https://github.com/dinkuskit/ship/commit/d97d7191e2eb90a8707f6cb3b18603e7f65520c6) Thanks [@saarius](https://github.com/saarius)! - Keep the box and weight when staff edit a quoted package in Shipments. Review the packed weight and quoted services before buying, or return to the package editor for a new quote.
+
+- [#121](https://github.com/dinkuskit/ship/pull/121) [`bb133dc`](https://github.com/dinkuskit/ship/commit/bb133dc4fda05c955d1f4447c782a2a46d5e416b) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Hosted Ship: when a bought label's first PDF download from Pitney Bowes fails, keep trying the same original link in the background inside its 24-hour life, so the label stays printable after that link expires. A cancelled label is never retried, Pitney Bowes is never called after the link expires, and Print then says the link has expired and to check the order status before cancelling the label. Ship does not replace labels on completed orders.
+
+- [#97](https://github.com/dinkuskit/ship/pull/97) [`e838486`](https://github.com/dinkuskit/ship/commit/e838486c90dd1559581385698076dacdee8fa8bd) Thanks [@saarius](https://github.com/saarius)! - Mark incomplete item weights and warn merchants to weigh the whole package on the native Shipping page.
+
+- [#104](https://github.com/dinkuskit/ship/pull/104) [`fa11fd9`](https://github.com/dinkuskit/ship/commit/fa11fd9329cf67a4e15665ffd4fe7d320f6f7c29) Thanks [@saarius](https://github.com/saarius)! - Show a refused Shipping settings save beside the submitted form so the reason stays near the fields the merchant can correct.
+
+- [#107](https://github.com/dinkuskit/ship/pull/107) [`c3cccd8`](https://github.com/dinkuskit/ship/commit/c3cccd86c59630d600fbd2726b12f2cdb7474d74) Thanks [@saarius](https://github.com/saarius)! - Keep the box, label kind and entered weight when the Shipments label form rejects a weight, so you can correct it without starting again.
+
+- [`2030a3e`](https://github.com/dinkuskit/ship/commit/2030a3ece098d13f60e52c77931863f89c2426d3) Thanks [@saarius](https://github.com/saarius)! - Recheck the order and bind **Buy a new label** to the attempt Ship checked, so a delayed confirmation can't buy postage for a later attempt.
+
+- [#103](https://github.com/dinkuskit/ship/pull/103) [`4fc7962`](https://github.com/dinkuskit/ship/commit/4fc796279a7fbe22fd800b5b2bc8cd5e7faafc71) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Retire unacknowledged `label_events` rows when a label is cancelled so Commerce never marks an order shipped with a voided tracking number, and enforce explicit `LABEL_STATE_TRANSITIONS` and `PURCHASE_STATE_TRANSITIONS` tables in the Ship service store.
+
+- [#105](https://github.com/dinkuskit/ship/pull/105) [`a2ff9b2`](https://github.com/dinkuskit/ship/commit/a2ff9b271bcfe3c82334f9df415919f3923a2c36) Thanks [@saarius](https://github.com/saarius)! - Return from an order opened in Label history to the same page of labels, even after cancelling or checking prices for a replacement.
+
+- [#98](https://github.com/dinkuskit/ship/pull/98) [`801c578`](https://github.com/dinkuskit/ship/commit/801c578f7200c5bd953d7d76c4c3fc44bc9740ba) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Show the options each shopper chose (such as "Size: M") in an Options column on the Shipments order page and in grey under the item name on Ship's own order page, so two sizes of one product no longer look identical when packing. Ship keeps the new optional `options` text on each order line from Commerce and drops an unusable one rather than refusing the order.
+
+- [#109](https://github.com/dinkuskit/ship/pull/109) [`04c9213`](https://github.com/dinkuskit/ship/commit/04c921340753d914902cdc5a5ed6aecd69e2a7ae) Thanks [@saarius](https://github.com/saarius)! - Show that Ship setup is unconfirmed when DinkusKit.com’s reply is lost. If the attempt ended, offer Finish setup again when the store still qualifies, without asking the business owner to approve again.
+
+- [#124](https://github.com/dinkuskit/ship/pull/124) [`12b1bdd`](https://github.com/dinkuskit/ship/commit/12b1bdd85a2bc169ab3f5af19e6e46d14e703fe0) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Offer only the USPS services Ship quoted a price for on the Shipments page, select Ground Advantage when quoted and otherwise the first quoted service, and keep a quote with no price on See prices with the box and weight editable to recheck instead of offering Buy label.
+
+- [#99](https://github.com/dinkuskit/ship/pull/99) [`36c38b1`](https://github.com/dinkuskit/ship/commit/36c38b1ca13a780a33072c23d81699e95bbf7fe1) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Shipments moves from the Dinkus Ship sidebar folder to the shared **Store** folder, beside Commerce's Orders and Commerce settings and Payments' Payment settings. Only the folder label changes: no permissions, routes or page addresses change.
+
 ## 0.3.1
 
 ### Patch Changes
