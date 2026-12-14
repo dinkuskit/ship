@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { buy, findPurchase, PitneyError, reprintShipment, voidLabel, PB_SANDBOX_LABEL_HOST, PB_SANDBOX_ORIGIN, type PbShipment } from "../src/pitney";
+import { buy, findPurchase, PitneyError, quote, reprintShipment, voidLabel, PB_SANDBOX_LABEL_HOST, PB_SANDBOX_ORIGIN, type PbShipment } from "../src/pitney";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -324,4 +324,104 @@ test("reprintShipment: parses URL and base64 PDFs, validates host and shipmentId
     answer = bad;
     await expect(reprintShipment(config, "shipment-1")).rejects.toMatchObject({ kind: "unknown" });
   }
+});
+
+// Label idempotency and rate-shop hardening (14 Dec 2026). Each config gets its own API
+// key, so the module's cached Pitney Bowes pass never leaks between these tests.
+const hardeningConfig = () => ({ apiKey: `hardening-key-${crypto.randomUUID()}`, apiSecret: "synthetic-value", shipperId: "synthetic-shipper", origin: PB_SANDBOX_ORIGIN });
+const hardeningAddress = { name: "Test", lines: ["1 Example St"], city: "Testville", state: "CA", zip: "90000" };
+const hardeningShipment: PbShipment = { from: hardeningAddress, to: hardeningAddress, service: "PM", weightOz: 8, lengthIn: 4, widthIn: 4, heightIn: 4 };
+const hardeningLabel = `https://${PB_SANDBOX_LABEL_HOST}/usps/sample/outbound/label/sample.pdf`;
+
+/** Stands in for PB: counts sign-ins and shipment POSTs, and answers each carrier call with `answer`. */
+function standInPitney(answer: (url: URL, method: string) => Response | Promise<Response>, oauth: () => Response = () => Response.json({ access_token: `synthetic-pb-pass-${crypto.randomUUID()}`, expiresIn: 3600 })) {
+  const seen = { signIns: 0, posts: 0, passes: [] as string[] };
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (url.pathname === "/oauth/token") {
+      seen.signIns++;
+      return oauth();
+    }
+    seen.passes.push(request.headers.get("authorization") ?? "");
+    if (request.method === "POST" && url.pathname === "/shippingservices/v1/shipments") seen.posts++;
+    return answer(url, request.method);
+  });
+  return seen;
+}
+
+test("a pass Pitney Bowes rejects (401) is forgotten, so the next quote, purchase or lookup signs in afresh", async () => {
+  const config = hardeningConfig();
+  let rejectNext = true;
+  const reply = (body: unknown) => {
+    if (!rejectNext) return Response.json(body);
+    rejectNext = false;
+    return Response.json({ errors: [{ errorCode: "1000032", message: "Authentication error occurred." }] }, { status: 401 });
+  };
+  const seen = standInPitney(url => url.pathname === "/shippingservices/v1/rates"
+    ? reply({ rates: [{ carrier: "USPS", serviceId: "PM", totalCarrierCharge: 9.35 }] })
+    : reply({ shipmentId: "shipment-1", parcelTrackingNumber: "tracking-1", rates: [{ carrier: "USPS", serviceId: "PM", totalCarrierCharge: 9.35 }],
+      documents: [{ contentType: "URL", fileFormat: "PDF", contents: hardeningLabel }] }));
+
+  // Quote: a rejected pass is not a refusal of the package; it is "try again", and the retry signs in again.
+  await expect(quote(config, hardeningShipment)).rejects.toMatchObject({ kind: "not_started" });
+  expect(seen.signIns).toBe(1);
+  await expect(quote(config, hardeningShipment)).resolves.toBe(935);
+  expect(seen.signIns).toBe(2);
+  expect(seen.passes[1]).not.toBe(seen.passes[0]);
+
+  // Purchase: PB read no purchase behind a 401, so nothing was bought (not_started, never unknown).
+  rejectNext = true;
+  await expect(buy(config, hardeningShipment, "shpaaaaaaaaaaaaaaaaaaaaaa")).rejects.toMatchObject({ kind: "not_started" });
+  await expect(buy(config, hardeningShipment, "shpbbbbbbbbbbbbbbbbbbbbbb")).resolves.toMatchObject({ shipmentId: "shipment-1", priceCents: 935 });
+  expect(seen.signIns).toBe(3);
+  expect(seen.posts).toBe(2);
+
+  // Lookup after a lost answer: a 401 still says nothing about the purchase, and the next lookup signs in again.
+  rejectNext = true;
+  await expect(findPurchase(config, "shpbbbbbbbbbbbbbbbbbbbbbb")).rejects.toMatchObject({ kind: "not_started" });
+  await expect(findPurchase(config, "shpbbbbbbbbbbbbbbbbbbbbbb")).resolves.toMatchObject({ shipmentId: "shipment-1" });
+  expect(seen.signIns).toBe(4);
+});
+
+test("buy: a sign-in that fails inside the purchase call never sent the POST, so it is not_started, not an unknown purchase", async () => {
+  const config = hardeningConfig();
+  let signIns = 0;
+  // A pass that lives under a minute is never reused, so the purchase call signs in a second time; that one fails.
+  const seen = standInPitney(() => { throw new Error("no carrier call expected"); }, () => (++signIns === 1
+    ? Response.json({ access_token: "synthetic-short-pass", expiresIn: 30 })
+    : new Response("auth down", { status: 503 })));
+  await expect(buy(config, hardeningShipment, "shpcccccccccccccccccccccc")).rejects.toMatchObject({ kind: "not_started" });
+  expect(seen.signIns).toBe(2);
+  expect(seen.posts).toBe(0);
+});
+
+test("quote: a throttled, timed-out or unauthorized rate request fails the rate shop instead of hiding the service", async () => {
+  const config = hardeningConfig();
+  let answer: () => Response = () => Response.json({ rates: [{ carrier: "USPS", serviceId: "PM", totalCarrierCharge: 9.35 }] });
+  standInPitney(() => answer());
+  await expect(quote(config, hardeningShipment)).resolves.toBe(935);
+
+  for (const status of [401, 403, 408, 429]) {
+    answer = () => Response.json({ errors: [{ message: "Try later" }] }, { status });
+    await expect(quote(config, hardeningShipment), `HTTP ${status}`).rejects.toMatchObject({ kind: "not_started" });
+  }
+  // PB refusing this package for this service is still a refusal: the rate shop shows it as not available.
+  for (const status of [400, 404, 422]) {
+    answer = () => Response.json({ errors: [{ message: "Weight exceeds the service limit" }] }, { status });
+    await expect(quote(config, hardeningShipment), `HTTP ${status}`).rejects.toMatchObject({ kind: "refused", message: "Pitney Bowes said: Weight exceeds the service limit" });
+  }
+  // A price for another service or carrier never stands in for the one asked about.
+  for (const rate of [
+    { carrier: "USPS", serviceId: "UGA", totalCarrierCharge: 5.1 },
+    { carrier: "FEDEX", serviceId: "PM", totalCarrierCharge: 9.35 },
+    { carrier: "USPS", serviceId: "PM", totalCarrierCharge: "9.35" },
+    { carrier: "USPS", serviceId: "PM", totalCarrierCharge: 0 },
+    null,
+  ]) {
+    answer = () => Response.json({ rates: [rate] });
+    await expect(quote(config, hardeningShipment), JSON.stringify(rate)).rejects.toMatchObject({ kind: "not_started" });
+  }
+  answer = () => Response.json({ rates: [{ totalCarrierCharge: 9.35 }] });
+  await expect(quote(config, hardeningShipment)).resolves.toBe(935);
 });
