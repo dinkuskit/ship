@@ -220,9 +220,14 @@ function readLabel(body: unknown): PbLabel | null {
   return { shipmentId, tracking, priceCents, pdfUrl: pdf.contents as string };
 }
 
+/**
+ * Signs in (a failure there is a PitneyError, thrown before anything is sent) and sends
+ * one request. Only `fetch` can fail after that, so a PitneyError from here always
+ * means the request never left Ship.
+ */
 async function call(config: PbConfig, method: string, path: string, options: { body?: unknown; transactionId?: string } = {}): Promise<Response> {
   const token = await accessToken(config);
-  return fetch(`${config.origin}/shippingservices${path}`, {
+  const response = await fetch(`${config.origin}/shippingservices${path}`, {
     method,
     headers: {
       authorization: `Bearer ${token}`, "content-type": "application/json", "x-pb-unifiederrorstructure": "true",
@@ -231,6 +236,27 @@ async function call(config: PbConfig, method: string, path: string, options: { b
     ...(options.body ? { body: JSON.stringify(options.body) } : {}),
     redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS),
   });
+  // PB rejected this pass: forget it, so the next call signs in again instead of
+  // reusing a dead pass for every purchase, quote and cancel until it expires.
+  if (response.status === 401 && cachedToken?.key === config.apiKey && cachedToken.token === token) cachedToken = undefined;
+  return response;
+}
+
+const SIGN_IN_REJECTED = "Ship could not sign in to Pitney Bowes. Try again in a minute.";
+
+/**
+ * The price of the one rate PB quoted, in cents, or null when the answer is not a
+ * price for the service and carrier Ship asked about. A rate for another service
+ * must never stand in for the one the owner will buy.
+ */
+function quotedPrice(body: unknown, service: PbService): number | null {
+  const rates = typeof body === "object" && body !== null ? (body as { rates?: unknown }).rates : undefined;
+  const rate: unknown = Array.isArray(rates) ? rates[0] : undefined;
+  if (typeof rate !== "object" || rate === null || Array.isArray(rate)) return null;
+  const { serviceId, carrier, totalCarrierCharge } = rate as Record<string, unknown>;
+  if (serviceId !== undefined && serviceId !== PB_SERVICE_IDS[service]) return null;
+  if (carrier !== undefined && carrier !== "USPS") return null;
+  return cents(totalCarrierCharge);
 }
 
 /** A 25-character id PB keeps with the purchase, so Ship can look it up after a lost answer. */
@@ -248,10 +274,14 @@ export async function quote(config: PbConfig, shipment: PbShipment): Promise<num
     throw new PitneyError("not_started", "Ship could not reach Pitney Bowes. Try again in a minute.");
   }
   const body = await readJson(response);
+  // A rejected sign-in, a timeout or a throttle says nothing about this package. Calling
+  // it a refusal would show the service as "not available" in the rate shop and steer the
+  // owner to another service; failing the quote asks them to try again instead.
+  if (response.status === 401 || response.status === 403) throw new PitneyError("not_started", SIGN_IN_REJECTED);
+  if (response.status === 408 || response.status === 429) throw new PitneyError("not_started", "Pitney Bowes is busy. Try again in a minute.");
   if (response.status >= 400 && response.status < 500) throw new PitneyError("refused", refusalText(body));
-  const rates = (body as { rates?: Record<string, unknown>[] } | undefined)?.rates;
-  const price = Array.isArray(rates) ? cents(rates[0]?.totalCarrierCharge) : null;
-  if (!response.ok || price === null) throw new PitneyError("not_started", "Pitney Bowes did not return a price. Try again in a minute.");
+  const price = response.ok ? quotedPrice(body, shipment.service) : null;
+  if (price === null) throw new PitneyError("not_started", "Pitney Bowes did not return a price. Try again in a minute.");
   return price;
 }
 
@@ -263,9 +293,15 @@ export async function buy(config: PbConfig, shipment: PbShipment, transactionId:
   let response: Response;
   try {
     response = await call(config, "POST", "/v1/shipments?includeDeliveryCommitment=false", { body, transactionId });
-  } catch {
+  } catch (error) {
+    // The sign-in inside `call` failed (the cached pass lapsed or was dropped since the
+    // check above): the POST was never sent, so nothing was bought.
+    if (error instanceof PitneyError) throw error;
     throw new PitneyError("unknown", "Pitney Bowes did not answer.", "no answer came back");
   }
+  // PB rejected the pass before reading the purchase: nothing was bought, and the
+  // pass is already forgotten, so trying again signs in afresh.
+  if (response.status === 401) throw new PitneyError("not_started", SIGN_IN_REJECTED);
   const answer = await readJson(response);
   // A 4xx is PB refusing the request; a 5xx or a garbled answer may still have bought a label.
   if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
@@ -630,10 +666,8 @@ export async function reprintShipment(config: PbConfig, shipmentId: string, carr
     if (error instanceof PitneyError) throw error;
     throw new PitneyError("unknown", "Ship asked Pitney Bowes to reprint this label but got no answer.");
   }
-  if (response.status === 401) {
-    if (cachedToken?.key === config.apiKey) cachedToken = undefined;
-    throw new PitneyError("not_started", "Ship could not sign in to Pitney Bowes. Try again in a minute.");
-  }
+  // `call` has already forgotten the rejected pass.
+  if (response.status === 401) throw new PitneyError("not_started", SIGN_IN_REJECTED);
   const answer = await readJson(response);
   if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
     throw new PitneyError("refused", refusalText(answer));

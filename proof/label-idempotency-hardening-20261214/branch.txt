@@ -1,0 +1,7 @@
+ ✓ spec/admin.spec.ts > a throttled rate makes the plugin try prices again instead of showing that service as not available 32ms
+ ✓ spec/admin.spec.ts > a purchase Pitney Bowes rejects with 401 buys nothing, leaves no open attempt, and the next purchase signs in afresh 23ms
+ ✓ spec/pitney.spec.ts > a pass Pitney Bowes rejects (401) is forgotten, so the next quote, purchase or lookup signs in afresh 4ms
+ ✓ spec/pitney.spec.ts > buy: a sign-in that fails inside the purchase call never sent the POST, so it is not_started, not an unknown purchase 0ms
+ ✓ spec/pitney.spec.ts > quote: a throttled, timed-out or unauthorized rate request fails the rate shop instead of hiding the service 1ms
+ Test Files  2 passed (2)
+      Tests  5 passed | 57 skipped (62)
