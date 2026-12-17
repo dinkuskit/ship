@@ -563,6 +563,48 @@ export function parseBetaProofRecord(text) {
   };
 }
 
+// Exact version token: "0.9.0-beta.80" must not satisfy a search for "0.9.0-beta.8".
+export function proofRefNamesExactVersion(proofRef, version) {
+  const escaped = String(version).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![0-9A-Za-z.])${escaped}(?![0-9A-Za-z.])`).test(String(proofRef));
+}
+
+// Reject failed-run proof strings (FAILED marker, non-zero exit, failed/cancelled status).
+export function proofRefIndicatesFailure(proofRef) {
+  const text = String(proofRef);
+  if (/\bFAILED\b/i.test(text)) return true;
+  if (/\bexit(?:\s+code)?\s*[:=]?\s*[1-9]\d*\b/i.test(text)) return true;
+  if (/\b(?:status|conclusion)\s*[:=]\s*(?:failure|failed|cancelled|canceled)\b/i.test(text)) return true;
+  // "@" is non-word, so do not use a leading \\b before @running.
+  if (/(^|[^0-9A-Za-z_])@running\s+(?:fail|failed|failure)\b/i.test(text)) return true;
+  return false;
+}
+
+export function evaluateBetaProofRef(proofRef, betaVersion) {
+  const trimmedProof = String(proofRef).trim();
+  const missing = {
+    ok: false,
+    code: "missing_beta_proof",
+    message: `Promotion requires a recorded beta-store @running journey pass proof naming "${betaVersion}".`,
+  };
+  if (!trimmedProof) return missing;
+
+  if (proofRefIndicatesFailure(trimmedProof)) {
+    return {
+      ok: false,
+      code: "failed_beta_proof",
+      message: `Promotion rejects a failed beta-store journey proof for "${betaVersion}".`,
+    };
+  }
+
+  // "@" is non-word, so do not use a leading \\b before @running.
+  if (!proofRefNamesExactVersion(trimmedProof, betaVersion) || !/(^|[^0-9A-Za-z_])@running\s+pass\b/i.test(trimmedProof)) {
+    return missing;
+  }
+
+  return { ok: true, proofRef: trimmedProof };
+}
+
 export function validateBetaPromotionGate({
   targetVersion,
   betaVersion,
@@ -630,12 +672,12 @@ export function validateBetaPromotionGate({
     };
   }
 
-  const trimmedProof = String(proofRef).trim();
-  if (!trimmedProof || !trimmedProof.includes(betaVersion)) {
+  const proof = evaluateBetaProofRef(proofRef, betaVersion);
+  if (!proof.ok) {
     return {
       ok: false,
-      code: "missing_beta_proof",
-      message: `Promotion requires a recorded beta-store @running journey pass proof naming "${betaVersion}".`,
+      code: proof.code,
+      message: proof.message,
     };
   }
 
@@ -646,11 +688,11 @@ export function validateBetaPromotionGate({
     betaTag: `v${betaVersion}`,
     betaTagSha,
     releaseBranch: branch,
-    proofRef: trimmedProof,
+    proofRef: proof.proofRef,
     trailer: formatBetaProofRecord({
       betaVersion,
       betaSha: betaTagSha,
-      proofRef: trimmedProof,
+      proofRef: proof.proofRef,
     }),
   };
 }
