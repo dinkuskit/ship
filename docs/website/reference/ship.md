@@ -88,6 +88,39 @@ A TEST order stays TEST everywhere and never gets live postage. A real order nee
 
 Tracking updates (In transit, Out for delivery, Delivered, Problem) come from Pitney Bowes for live labels only, so they do not appear while Ship is on the sandbox.
 
+## Estimate parcel costs and free shipping
+
+Developers can use the offline `@dinkuskit/ship/shipping-plan` module after running `npm run build` in the Ship repository. It makes no network calls and adds no checkout rule or Registry screen. Commerce still controls the shopper's shipping charge.
+
+For example, two jars and a pouch weigh 16 oz with their packaging. These example prices are fictional. Supply the store's Pitney Bowes price ranges in USD cents across the destinations you serve.
+
+```js
+import { estimateParcel, freeShippingProgress, checkFreeShipping } from "@dinkuskit/ship/shipping-plan";
+
+const parcel = estimateParcel({
+  service: "GA",
+  lines: [
+    { quantity: 2, weightOz: 3.7, container: "jar" },
+    { quantity: 1, weightOz: 6.25, container: "pouch" },
+  ],
+  tareOz: { jar: 0.3, pouch: 0.25 },
+  boxWeightOz: 1.5,
+}, { GA: { "1lb": { minCents: 600, maxCents: 900 } } });
+
+freeShippingProgress(4200, 5000); // 800 cents remaining
+const result = checkFreeShipping({
+  cartCents: 5000, thresholdCents: 5000, orderCostCents: 3425,
+  postage: parcel.postage, paymentFeeBps: 290, fixedFeeCents: 30, minimumMarginBps: 1000,
+});
+// result.canOffer is true. $50 less $34.25 in costs, $9 postage and $1.75 fees leaves $5.
+```
+
+Use net weight per unit in ounces with up to six decimal places. The planner adds tare for each container and the box once. [Commercial Ground Advantage](https://pe.usps.com/text/dmm300/283.htm) (`GA`) uses `4oz`, `8oz`, `12oz` and `15.999oz`, then `1lb` through `70lb`. [Priority Mail](https://pe.usps.com/text/dmm300/223.htm) (`PM`) starts at `1lb`. Fractions round up to the next tier. A missing rate, invalid input or overweight parcel stops the estimate. Use this only for one standard weight-priced parcel. Dimensional, cubic, oversized and flat-rate pricing are outside this calculation.
+
+Use the discounted merchandise subtotal and include goods, packaging and other non-postage, non-payment costs in `orderCostCents`. Rates are in basis points (100 equals 1%). The guard uses maximum postage and rounds the percentage fee and required profit up to whole cents. It applies the same costs at the threshold and at the cart subtotal. Only `canOffer` checks both margins and that the cart has reached the threshold. Keep cost inputs private and use `remainingCents` for shopper progress.
+
+Test each eligible product mix with conservative costs. Recalculate when items, rates or destination change. A passing estimate covers only the supplied scenario. Confirm the packed weight and quoted price before buying postage.
+
 ## Integration boundary
 
 Commerce calls three routes on the hosted service with a DinkusKit store pass scoped `ship:orders`:

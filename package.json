@@ -13,7 +13,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "emdash-plugin validate && emdash-plugin build && node scripts/check-registry-bundle.mjs",
+    "build": "emdash-plugin validate && emdash-plugin build && node scripts/check-registry-bundle.mjs && tsc -p tsconfig.shipping-plan.json",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test tests/*.test.mjs",
     "changeset": "changeset",
@@ -44,7 +44,11 @@
       "types": "./dist/index.d.mts",
       "default": "./dist/index.mjs"
     },
-    "./sandbox": "./dist/plugin.mjs"
+    "./sandbox": "./dist/plugin.mjs",
+    "./shipping-plan": {
+      "types": "./dist/shipping-plan.d.ts",
+      "default": "./dist/shipping-plan.js"
+    }
   },
   "peerDependencies": {
     "emdash": "1.7.1"
