@@ -415,6 +415,7 @@ test("quote: a throttled, timed-out or unauthorized rate request fails the rate 
   for (const rate of [
     { carrier: "USPS", serviceId: "UGA", totalCarrierCharge: 5.1 },
     { carrier: "FEDEX", serviceId: "PM", totalCarrierCharge: 9.35 },
+    { carrier: 123, serviceId: "PM", totalCarrierCharge: 9.35 },
     { carrier: "USPS", serviceId: "PM", totalCarrierCharge: "9.35" },
     { carrier: "USPS", serviceId: "PM", totalCarrierCharge: 0 },
     null,
@@ -422,6 +423,9 @@ test("quote: a throttled, timed-out or unauthorized rate request fails the rate 
     answer = () => Response.json({ rates: [rate] });
     await expect(quote(config, hardeningShipment), JSON.stringify(rate)).rejects.toMatchObject({ kind: "not_started" });
   }
+  // Pitney Bowes documents lowercase "usps" on /v1/rates; accept USPS case-insensitively.
+  answer = () => Response.json({ rates: [{ carrier: "usps", serviceId: "PM", totalCarrierCharge: 9.35 }] });
+  await expect(quote(config, hardeningShipment)).resolves.toBe(935);
   answer = () => Response.json({ rates: [{ totalCarrierCharge: 9.35 }] });
   await expect(quote(config, hardeningShipment)).resolves.toBe(935);
 });

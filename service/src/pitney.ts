@@ -255,7 +255,7 @@ function quotedPrice(body: unknown, service: PbService): number | null {
   if (typeof rate !== "object" || rate === null || Array.isArray(rate)) return null;
   const { serviceId, carrier, totalCarrierCharge } = rate as Record<string, unknown>;
   if (serviceId !== undefined && serviceId !== PB_SERVICE_IDS[service]) return null;
-  if (carrier !== undefined && carrier !== "USPS") return null;
+  if (carrier !== undefined && (typeof carrier !== "string" || carrier.toUpperCase() !== "USPS")) return null;
   return cents(totalCarrierCharge);
 }
 
