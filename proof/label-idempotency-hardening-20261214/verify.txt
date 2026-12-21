@@ -1,0 +1,28 @@
+bin/verify-ship full @ branch working tree (base 05586aa), 2026-12-14T13:38:16Z
+> @dinkuskit/ship@0.4.0 typecheck
+✔ built plugin bundle exists and stays under the 128 KB limit (0.30875ms)
+ℹ tests 118
+ℹ suites 0
+ℹ pass 118
+ℹ fail 0
+verify-ship: quick passed
+> @dinkuskit/ship-service@0.0.0 typecheck
+ ✓ spec/owner.spec.ts (64 tests) 1550ms
+ ✓ spec/admin.spec.ts (56 tests) 1996ms
+ ✓ spec/cancel-pending-print.spec.ts (9 tests) 272ms
+ ✓ spec/pitney.spec.ts (6 tests) 25ms
+ ✓ spec/isolation.spec.ts (16 tests) 292ms
+ ✓ spec/label-pdf-upgrade.spec.ts (1 test) 73ms
+ ✓ spec/tracking.spec.ts (8 tests) 139ms
+ ✓ spec/admin-settings.spec.ts (11 tests) 194ms
+ ✓ spec/pages.spec.ts (6 tests) 4ms
+ ✓ spec/label-pdf-compat.spec.ts (1 test) 68ms
+ ✓ spec/intake.spec.ts (13 tests) 237ms
+ ✓ spec/email.spec.ts (7 tests) 94ms
+ Test Files  12 passed (12)
+      Tests  198 passed (198)
+Total Upload: 332.16 KiB / gzip: 77.79 KiB
+Total Upload: 332.16 KiB / gzip: 77.79 KiB
+✔ Prepared dinkus-ship@0.4.0
+Prepared EmDash Registry release bundle at ./.emdash-release/dinkus-ship-0.4.0.tar.gz for dinkus-ship@0.4.0 (built plugin: 51534 bytes).
+verify-ship: full passed

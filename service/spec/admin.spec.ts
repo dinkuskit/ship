@@ -243,6 +243,49 @@ test("the plugin sees the order, prices it, buys a sandbox label, prints it thro
   expect((await call("POST", `/v1/admin/labels/${bought.json.label.labelId}/cancel`)).json.error.code).toBe("NOT_FOUND");
 });
 
+test("a throttled rate makes the plugin try prices again instead of showing that service as not available", async () => {
+  await sendOrder();
+  const boxId = await setUp();
+  const standIn = vi.mocked(globalThis.fetch).getMockImplementation()!;
+  let throttle: string | null = "EM";
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new Request(input, init).url;
+    if (throttle && url === `${PB}/shippingservices/v1/rates` && typeof init?.body === "string" &&
+        (JSON.parse(init.body) as { rates: { serviceId: string }[] }).rates[0]!.serviceId === throttle) {
+      return Response.json({ errors: [{ message: "Too many requests" }] }, { status: 429 });
+    }
+    return standIn(input, init);
+  });
+  const form = { version: 1, boxId, weightOz: 28 };
+  const busy = await call("POST", "/v1/admin/orders/order%3Aabc/prices", { body: form });
+  expect(busy).toMatchObject({ status: 503, json: { error: { code: "PITNEY_BOWES_UNAVAILABLE" } } });
+  throttle = null;
+  expect((await call("POST", "/v1/admin/orders/order%3Aabc/prices", { body: form })).json).toEqual({ prices: { GA: 510, PM: 935, EM: 3120 } });
+});
+
+test("a purchase Pitney Bowes rejects with 401 buys nothing, leaves no open attempt, and the next purchase signs in afresh", async () => {
+  await sendOrder();
+  const boxId = await setUp();
+  const signIns = () => pbCalls.filter(c => c.path === "/oauth/token").length;
+  const buy = () => call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: { version: 1, boxId, weightOz: 28, service: "PM", intent: "buy", by: "staff@example.test" } });
+  let rejected = false;
+  shipmentAnswer = method => {
+    if (method !== "POST" || rejected) return undefined;
+    rejected = true;
+    return Response.json({ errors: [{ errorCode: "1000032", message: "Authentication error occurred." }] }, { status: 401 });
+  };
+  const first = await buy();
+  expect(first).toMatchObject({ status: 503, json: { error: { code: "PITNEY_BOWES_UNAVAILABLE" } } });
+  expect(await runInDurableObject(shipStore(), async (_, state) => state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM purchases").one().n)).toBe(0);
+  const before = signIns();
+  const second = await buy();
+  expect(second).toMatchObject({ status: 201, json: { label: { tracking: "SANDBOX-TRACKING-A", priceCents: 935 } } });
+  expect(signIns()).toBe(before + 1);
+  // No lookup and no confirmation step: the rejected POST was never a purchase.
+  expect(pbCalls.filter(c => c.path === "/shippingservices/v1/shipments").map(c => c.method)).toEqual(["POST", "POST"]);
+  expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toHaveLength(1);
+});
+
 test("the confirmed retry does not buy for a superseded address while the carrier lookup is in flight", async () => {
   await sendOrder();
   const boxId = await setUp();
