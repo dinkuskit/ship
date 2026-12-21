@@ -563,29 +563,56 @@ export function parseBetaProofRecord(text) {
   };
 }
 
-// Exact version token: "0.9.0-beta.80" must not satisfy a search for "0.9.0-beta.8".
-export function proofRefNamesExactVersion(proofRef, version) {
-  const escaped = String(version).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?<![0-9A-Za-z.])${escaped}(?![0-9A-Za-z.])`).test(String(proofRef));
+const ZERO_FAILURE_COUNT_PATTERN =
+  /(?<![0-9A-Za-z._-])(?:0(?![0-9.])\s+(?:fail(?:ed|ure|ures|ing)?|error(?:s)?|cancel(?:led|ed)?|aborted|timed[_ -]?out|timeout(?:s)?|skipped)|(?:fail(?:ed|ure|ures)?|error(?:s)?|cancel(?:led|ed)?|aborted|timed[_ -]?out|timeout(?:s)?|skipped)\s*[:=]\s*0(?![0-9.])|no\s+(?:fail(?:ed|ure|ures)?|error(?:s)?|cancel(?:led|ed)?|aborted|timed[_ -]?out|timeout(?:s)?|skipped))\b/gi;
+
+// Whole-token version match (optional leading "v") so "0.9.0-beta.80" never satisfies "0.9.0-beta.8".
+export function proofRefNamesExactVersion(proofRef, betaVersion) {
+  const text = String(proofRef ?? "");
+  const version = String(betaVersion ?? "").trim();
+  if (!text || !version) return false;
+  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(
+    `(?:^|[^0-9A-Za-z._+-])v?${escaped}(?=$|[^0-9A-Za-z._+-]|\\.(?=$|[\\s),;:]))`,
+  ).test(text);
 }
 
-// Reject failed-run proof strings (FAILED marker, non-zero exit, failed/cancelled status).
+// Explicit passing result marker (no leading \b before "@", since "@" is a non-word character).
+export function proofRefHasPassingResult(proofRef) {
+  return /(?:^|[^0-9A-Za-z_])@running\s+(?:pass|passed)\b/i.test(String(proofRef ?? ""));
+}
+
+// Reject failed/cancelled/non-passing runs while ignoring explicit zero-count phrases like "0 failures" or "0 skipped".
 export function proofRefIndicatesFailure(proofRef) {
-  const text = String(proofRef);
-  if (/\bFAILED\b/i.test(text)) return true;
+  const text = String(proofRef ?? "");
+  if (!text.trim()) return false;
   if (/\bexit(?:\s+code)?\s*[:=]?\s*[1-9]\d*\b/i.test(text)) return true;
-  if (/\b(?:status|conclusion)\s*[:=]\s*(?:failure|failed|cancelled|canceled)\b/i.test(text)) return true;
-  // "@" is non-word, so do not use a leading \\b before @running.
-  if (/(^|[^0-9A-Za-z_])@running\s+(?:fail|failed|failure)\b/i.test(text)) return true;
-  return false;
+  if (
+    /(?:^|[^0-9A-Za-z_])@running\s+(?:not\s+pass(?:ed)?|fail(?:ed|ure|ing)?|cancel(?:led|ed)?|error|timed[_ -]?out|timeout|aborted|skipped)\b/i.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:status|conclusion|result|outcome)\s*[:=]\s*(?:fail(?:ed|ure|ing)?|cancel(?:led|ed)?|error|timed[_ -]?out|timeout|aborted|skipped)\b/i.test(
+      text,
+    )
+  ) {
+    return true;
+  }
+  const withoutZeroCounts = text.replace(ZERO_FAILURE_COUNT_PATTERN, " ");
+  return /\b(?:fail|failed|failure|failures|failing|cancelled|canceled|aborted|timed[_ -]?out|skipped)\b/i.test(
+    withoutZeroCounts,
+  );
 }
 
 export function evaluateBetaProofRef(proofRef, betaVersion) {
-  const trimmedProof = String(proofRef).trim();
+  const trimmedProof = String(proofRef ?? "").trim();
   const missing = {
     ok: false,
     code: "missing_beta_proof",
-    message: `Promotion requires a recorded beta-store @running journey pass proof naming "${betaVersion}".`,
+    message: `Promotion requires a recorded beta-store @running pass proof naming exact version "${betaVersion}".`,
   };
   if (!trimmedProof) return missing;
 
@@ -593,12 +620,11 @@ export function evaluateBetaProofRef(proofRef, betaVersion) {
     return {
       ok: false,
       code: "failed_beta_proof",
-      message: `Promotion rejects a failed beta-store journey proof for "${betaVersion}".`,
+      message: `Promotion rejects a failed or non-passing beta-store journey proof for "${betaVersion}".`,
     };
   }
 
-  // "@" is non-word, so do not use a leading \\b before @running.
-  if (!proofRefNamesExactVersion(trimmedProof, betaVersion) || !/(^|[^0-9A-Za-z_])@running\s+pass\b/i.test(trimmedProof)) {
+  if (!proofRefNamesExactVersion(trimmedProof, betaVersion) || !proofRefHasPassingResult(trimmedProof)) {
     return missing;
   }
 

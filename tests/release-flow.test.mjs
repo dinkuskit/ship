@@ -44,6 +44,7 @@ import {
   parseBetaProofRecord,
   parseChangesetFrontmatter,
   prepareRegistryWorkspace,
+  proofRefHasPassingResult,
   proofRefIndicatesFailure,
   proofRefNamesExactVersion,
   readPendingChangesets,
@@ -497,27 +498,45 @@ test("validateBetaPromotionGate enforces the beta at its release branch tip, not
   assert.deepEqual(parseBetaProofRecord(valid.trailer), { betaVersion: "0.1.1-beta.1", betaSha, proofRef });
 });
 
-test("beta proof gate requires exact version tokens and rejects failed-run strings", () => {
-  assert.equal(proofRefNamesExactVersion("FAILED 0.9.0-beta.80", "0.9.0-beta.8"), false);
-  assert.equal(proofRefNamesExactVersion("run (0.9.0-beta.80 @running pass)", "0.9.0-beta.8"), false);
-  assert.equal(proofRefNamesExactVersion("run (0.9.0-beta.8 @running pass)", "0.9.0-beta.8"), true);
-  assert.equal(proofRefNamesExactVersion("run (0.9.0-beta.80 @running pass)", "0.9.0-beta.80"), true);
+test("beta proof gate requires exact version token and explicit passing @running result without false zero-failure rejections", () => {
+  for (const wrong of [
+    "FAILED 0.9.0-beta.80",
+    "run 0.9.0-beta.80 @running pass",
+    "run 0.9.0-beta.8.1 @running pass",
+    "run 10.9.0-beta.8 @running pass",
+    "run 0.9.0-beta.8+build.2 @running pass",
+    "run 0.9.0-beta.8-rc1 @running pass",
+    "run xv0.9.0-beta.8 @running pass",
+    "",
+  ]) {
+    assert.equal(proofRefNamesExactVersion(wrong, "0.9.0-beta.8"), false, wrong);
+  }
 
-  assert.equal(proofRefIndicatesFailure("FAILED 0.9.0-beta.80"), true);
-  assert.equal(proofRefIndicatesFailure("run exit code 1 (0.9.0-beta.8)"), true);
-  assert.equal(proofRefIndicatesFailure("run status=failure (0.9.0-beta.8)"), true);
-  assert.equal(proofRefIndicatesFailure("run (0.9.0-beta.8 @running fail)"), true);
-  assert.equal(proofRefIndicatesFailure("run (0.9.0-beta.8 @running pass)"), false);
+  for (const exact of [
+    "run 0.9.0-beta.8 @running pass",
+    "tag v0.9.0-beta.8 @running pass",
+    "journeys passed on v0.9.0-beta.8.",
+    "https://github.com/dinkuskit/live-journeys/actions/runs/100 (0.9.0-beta.8 @running pass)",
+    "0.9.0-beta.80 and 0.9.0-beta.8 both ran",
+  ]) {
+    assert.equal(proofRefNamesExactVersion(exact, "0.9.0-beta.8"), true, exact);
+  }
 
-  assert.equal(evaluateBetaProofRef("FAILED 0.9.0-beta.80", "0.9.0-beta.8").code, "failed_beta_proof");
-  assert.equal(evaluateBetaProofRef("FAILED 0.9.0-beta.8 @running pass", "0.9.0-beta.8").code, "failed_beta_proof");
-  assert.equal(
-    evaluateBetaProofRef("https://example.test/runs/1 (0.9.0-beta.80 @running pass)", "0.9.0-beta.8").code,
-    "missing_beta_proof",
-  );
-  assert.equal(evaluateBetaProofRef("manual-ok-0.9.0-beta.8", "0.9.0-beta.8").code, "missing_beta_proof");
-  assert.equal(evaluateBetaProofRef("run (0.9.0-beta.8)", "0.9.0-beta.8").code, "missing_beta_proof");
-  assert.equal(evaluateBetaProofRef("run (0.9.0-beta.8 @running pass)", "0.9.0-beta.8").ok, true);
+  assert.equal(proofRefHasPassingResult("run-100 (0.9.0-beta.8 @running pass)"), true);
+  assert.equal(proofRefHasPassingResult("run-100 (0.9.0-beta.8 @running passed; 0 failures)"), true);
+  assert.equal(proofRefHasPassingResult("run-100 (0.9.0-beta.8)"), false);
+  assert.equal(proofRefHasPassingResult("run-100 (0.9.0-beta.8 @running cancelled)"), false);
+
+  for (const passing of [
+    "https://github.com/dinkuskit/live-journeys/actions/runs/100 (0.9.0-beta.8 @running pass)",
+    "run-100 (v0.9.0-beta.8 @running pass; 0 failures)",
+    "run-100 (0.9.0-beta.8 @running pass; 0 failures; 0 skipped)",
+    "run-100 (0.9.0-beta.8 @running passed; failed=0, 0 errors, skipped=0, 0 aborted, 0 timed out, exit code 0)",
+    "run-100 (0.9.0-beta.8 @running pass; no failures; no skipped)",
+  ]) {
+    assert.equal(proofRefIndicatesFailure(passing), false, passing);
+    assert.equal(evaluateBetaProofRef(passing, "0.9.0-beta.8").ok, true, passing);
+  }
 
   const betaSha = "1234567890abcdef1234567890abcdef12345678";
   const gateBase = {
@@ -527,24 +546,47 @@ test("beta proof gate requires exact version tokens and rejects failed-run strin
     branchTipSha: betaSha,
     registryHasBetaVersion: true,
   };
-  assert.equal(
-    validateBetaPromotionGate({ ...gateBase, proofRef: "FAILED 0.9.0-beta.80" }).code,
-    "failed_beta_proof",
-  );
-  assert.equal(
-    validateBetaPromotionGate({
-      ...gateBase,
-      proofRef: "https://github.com/dinkuskit/live-journeys/actions/runs/9 (0.9.0-beta.80 @running pass)",
-    }).code,
-    "missing_beta_proof",
-  );
-  assert.equal(
-    validateBetaPromotionGate({
-      ...gateBase,
-      proofRef: "https://github.com/dinkuskit/live-journeys/actions/runs/9 (0.9.0-beta.8 @running pass)",
-    }).ok,
-    true,
-  );
+
+  for (const failed of [
+    "FAILED 0.9.0-beta.80",
+    "0.9.0-beta.8 @running FAILED",
+    "0.9.0-beta.8 @running cancelled",
+    "0.9.0-beta.8 @running canceled",
+    "0.9.0-beta.8 @running skipped",
+    "0.9.0-beta.8 @running not pass",
+    "0.9.0-beta.8 @running pass; 1 failure",
+    "0.9.0-beta.8 @running pass; 10 failures",
+    "0.9.0-beta.8 @running pass; 1 skipped",
+    "0.9.0-beta.8 @running pass; skipped=1",
+    "0.9.0-beta.8 @running pass; failed=01",
+    "0.9.0-beta.8 @running pass; exit code 1",
+    "0.9.0-beta.8 @running pass; conclusion=cancelled",
+    "0.9.0-beta.8 @running pass; conclusion=skipped",
+  ]) {
+    const res = validateBetaPromotionGate({ ...gateBase, proofRef: failed });
+    assert.equal(res.ok, false, failed);
+    assert.equal(res.code, "failed_beta_proof", failed);
+  }
+
+  for (const missing of [
+    "https://github.com/dinkuskit/live-journeys/actions/runs/100 (0.9.0-beta.80 @running pass)",
+    "https://github.com/dinkuskit/live-journeys/actions/runs/100 (0.9.0-beta.8)",
+    "",
+  ]) {
+    const res = validateBetaPromotionGate({ ...gateBase, proofRef: missing });
+    assert.equal(res.ok, false, missing);
+    assert.equal(res.code, "missing_beta_proof", missing);
+  }
+
+  const zeroFailProof = "run-100 (v0.9.0-beta.8 @running pass; 0 failures; 0 skipped)";
+  const allowed = validateBetaPromotionGate({ ...gateBase, proofRef: zeroFailProof });
+  assert.equal(allowed.ok, true);
+  assert.equal(allowed.proofRef, zeroFailProof);
+  assert.deepEqual(parseBetaProofRecord(allowed.trailer), {
+    betaVersion: "0.9.0-beta.8",
+    betaSha,
+    proofRef: zeroFailProof,
+  });
 });
 
 test("insertChangelogSection puts a version above the newest section once", () => {
