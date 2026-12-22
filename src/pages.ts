@@ -113,13 +113,13 @@ function dotted(text: string): string {
 
 /**
  * The plugin is not connected to DinkusKit.com yet, or its key stopped working. An Administrator presses
- * Connect; the business owner approves at DinkusKit.com. Commerce connects first.
+ * Connect; the business owner approves at DinkusKit.com. No other plugin has to connect first.
  */
 export function connectPage(isAdmin: boolean, failure?: string): BlockResponse {
   return { blocks: [
     header("Shipments"),
     banner(failure ? "error" : "default", failure ? "Connect Ship again" : "Connect Ship", failure ??
-      "Connect this plugin to DinkusKit.com so it can buy labels through Ship. Commerce connects first; the business owner approves at DinkusKit.com, and connecting turns Ship on for this store."),
+      "Connect this plugin to DinkusKit.com to buy and print postage labels. Ship connects on its own: the business owner approves at DinkusKit.com, and connecting turns Ship on for this store."),
     isAdmin
       ? { type: "actions", elements: [{ type: "button", label: failure ? "Connect again" : "Connect", action_id: "connect", style: "primary" }, link("DinkusKit.com", "https://dinkuskit.com/")] }
       : context("Ask an Administrator of this site to press Connect on this page."),

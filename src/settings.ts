@@ -68,7 +68,7 @@ export function settingsPage(siteId: string, settings: ShipSettingsPage, view: S
   ], submit: { label: "Save ship-from address", action_id: "save:ship-from" } }, ...failureFor("ship-from"), { type: "divider" });
   blocks.push(...postageBlocks(settings, failureFor("postage")), { type: "divider" });
   const sender = settings.storeName ? `the name ${settings.storeName} (your store's Site title)` : "your store's Site title";
-  blocks.push(header("Shipped email"), context(`Sent from orders@dinkuskit.com under ${sender} when a label is bought. When a shopper replies, the reply goes to this address.`),
+  blocks.push(header("Shipping email"), context(`The Store emails plugin tells the shopper when an order completes. Ship itself emails only on stores whose older Commerce still sends orders to Ship directly: from orders@dinkuskit.com under ${sender}, with replies going to this address.`),
     { type: "form", block_id: "reply-to", fields: [field("replyTo", "Reply-to email", settings.replyTo, "you@example.com")],
       submit: { label: "Save reply-to email", action_id: "save:reply-to" } }, ...failureFor("reply-to"), { type: "divider" });
   blocks.push(header("Box sizes"), { type: "table", page_action_id: "boxes", empty_text: "No box sizes yet. Labels need at least one.",

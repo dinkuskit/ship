@@ -7,16 +7,18 @@ the everyday steps on a Shipping page in the store admin.
 Two parts live here:
 
 - **The Ship plugin** (this directory, Registry names `dinkus-ship` and
-  `dinkus-ship-beta`): a sandboxed EmDash plugin with one admin page,
-  "Shipping". Editors and Administrators see the paid orders Commerce sent to
+  `dinkus-ship-beta`): a sandboxed EmDash plugin with two admin pages,
+  "Shipments" and "Shipping settings". Editors and Administrators see the paid orders handed over to
   Ship, see USPS prices, press Buy label, Print label (the PDF opens in a new
   tab) and Cancel label. It keeps no label data: every click reads from, or buys
-  through, hosted Ship, so the two can never disagree. GrillTrack
+  through, hosted Ship, so the two can never disagree. Its private `sync` route
+  is how the store's own code hands paid orders to Ship and bought labels back
+  to Commerce ([the handoff contract](docs/contracts/ship-sync-v1.md)). GrillTrack
   `ship-registry-plugin-001`, [the decision](docs/decisions/ship-registry-plugin.md),
   [the wire contract](docs/contracts/ship-plugin-v1.md).
 - **The hosted Ship service** ([`service/`](service/README.md)): the Cloudflare
-  Worker behind ship.dinkuskit.com. It takes Commerce's orders, buys, keeps and
-  cancels labels, sends the shipped email, and serves the owner's own pages
+  Worker behind ship.dinkuskit.com. It takes the store's orders, buys, keeps and
+  cancels labels, and serves the owner's own pages
   (Sign in with DinkusKit.com): Settings, the owner's Pitney Bowes postage
   account, refunds and label history. It is the full path and the fallback
   when the plugin is not installed.
@@ -26,9 +28,9 @@ Two parts live here:
 The organization [vision](https://github.com/dinkuskit/.github/blob/main/VISION.md)
 and [scope and planning](https://github.com/dinkuskit/.github/blob/main/ROADMAP.md)
 set the direction of independently useful, connected tools. Ship remains
-optional to install. Its current connection flow requires Commerce first and
-its intake accepts Commerce orders; broader independent onboarding or external
-order intake still needs a focused design and proof. The direction does not
+optional to install. It connects to DinkusKit.com on its own, with no other
+plugin connected first; its intake accepts Commerce orders, and external order
+intake still needs a focused design and proof. The direction does not
 widen the current provider scope or authorize unattended label purchases.
 
 ## Status
@@ -47,11 +49,11 @@ nothing is charged. Live postage is not on yet
 
 ## How a label gets bought from the store admin
 
-1. An Administrator presses **Connect** on the Shipping page, after Commerce is
-   connected, and the business owner presses Approve at DinkusKit.com. When the
+1. An Administrator presses **Connect** on the Shipping page and the business
+   owner presses Approve at DinkusKit.com. When the
    store is already connected, the page offers **Finish setup** instead, with no
    second Approve. Either way Ship turns on for the store, and DinkusKit.com
-   gives the plugin its own store key, good only for `ship:admin` passes, which
+   gives the plugin its own store key, good only for Ship's passes, which
    the plugin keeps in its encrypted settings. Nobody pastes a key.
 2. The plugin trades the key at `https://dinkuskit.com/api/store-passes` for a
    5-minute `ship:admin` pass and reuses that pass for later clicks for up to a
@@ -62,8 +64,9 @@ nothing is charged. Live postage is not on yet
    print link or a cancel. Ship buys from Pitney Bowes with DinkusKit's developer
    keys and the store's own postage account; TEST orders get free sandbox labels
    (or practice labels) and never live postage.
-4. Commerce picks the label up from Ship within a few minutes and marks the
-   order Completed with the tracking number, exactly as from Ship's own page.
+4. The store hands the label to Commerce within a few minutes, and Commerce
+   marks the order Completed with the tracking number, exactly as from Ship's own
+   page. The Store emails plugin then tells the shopper.
 
 ## Develop
 
@@ -88,8 +91,8 @@ checking it against the tree (`scripts/check-feature-map.mjs`), and the Reposito
 contract workflow runs that tier on every pull request and push to main, next to CI.
 
 `src/plugin.ts` is the Registry entry; `src/admin.ts` routes the Shipping
-page's clicks, `src/pages.ts` draws the Block Kit pages and `src/ship.ts` talks
-to DinkusKit.com and Ship. The manifest is `emdash-plugin.jsonc`. The plugin
+page's clicks, `src/pages.ts` draws the Block Kit pages, `src/sync.ts` is the
+order handoff and `src/ship.ts` talks to DinkusKit.com and Ship. The manifest is `emdash-plugin.jsonc`. The plugin
 CLI's declaration build needs TypeScript's JavaScript API, so this directory
 pins TypeScript 6; the service under `service/` type-checks on TypeScript 7.
 

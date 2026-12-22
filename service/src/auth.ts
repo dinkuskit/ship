@@ -2,7 +2,7 @@ import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { assertSite, assertTuple } from "./isolation.js";
 import { ServiceError } from "./errors.js";
 
-/** ship:orders is Commerce's; ship:admin is the Ship Registry plugin's (both store passes from DinkusKit.com). */
+/** ship:orders is the order handoff's (the Ship plugin's sync route, and an older Commerce); ship:admin is the plugin's pages'. Both are store passes from DinkusKit.com. */
 export type ShipScope = "ship:orders" | "ship:admin";
 
 /** The longest store id Ship keeps; DinkusKit.com's ids are far shorter. */

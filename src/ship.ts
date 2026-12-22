@@ -4,7 +4,7 @@ import type { PluginContext } from "emdash/plugin";
  * The plugin's side of the Ship contract (docs/contracts/ship-plugin-v1.md).
  * The store key goes only to DinkusKit.com's fixed store-passes address, never to
  * Ship or anywhere named in settings (ship-registry-plugin-001, store-key rules).
- * The key is traded for a 5-minute ship:admin pass, which is kept in the plugin's KV and
+ * The key is traded for a 5-minute pass for one scope (ship:admin for the pages, ship:orders for the handoff), which is kept in the plugin's KV and
  * reused by later clicks for up to a minute after it was traded, so a burst of clicks shares
  * one trade and a key replaced or a Ship turned off at DinkusKit.com stops clicks within a minute.
  */
@@ -13,14 +13,17 @@ export const ISSUER = "https://dinkuskit.com/account";
 export const SHIP_ORIGIN = "https://ship.dinkuskit.com";
 export const AUDIENCE = "dinkus-ship";
 export const SCOPE = "ship:admin";
+/** The scope the store's own handoff uses (src/sync.ts); hosted Ship refuses it on the admin routes and `ship:admin` on the handoff's. */
+export const ORDERS_SCOPE = "ship:orders";
+export type Scope = typeof SCOPE | typeof ORDERS_SCOPE;
 /** Ship's biggest answer is one order with its 500 lines and label history, far below this; the list is bounded rows. */
 const MAX_ANSWER_BYTES = 1024 * 1024;
 /** A kept pass is reused only for this long after DinkusKit.com issued it, so a revoked key stops clicks within a minute. */
 export const PASS_REUSE_SECONDS = 60;
 /** A kept pass is reused only while it has at least this long left, so a call never starts on a pass about to expire. */
 const PASS_REUSE_MARGIN_SECONDS = 30;
-/** Where this store's pass is kept between clicks (the plugin's own KV, `cache:` namespace). */
-export const passCacheKey = (siteId: string) => `cache:pass:${siteId}`;
+/** Where this store's pass is kept between calls (the plugin's own KV, `cache:` namespace), one place per scope. */
+export const passCacheKey = (siteId: string, scope: Scope = SCOPE) => `cache:pass:${siteId}${scope === SCOPE ? "" : ":orders"}`;
 /** What is kept: the pass and a fingerprint of the key it was traded with, never the key itself. */
 interface KeptPass { token: string; key: string }
 /** What a credential resolves to: the pass, and whether it was kept in the KV rather than freshly traded. */
@@ -119,12 +122,12 @@ function jwtPart(encoded: string): Record<string, unknown> | null {
  * With `reuse`, a kept pass is admitted only while it is under PASS_REUSE_SECONDS old and has
  * PASS_REUSE_MARGIN_SECONDS left, so a revoked key stops clicks within a minute.
  */
-export function admitPass(token: unknown, siteId: string, reuse = false): string {
+export function admitPass(token: unknown, siteId: string, reuse = false, scope: Scope = SCOPE): string {
   const parts = typeof token === "string" && token.length <= 16384 ? token.split(".") : [];
   const payload = parts.length === 3 && parts.every(part => /^[A-Za-z0-9_-]+$/.test(part)) ? jwtPart(parts[1]!) : null;
   const now = Math.floor(Date.now() / 1000);
   if (!payload || payload.iss !== ISSUER || !(payload.aud === AUDIENCE || Array.isArray(payload.aud) && payload.aud.includes(AUDIENCE)) ||
-      payload.site_id !== siteId || typeof payload.scope !== "string" || !payload.scope.split(" ").includes(SCOPE) ||
+      payload.site_id !== siteId || typeof payload.scope !== "string" || !payload.scope.split(" ").includes(scope) ||
       !Number.isSafeInteger(payload.exp) || (payload.exp as number) <= now + (reuse ? PASS_REUSE_MARGIN_SECONDS : 0) ||
       reuse && (!Number.isSafeInteger(payload.iat) || now >= (payload.iat as number) + PASS_REUSE_SECONDS)) {
     throw new ShipError("PASS", "DinkusKit.com sent a pass Ship cannot use. Try again in a moment.");
@@ -139,18 +142,19 @@ const PASS_REFUSALS: Record<string, string> = {
   service_not_enabled: "Ship is off for this store at DinkusKit.com. An Administrator presses Connect again on this page to turn it on.",
   service_cut_off: "DinkusKit.com has cut Ship off for this store. Contact DinkusKit.",
   store_suspended: "This store is suspended at DinkusKit.com.",
+  scope_not_allowed: "DinkusKit.com does not let this plugin's store key do that yet.",
   rate_limited: "DinkusKit.com is busy with this store's passes. Try again in a minute.",
 };
 
-/** Trades the store key for a fresh ship:admin pass at DinkusKit.com's one fixed address. */
-export async function tradeStoreKey(ctx: PluginContext, siteId: string, key: string): Promise<string> {
+/** Trades the store key for a fresh pass for one scope at DinkusKit.com's one fixed address. */
+export async function tradeStoreKey(ctx: PluginContext, siteId: string, key: string, scope: Scope = SCOPE): Promise<string> {
   if (!ctx.http) throw new ShipError("NETWORK", "This plugin was installed without network access, so it cannot reach DinkusKit.com.");
   let response: Response;
   try {
     response = await ctx.http.fetch(STORE_PASSES_URL, {
       method: "POST", cache: "no-store", redirect: "error",
       headers: { accept: "application/json", authorization: `Bearer ${key}`, "content-type": "application/json" },
-      body: JSON.stringify({ site_id: siteId, scope: SCOPE, audience: AUDIENCE }),
+      body: JSON.stringify({ site_id: siteId, scope, audience: AUDIENCE }),
     });
   } catch {
     throw new ShipError("NETWORK", "DinkusKit.com could not be reached. Try again in a moment.");
@@ -161,7 +165,7 @@ export async function tradeStoreKey(ctx: PluginContext, siteId: string, key: str
     const reason = typeof error === "string" ? PASS_REFUSALS[error] : undefined;
     throw new ShipError(error === "invalid_store_key" || error === "site_mismatch" || error === "service_not_enabled" ? "RECONNECT" : "PASS", reason ?? `DinkusKit.com refused to sign a pass (${response.status}). Try again in a moment.`, response.status);
   }
-  return admitPass((body as { access_token?: unknown }).access_token, siteId);
+  return admitPass((body as { access_token?: unknown } | null)?.access_token, siteId, false, scope);
 }
 
 export interface Ship {
@@ -219,18 +223,21 @@ export function adminPageFrom(requestUrl: string | undefined): string | null {
  */
 const flights = new Map<string, Promise<Credential>>();
 
+/** One call to hosted Ship: the parsed answer, or a ShipError with Ship's code and status. */
+export type HostedCall = (method: "GET" | "POST", path: string, body?: unknown) => Promise<unknown>;
+
 /**
- * Hosted Ship for this store. A pass kept in the plugin's KV is reused while it is under a minute
+ * Calls to hosted Ship for this store under one scope. A pass kept in the plugin's KV is reused while it is under a minute
  * old and was traded with the key now in the settings; otherwise the key is traded for a fresh one,
  * which is kept for the next click. A kept pass Ship no longer accepts (401) is dropped and the
  * call retried once on a fresh pass.
  */
-export function ship(ctx: PluginContext, siteId: string, key: string, adminPage: string | null = null, adminUser: string | null = null): Ship {
-  const cacheKey = passCacheKey(siteId);
+export function hostedShip(ctx: PluginContext, siteId: string, key: string, scope: Scope, headers: Record<string, string> = {}): HostedCall {
+  const cacheKey = passCacheKey(siteId, scope);
   let pass: Promise<Credential> | undefined;
   // The KV is a convenience: a click never fails because the pass could not be kept or read.
   const fresh = async (): Promise<Credential> => {
-    const token = await tradeStoreKey(ctx, siteId, key);
+    const token = await tradeStoreKey(ctx, siteId, key, scope);
     try {
       await ctx.kv?.set(cacheKey, { token, key: await keyFingerprint(key) } satisfies KeptPass);
     } catch { /* traded per click until the KV answers */ }
@@ -248,7 +255,7 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
     try {
       const stored = await ctx.kv?.get<Partial<KeptPass> | null>(cacheKey);
       if (stored?.key !== await keyFingerprint(key)) throw new ShipError("PASS", "kept for another key");
-      return { token: admitPass(stored.token, siteId, true), kept: true };
+      return { token: admitPass(stored.token, siteId, true, scope), kept: true };
     } catch {
       return fresh();
     }
@@ -264,7 +271,8 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
       throw error;
     }
     try {
-      admitPass(value.token, siteId, true);
+      // The handoff trades at most once per call, whatever the pass says of its age: it has 30 sandbox calls and 20 seconds.
+      admitPass(value.token, siteId, value.kept || scope === SCOPE, scope);
       return { used: current, value };
     } catch {
       if (pass === current) pass = fresh();
@@ -279,6 +287,8 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
   }
   async function credential(): Promise<{ used: Promise<Credential>; value: Credential }> {
     if (pass) return resolveCredential(pass);
+    // The handoff gives up after its deadline, so it never leaves a stalled trade behind for the next minute's call to wait on.
+    if (scope !== SCOPE) return resolveCredential(pass = kept());
     // Page loads at once share the one in-flight trade for this store and key, in this process.
     const flightKey = `${cacheKey}:${await keyFingerprint(key)}`;
     let flight = flights.get(flightKey);
@@ -293,15 +303,13 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
   }
   async function call(method: "GET" | "POST", path: string, body?: unknown, retried = false): Promise<unknown> {
     const { used, value: { token, kept: reused } } = await credential();
-    admitPass(token, siteId);
+    admitPass(token, siteId, false, scope);
     let response: Response;
     try {
       response = await ctx.http!.fetch(`${SHIP_ORIGIN}${path}`, {
         method, cache: "no-store", redirect: "error",
         headers: {
-          accept: "application/json", authorization: `Bearer ${token}`,
-          ...(adminPage === null ? {} : { [ADMIN_PAGE_HEADER]: adminPage }),
-          ...(adminUser === null ? {} : { [ADMIN_USER_HEADER]: adminUser }),
+          accept: "application/json", authorization: `Bearer ${token}`, ...headers,
           ...(body === undefined ? {} : { "content-type": "application/json" }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -328,6 +336,15 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
     throw new ShipError(code, code === "INTERNAL" ? "Ship could not finish that. Try again." : message, response.status,
       code === "CHECK_PITNEY_BOWES" && typeof retry === "string" && /^shp[a-z0-9]{22}$/.test(retry) ? retry : undefined);
   }
+  return call;
+}
+
+/** Hosted Ship for the store admin's pages (scope `ship:admin`). */
+export function ship(ctx: PluginContext, siteId: string, key: string, adminPage: string | null = null, adminUser: string | null = null): Ship {
+  const call = hostedShip(ctx, siteId, key, SCOPE, {
+    ...(adminPage === null ? {} : { [ADMIN_PAGE_HEADER]: adminPage }),
+    ...(adminUser === null ? {} : { [ADMIN_USER_HEADER]: adminUser }),
+  });
   const segment = (id: string) => encodeURIComponent(id);
   return {
     siteId,

@@ -4,7 +4,11 @@ Not yet. The hosted service runs in sandbox mode. Sandbox and practice labels ar
 
 **Do I need Commerce?**
 
-Yes. The current connection flow requires Commerce first, and Ship receives orders from it. Installing Ship does not build a storefront.
+For orders, yes: the paid orders Ship labels come from DinkusKit Commerce. To connect, no: Ship connects to DinkusKit.com on its own. Installing Ship does not build a storefront.
+
+**Who emails the shopper?**
+
+The Store emails plugin sends the shipping email when an order completes. Ship buys and prints the label.
 
 **Does cancelling a label refund the customer's order?**
 

@@ -210,11 +210,14 @@ test("Connect: the owner approves at DinkusKit.com, the proof route vouches for 
   assert.equal((await proofOf(h, { connection_id: CONNECTION })).status, 404, "a finished Connect vouches for nothing");
 });
 
-test("Ship joins the store Commerce made: before Commerce connects, Connect says so", async () => {
-  const h = host({ siteId: null, key: null, role: 50, dinkus: { "/api/store-connections": () => Response.json({ error: "connect_commerce_first" }, { status: 409 }) } });
-  const page = text(await h.page({ type: "block_action", action_id: "connect" }));
-  assert.match(page, /Connect Commerce first/);
-  assert.deepEqual(h.saved(), {});
+test("Ship connects on its own: no page before or during Connect sends anyone to Commerce first", async () => {
+  const waiting = host({ siteId: null, key: null, role: 50, dinkus: { "/api/store-connections": started() } });
+  const refused = host({ siteId: null, key: null, role: 50, dinkus: { "/api/store-connections": () => Response.json({ error: "connect_commerce_first" }, { status: 409 }) } });
+  const connect = { type: "block_action", action_id: "connect" };
+  const first = text(await waiting.page(load));
+  assert.match(first, /Ship connects on its own/);
+  for (const page of [first, text(await waiting.page(connect)), text(await refused.page(connect))]) assert.doesNotMatch(page, /Commerce/);
+  assert.deepEqual(refused.saved(), {});
 });
 
 test("a refused or answered-wrong Connect starts over, and Cancel keeps the key the store already had", async () => {
