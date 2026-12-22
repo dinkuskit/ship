@@ -82,7 +82,7 @@ npm ci --ignore-scripts
 npm run typecheck
 npm test            # builds the plugin, runs the 128 KiB Registry bundle check, then the tests
 bin/verify-ship quick  # the feature map check, then the above; CI runs this on every pull request
-bin/verify-ship full   # quick plus the hosted service's checks and a dry release preparation
+bin/verify-ship full   # quick plus the hosted service's checks, the order handoff end to end and a dry release preparation
 ```
 
 [FEATURE_MAP.md](FEATURE_MAP.md) maps Ship's surfaces to their files, entry points,

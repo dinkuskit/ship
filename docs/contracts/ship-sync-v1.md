@@ -23,14 +23,17 @@ Administrator or an API token included. Over HTTP EmDash lets only a signed-in
 person reach a private route, so a call with nobody is the store's own code. This
 is the gate Courier's doors use.
 
-A refusal's message starts with its code, because EmDash's sandbox passes on only
-the message. The status is the one the door sets: over HTTP a sandboxed plugin's
-refusal reads `400 ROUTE_ERROR` with that message, as with Courier's doors.
+The code and status below are the ones the door sets. EmDash's sandbox passes on only
+the message, so the message carries the code: a sandboxed plugin's `STORE_ONLY` or
+`BAD_SYNC_REQUEST` arrives as `ROUTE_ERROR` with that message, `400` over HTTP and
+without a status in-process, as with Courier's doors. EmDash's Node sandbox puts
+`Plugin dinkus-ship:<version> route sync failed: ` in front, so look for the code in
+the message, not at its start.
 
 | Code | Status | When |
 | --- | --- | --- |
 | `STORE_ONLY` | 403 | The call carries a signed-in person. |
-| `METHOD_NOT_ALLOWED` | 405 | The call is not a POST. EmDash answers this first over HTTP. |
+| `METHOD_NOT_ALLOWED` | 405 | The call is not a POST. EmDash answers this first, in-process too. |
 | `BAD_SYNC_REQUEST` | 400 | The input is not the shape below. Nothing was read or sent. |
 
 ## Request
