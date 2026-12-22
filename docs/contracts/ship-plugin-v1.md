@@ -43,8 +43,8 @@ through, Ship.
   receipt on its one public route, `store-proof`, while that Connect waits, and
   polls `/api/store-connections/token` on Check or page load. The business owner
   approves at DinkusKit.com; the answer is `{ store_key, site_id }`, saved in
-  the encrypted `connection` setting in place of the verifier. DinkusKit.com
-  refuses with `connect_commerce_first` until Commerce has connected the store.
+  the encrypted `connection` setting in place of the verifier. No other plugin has
+  to connect first: DinkusKit.com makes the store when it does not know it yet.
   A key DinkusKit.com no longer knows (`invalid_store_key`, `site_mismatch`), or a
   store where Ship is off (`service_not_enabled`), shows **Connect again**.
 - Connecting turns Ship on for the store (store-connect-ship-on-at-setup-126); the
@@ -159,9 +159,10 @@ address and the calling admin's email filled in, or null while Ship cannot conne
 owners' accounts). The Shipper ID, who connected the account and DinkusKit's developer
 id never cross to the plugin.
 
-The `ship:orders` routes (`/v1/orders`, `/v1/labels`, `/v1/labels/ack`) are
-unchanged and refuse a `ship:admin` pass, as the admin routes refuse a
-`ship:orders` one.
+The `ship:orders` routes (`/v1/orders`, `/v1/labels`, `/v1/labels/ack`) refuse a
+`ship:admin` pass, as the admin routes refuse a `ship:orders` one. The plugin's
+private `sync` route calls them with a second pass traded for the same key:
+[ship-sync-v1.md](ship-sync-v1.md).
 
 ## The print link
 

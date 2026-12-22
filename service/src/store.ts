@@ -10,7 +10,7 @@ import { GRACE_SECONDS, REFRESH_SECONDS } from "./session.js";
 import type { Delivery } from "./delivery.js";
 import { trackingIndex } from "./tracking.js";
 
-/** Commerce reads at most this many labels per call (dinkuskit/commerce src/features/orders/ship.ts). */
+/** At most this many labels per call; the Ship plugin's sync route asks for fewer with `?limit=`. */
 export const LABELS_PER_LIST = 100;
 
 const EVENT_ID = /^[A-Za-z0-9._:-]{1,200}$/;
@@ -2507,7 +2507,8 @@ export class StoreShipping extends DurableObject<Env> {
   /**
    * One shipped email per completion: the order id plus the completion time, so a
    * retried or newer version of the same completion never sends twice, and an
-   * order moved back to Processing and completed again sends a new one.
+   * order moved back to Processing and completed again sends a new one. A completion
+   * handed over without an email is settled as sending none, whatever arrives later.
    */
   private async queueShippedEmail(order: ShipOrder): Promise<void> {
     if (isolation(this.env) || order.status !== "completed" || !order.completed) return;
@@ -2515,8 +2516,8 @@ export class StoreShipping extends DurableObject<Env> {
     const connectedAt = Date.parse(this.meta("connected_at") ?? "");
     if (!Number.isFinite(completedAt) || completedAt < connectedAt - BEFORE_CONNECT_MS) return;
     const now = Date.now();
-    this.sql.exec(`INSERT OR IGNORE INTO shipped_emails (order_id, completed_at, state, next_at, created_at) VALUES (?, ?, 'pending', ?, ?)`,
-      order.orderId, order.completed.at, now, now);
+    this.sql.exec(`INSERT OR IGNORE INTO shipped_emails (order_id, completed_at, state, next_at, created_at) VALUES (?, ?, ?, ?, ?)`,
+      order.orderId, order.completed.at, order.email === null ? "no_recipient" : "pending", now, now);
   }
 
   /**
@@ -2566,8 +2567,9 @@ export class StoreShipping extends DurableObject<Env> {
       // The owner moved the order back to Processing, or completed it again, before the email went out.
       if (!order || order.status !== "completed" || order.completed?.at !== row.completed_at) { finish("superseded"); continue; }
       if (now - row.created_at > EMAIL_MAX_AGE_MS) { finish("expired"); continue; }
-      // TEST orders email the store owner (the reply-to address), never the shopper.
-      const to = order.test ? settings.replyTo : order.email;
+      // An order without an email gets none from Ship, TEST orders too: Store emails sends the one shipping email.
+      // TEST orders otherwise email the store owner (the reply-to address), never the shopper.
+      const to = order.email === null ? null : order.test ? settings.replyTo : order.email;
       if (!to) { finish("no_recipient"); continue; }
       try {
         await sender.send(shippedEmail(order, { to, from: this.env.SHIP_EMAIL_FROM || DEFAULT_FROM, storeName: settings.storeName, replyTo: settings.replyTo }));
@@ -3149,9 +3151,10 @@ export class StoreShipping extends DurableObject<Env> {
    * event is held back — not retired — until checking the cancellation resolves it: a
    * confirmed cancel retires it, and proof the label is still live lets it go to
    * Commerce again. A check that shows neither leaves the event held back.
-   * Events with no such label (older rows included) are delivered as before.
+   * Events with no such label (older rows included) are delivered as before. Only the rows
+   * listed are marked as polled, so a caller that takes eight asks for eight.
    */
-  async listLabels(admission: Record<string, unknown> = {}): Promise<Outcome> {
+  async listLabels(admission: Record<string, unknown> = {}, limit = LABELS_PER_LIST): Promise<Outcome> {
     try {
       assertTuple(this.env, admission);
       this.checkIsolation();
@@ -3193,7 +3196,7 @@ export class StoreShipping extends DurableObject<Env> {
           }
           rows.push(row);
           rowEventIds.add(row.event_id);
-          if (rows.length >= LABELS_PER_LIST) break;
+          if (rows.length >= limit) break;
           continue;
         }
         const verdict = this.classifyPendingEvent(row, deliveredNullVerKeys, false);
@@ -3207,13 +3210,13 @@ export class StoreShipping extends DurableObject<Env> {
         }
         rows.push(row);
         rowEventIds.add(row.event_id);
-        if (rows.length >= LABELS_PER_LIST) break;
+        if (rows.length >= limit) break;
       }
       // Mid-backfill starvation guard: if a prefix of deferred legacy rows hit MAX_LAZY_RETIRE_PER_POLL,
       // serve deliverable bound purchases directly via bound_label_events_deliverable (seq-ordered,
       // excluding acked/held/retired/non-bought rows, zero temp B-tree).
-      if (!ready && deferredOrderIds.length > 0 && rows.length < LABELS_PER_LIST) {
-        const remaining = LABELS_PER_LIST - rows.length;
+      if (!ready && deferredOrderIds.length > 0 && rows.length < limit) {
+        const remaining = limit - rows.length;
         const boundDeliverable = this.sql.exec<{ event_id: string; order_id: string; version: number; carrier: string; tracking: string; polled_at: string | null }>(
           `SELECT e.event_id, e.order_id, e.version, e.carrier, e.tracking, e.polled_at
             FROM bound_label_events b INDEXED BY bound_label_events_deliverable
@@ -3225,7 +3228,7 @@ export class StoreShipping extends DurableObject<Env> {
           if (rowEventIds.has(row.event_id)) continue;
           rows.push(row);
           rowEventIds.add(row.event_id);
-          if (rows.length >= LABELS_PER_LIST) break;
+          if (rows.length >= limit) break;
         }
       }
       if (isolation(this.env)) {

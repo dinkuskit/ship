@@ -140,7 +140,7 @@ test("the page shows Ship's settings with the ship-from form, Pitney Bowes sign-
   const response = await h.page(load);
   const page = text(response);
   for (const part of ["Ship from", "Save ship-from address", "Pitney Bowes postage", "Create your Pitney Bowes account", "Connect Pitney Bowes",
-    "Shipped email", "Demo Shop (your store's Site title)", "Save reply-to email", "Box sizes", "No box sizes yet", "Add box size"]) assert.ok(page.includes(part), part);
+    "Shipping email", "The Store emails plugin tells the shopper", "Demo Shop (your store's Site title)", "Save reply-to email", "Box sizes", "No box sizes yet", "Add box size"]) assert.ok(page.includes(part), part);
   // Sign-up stays on Pitney Bowes' own site, as Ship's own Settings links it.
   assert.ok(page.includes(JSON.stringify(SIGNUP)));
   assert.match(page, /"type":"secret_input","action_id":"password"/);
