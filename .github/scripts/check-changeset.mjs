@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 // Every pull request carries a changeset (docs/tests/CI-only PRs use an
 // empty one). While Ship is on 0.x, fixes are patch and everything else
-// is minor; major is rejected until the 1.0.0 gate. See RELEASING.md.
+// is minor; major is rejected until the 1.0.0 gate. See docs/RELEASING.md.
 const PACKAGE_NAME = "@dinkuskit/ship";
 const ALLOWED_BUMPS = new Set(["patch", "minor"]);
 

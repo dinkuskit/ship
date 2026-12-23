@@ -18,7 +18,7 @@ release-action from [emdash-cms/emdash#4467](https://github.com/emdash-cms/emdas
 which uploads the bundle, its attestation and the listing images named in the
 prepared manifest; the service validates and stores those images. Publication
 still requires the existing release and approval flow; successful local
-preparation does not mean the registry is updated. See `RELEASING.md`.
+preparation does not mean the registry is updated. See `docs/RELEASING.md`.
 
 `assets/listing/icon.webp` is the website's
 [ship.webp](https://github.com/dinkuskit/dinkuskit/blob/920aea3f012a14beb90d1be7264121dd7a8dd105/public/brand/ship.webp)
