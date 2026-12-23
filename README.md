@@ -97,7 +97,7 @@ CLI's declaration build needs TypeScript's JavaScript API, so this directory
 pins TypeScript 6; the service under `service/` type-checks on TypeScript 7.
 
 Releases go through Changesets and the EmDash Registry: see
-[RELEASING.md](RELEASING.md).
+[docs/RELEASING.md](docs/RELEASING.md).
 
 ## Install type
 
