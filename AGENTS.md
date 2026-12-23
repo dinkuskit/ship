@@ -14,6 +14,8 @@ with the [charter](docs/CHARTER.md) and current decisions. Wider independent-too
 direction does not change Ship's current Commerce connection and order intake,
 provider boundary or explicit label-purchase approval.
 
+- **Narrow WHAT / Unconstrained HOW:** Default NO to added UI, API, CLI, or config surface; run unconstrained `HOW` behind frozen contracts and read-only oracles ([docs/CHARTER.md](docs/CHARTER.md#narrow-what--unconstrained-how)).
+
 For material product or architecture questions and relevant grills, use the
 maintained [emdash-commerce research guidance](https://github.com/saariuslystoned/SaariusSkills/blob/23f2bb1208b3baa7aedaa87faec00395f9bdd061/skills/emdash-commerce/SKILL.md)
 and its selective REA reference. Keep research, accepted design, active work
