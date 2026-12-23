@@ -3,9 +3,10 @@ import { pluginResponse, type PluginContext, type PluginResponse } from "emdash/
 /**
  * Connect to DinkusKit (store-connect-per-plugin-key-080, store-connect-flow-081): an Administrator
  * presses Connect, the business owner approves at DinkusKit.com, and DinkusKit.com hands this plugin
- * its own store key, limited to ship:admin passes. Commerce connects first and makes the store;
- * Ship only joins it. The key and the Store ID are kept in the encrypted "connection" setting; the
- * owner never pastes either.
+ * its own store key, limited to Ship's passes (ship:admin for the pages, ship:orders for the handoff in
+ * src/sync.ts). Ship connects on its own: DinkusKit.com makes the store when it does not know it yet and
+ * joins it when another plugin already did. The key and the Store ID are kept in the encrypted
+ * "connection" setting; the owner never pastes either.
  */
 export const CONNECT_URL = "https://dinkuskit.com/api/store-connections";
 /** Finish setup (store-connect-approve-once-125): whether this store is already connected, and joining it without a second Approve. */
@@ -45,7 +46,6 @@ export type ConnectView =
 export interface ConnectedTo { business: string; plugins: ("commerce" | "payments" | "ship")[] }
 const PLUGINS = ["commerce", "payments", "ship"];
 
-const COMMERCE_FIRST = "Connect Commerce first. Press Connect in the Commerce plugin, then come back here and press Connect.";
 const RESTART = "Connect did not finish. Press Connect to start again.";
 const UNCONFIRMED = "Ship setup could not be confirmed. Start a new connection to try again.";
 /**
@@ -87,6 +87,11 @@ async function saved(ctx: PluginContext): Promise<{ value: Saved; revision: stri
 const connectedIn = (value: Saved): ConnectView | null =>
   safe(value.siteId, 200) && SITE_ID_RE.test(value.siteId) && typeof value.storeKey === "string" && STORE_KEY_RE.test(value.storeKey)
     ? { state: "connected", siteId: value.siteId, key: value.storeKey } : null;
+/** The Store ID and key as saved now, asking nobody: a waiting Connect stays as it is, and an older key keeps working. */
+export async function savedConnection(ctx: PluginContext): Promise<{ siteId: string; key: string } | null> {
+  const connected = connectedIn((await saved(ctx)).value);
+  return connected?.state === "connected" ? { siteId: connected.siteId, key: connected.key } : null;
+}
 /**
  * Not connected: a store upgraded from 0.2.1 is told why it must Connect. Only the plain Store ID is
  * looked at; the old key, encrypted under a setting this version no longer declares, is never read.
@@ -208,7 +213,7 @@ export async function finishSetup(ctx: PluginContext): Promise<ConnectView> {
     if ((await write(ctx, revision, withoutFlow(value))).applied) await ctx.kv.delete(controlKey(flowId));
     return connectedIn(value) ?? { state: "disconnected", failure };
   };
-  if (!response.ok) return stop(body?.error === "connect_commerce_first" ? COMMERCE_FIRST : RESTART);
+  if (!response.ok) return stop(RESTART);
   if (body.site_id !== receipt.site_id || typeof body.store_key !== "string" || !STORE_KEY_RE.test(body.store_key)) return stop(RESTART);
   const next: Saved = { siteId: receipt.site_id, storeKey: body.store_key };
   if (!(await write(ctx, revision, next)).applied) return stop(RESTART);
@@ -235,7 +240,7 @@ async function begin(ctx: PluginContext, finishing = false): Promise<ConnectView
   } catch {
     return { state: "disconnected", failure: "DinkusKit.com could not be reached. Try again in a moment." };
   }
-  if (!response.ok) return { state: "disconnected", failure: body?.error === "connect_commerce_first" ? COMMERCE_FIRST : RESTART };
+  if (!response.ok) return { state: "disconnected", failure: RESTART };
   const { site_id: siteId, connection_id: connectionId, expires_at: expiresAt, interval } = body;
   if (body.protocol_version !== 2 || !safe(siteId, 200) || !SITE_ID_RE.test(siteId) || !safe(connectionId, 200) || !safe(body.challenge) ||
       !Number.isSafeInteger(expiresAt) || (expiresAt as number) <= Date.now() || (expiresAt as number) > Date.now() + MAX_CONNECT_MS ||

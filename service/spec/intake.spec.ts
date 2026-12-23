@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import worker from "../src/worker";
@@ -160,6 +161,20 @@ test("Commerce reads at most 100 labels at a time", async () => {
   const listed = (await call("GET", "/v1/labels")).json;
   expect(listed).toHaveLength(100);
   expect(listed[0].orderId).toBe("order:0");
+});
+
+test("?limit= lists the oldest few and records only those as seen; an unusable limit lists the full page", async () => {
+  for (let index = 0; index < 10; index++) {
+    await store().recordLabel({ orderId: `order:${index}`, version: 1, carrier: "USPS", tracking: `EXAMPLE-TRACKING-${index}` });
+  }
+  const listed = (await call("GET", "/v1/labels?limit=8")).json as { orderId: string }[];
+  expect(listed.map(label => label.orderId)).toEqual(Array.from({ length: 8 }, (_, index) => `order:${index}`));
+  const polled = await runInDurableObject(store(), async (_, state) =>
+    state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM label_events WHERE polled_at IS NOT NULL").one().n);
+  expect(polled).toBe(8);
+  for (const limit of ["0", "-1", "101", "8.5", "all", ""]) {
+    expect((await call("GET", `/v1/labels?limit=${limit}`)).json).toHaveLength(10);
+  }
 });
 
 test("only a current ship:orders pass from DinkusKit.com for some store gets in", async () => {

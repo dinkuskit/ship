@@ -39,7 +39,7 @@ jobs:
   service:
     name: Hosted service
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: service
@@ -57,3 +57,8 @@ jobs:
       - run: npm run build
       - run: npm run build:sandbox
       - run: npm run verify:entry
+      # The order handoff: the plugin inside EmDash's own dispatch and sandbox, against the service bundle.
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: .
+      - run: npm run test:handoff
+        working-directory: .

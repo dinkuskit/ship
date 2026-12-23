@@ -2,15 +2,15 @@
 
 The hosted Ship service for ship.dinkuskit.com. It runs as a Cloudflare Worker with one SQLite Durable Object per store, like the Payments and Coupons services. GrillTrack decisions: `ship-hosted-service-001`, `ship-order-intake-001` `ship-test-sandbox-labels-001` and `ship-owner-pb-account-001` (approved by Ronald; their ledger records land in a follow-up PR).
 
-Status: order intake for Commerce, the owner's label page, Pitney Bowes sandbox labels (prices, buy, cancel for a refund, for real orders and TEST orders alike), owners connecting their own PB postage accounts, and the shipped email are built. Not built yet:
+Status: order intake, the owner's label page, Pitney Bowes sandbox labels (prices, buy, cancel for a refund, for real orders and TEST orders alike), owners connecting their own PB postage accounts, and the shipped email are built. Not built yet:
 
 - live Pitney Bowes postage: Ship talks only to PB's sandbox, and its sign-up link opens PB's sandbox Merchant Portal. Going live switches both to production.
 
 ship.dinkuskit.com runs this service on the Pitney Bowes sandbox. TEST orders get sandbox labels there once a version with them is deployed.
 
-## What Commerce calls
+## The order handoff
 
-Every call carries `Authorization: Bearer <pass>`. The pass is a store pass from DinkusKit.com:
+The Ship plugin's private `sync` route makes these calls for the store ([docs/contracts/ship-sync-v1.md](../docs/contracts/ship-sync-v1.md)). An older Commerce that still calls Ship itself uses the same three. Every call carries `Authorization: Bearer <pass>`. The pass is a store pass from DinkusKit.com:
 
 - ES256, checked against `ACCOUNT_JWKS_URL`;
 - issuer `ACCOUNT_ISSUER`, audience `ACCOUNT_AUDIENCE` (`dinkus-ship`);
@@ -22,7 +22,7 @@ The store is the pass's `site_id`, never anything in the request.
 | Call | Answer |
 | --- | --- |
 | `POST /v1/orders` with one `dinkuskit.commerce.ship-order/v1` record | `200 { orderId, version }` once Ship has this version or a newer one. `422` when Ship can never label this version: a country other than US, or a record that doesn't match the schema. |
-| `GET /v1/labels` | `200` with labels Commerce has not acknowledged, oldest first, at most 100: `[{ eventId, orderId, version, carrier, tracking }]` |
+| `GET /v1/labels` | `200` with labels Commerce has not acknowledged, oldest first, at most 100: `[{ eventId, orderId, version, carrier, tracking }]`. `?limit=` from 1 to 99 lists fewer, and only the labels listed are recorded as seen; anything else is the full 100. |
 | `POST /v1/labels/ack` with `{ eventId }` | `200`. A repeat, or an id Ship never issued, is still a success. |
 | `GET /` | The service name as plain text |
 
@@ -37,7 +37,7 @@ Other failures:
 
 - `orderId`, `number`, `version`, `status` (`processing` or `completed`), `test` and `completed`.
 - `shipTo`: name, line1, optional line2, city, optional region, postalCode, and country `US`.
-- `email`.
+- `email`, or `null`, as the Ship plugin always sends: Ship then emails nobody about the order.
 - `storeName`, optional: the store's EmDash Site title (`ctx.site.name`), used as the shipped email's sender name. A missing or unusable one is dropped and never refuses the order.
 - `lines`: catalogItemId, name, quantity, optional `weightOz`, and optional `unitPrice` (`{ currency: "USD", minor }`, the whole cents paid per unit before any order-level discount). Commerce starts sending `unitPrice` in the PR after commerce#98. Optional `options` is the shopper's variant choices as one line, such as `Size: M · Colour: Red` (at most 200 characters, from commerce#264); Ship drops an unusable one rather than refusing the order, and shows it with the item.
 
@@ -49,7 +49,7 @@ Ship keeps an address that a label can't use yet, such as one with no state, and
 
 ## What the Ship plugin calls
 
-The Registry plugin `dinkus-ship` (this repository's root) gives the store admin a Shipments page (orders, labels, label history) and a Shipping settings page (ship-from address, Pitney Bowes postage account, reply-to, box sizes) that read from, save to and buy through this service with a `ship:admin` store pass from DinkusKit.com, the same way Commerce uses `ship:orders`. The routes, the five-minute print link (`GET /print/{token}`, no sign-in, one label) and the scope DinkusKit.com must issue are in [docs/contracts/ship-plugin-v1.md](../docs/contracts/ship-plugin-v1.md). The plugin keeps no label data; this service stays the one place labels live, and its pages below stay the full path and the fallback.
+The Registry plugin `dinkus-ship` (this repository's root) gives the store admin a Shipments page (orders, labels, label history) and a Shipping settings page (ship-from address, Pitney Bowes postage account, reply-to, box sizes) that read from, save to and buy through this service with a `ship:admin` store pass from DinkusKit.com, as the order handoff uses `ship:orders`. The routes, the five-minute print link (`GET /print/{token}`, no sign-in, one label) and the scope DinkusKit.com must issue are in [docs/contracts/ship-plugin-v1.md](../docs/contracts/ship-plugin-v1.md). The plugin keeps no label data; this service stays the one place labels live, and its pages below stay the full path and the fallback.
 
 ## Run it
 
@@ -85,7 +85,8 @@ Commerce's "Create shipping label" opens `https://ship.dinkuskit.com/stores/{sit
 - **Settings:** ship-from address, the owner's box sizes, and the shipped email's reply-to address (filled with the first signer-in's email). The sender name is the store's EmDash Site title, which Commerce sends as `storeName`.
 - **Shipped email:** each time Commerce sends an order as Completed (by a Ship label or by the owner's Complete order), Ship emails the shopper once from `SHIP_EMAIL_FROM` (orders@dinkuskit.com). The sender name is the store's Site title and replies go to the reply-to address. The email holds the order number, carrier and tracking number, with a USPS tracking link for USPS. It never lists items and says "shipped", not "delivered".
   - Once per completion: the key is the order id plus `completed.at`. A repeat or newer version of the same completion sends nothing more. An order moved back to Processing and completed again sends a new email, and one moved back before the email went out gets none.
-  - TEST orders email the owner's reply-to address, never the shopper. Orders completed before the store first sent Ship anything (allowing 15 minutes for clock differences) get no email.
+  - An order with `email: null` emails nobody, TEST orders included, and the order page says so: Store emails sends the shipping email.
+  - Other TEST orders email the owner's reply-to address, never the shopper. Orders completed before the store first sent Ship anything (allowing 15 minutes for clock differences) get no email.
   - Sending runs on the store's Durable Object alarm. When the email service fails, Ship tries again after 1 minute, 5 minutes, 30 minutes, 2 hours, 6 hours and 12 hours, then gives up. A failed email never changes the order. The order page shows whether the email went out.
 - Forms are accepted only from Ship's own pages (`Origin` check); pages send a strict Content-Security-Policy.
 

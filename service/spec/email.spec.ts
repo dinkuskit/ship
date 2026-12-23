@@ -96,6 +96,21 @@ test("a TEST order emails the store owner, never the shopper", async () => {
   expect(email!.text).toContain("This is a TEST order.");
 });
 
+test("an order handed over with email: null is emailed to nobody, a TEST order's owner included, so Store emails sends the only one", async () => {
+  for (const isTest of [false, true]) {
+    site = `site-${crypto.randomUUID()}`;
+    await receive(order({ test: isTest, email: null }));
+    await store().saveReplyTo({ replyTo: "owner@example.test" });
+    const at = new Date().toISOString();
+    await receive(completed(2, at, { test: isTest, email: null }));
+    expect(await rows()).toMatchObject([{ state: "no_recipient" }]);
+    // Not even when the same completion comes again with an address, as an older Commerce would send it.
+    await receive(completed(2, at, { test: isTest }));
+    expect(await sendDue()).toEqual([]);
+    expect(await rows()).toMatchObject([{ state: "no_recipient" }]);
+  }
+});
+
 test("orders completed before the store connected to Ship get no email", async () => {
   await receive(completed(2, "2026-01-01T00:00:00.000Z"));
   expect(await rows()).toEqual([]);

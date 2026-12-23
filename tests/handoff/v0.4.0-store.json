@@ -1,0 +1,310 @@
+{
+ "madeBy": "tests/handoff/make-v0.4.0-store.mjs, by running Ship v0.4.0",
+ "madeAt": 1797952112466,
+ "siteId": "site_v040_store",
+ "connection": "{\"siteId\":\"site_v040_store\",\"storeKey\":\"{store key}\"}",
+ "schema": [
+  "CREATE TABLE orders (\n    order_id TEXT PRIMARY KEY, version INTEGER NOT NULL, record TEXT NOT NULL,\n    first_received_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  "CREATE TABLE label_events (\n    seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, order_id TEXT NOT NULL,\n    version INTEGER NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,\n    created_at TEXT NOT NULL, acked_at TEXT, label_id TEXT, retired INTEGER NOT NULL DEFAULT 0, polled_at TEXT, held INTEGER NOT NULL DEFAULT 0)",
+  "CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+  "CREATE TABLE boxes (\n    box_id TEXT PRIMARY KEY, name TEXT NOT NULL, length_in REAL NOT NULL, width_in REAL NOT NULL,\n    height_in REAL NOT NULL, weight_oz REAL NOT NULL, created_at TEXT NOT NULL)",
+  "CREATE TABLE labels (\n    label_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL, test INTEGER NOT NULL,\n    service TEXT NOT NULL, box TEXT NOT NULL, weight_oz REAL NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,\n    pdf BLOB NOT NULL, status TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, cancelled_at TEXT, price_cents INTEGER, shipment_id TEXT, pdf_url TEXT, pdf_expires_at INTEGER, refund TEXT, delivery_state TEXT, delivery_at TEXT, delivery_note TEXT, pdf_reprint_attempts INTEGER)",
+  "CREATE TABLE purchases (\n    transaction_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL, service TEXT NOT NULL, box TEXT NOT NULL,\n    weight_oz REAL NOT NULL, state TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, test INTEGER NOT NULL DEFAULT 0, retry_id TEXT, retry_version INTEGER, retry_ship_from TEXT, shipper_id TEXT, carrier_origin TEXT)",
+  "CREATE TABLE shipped_emails (\n    order_id TEXT NOT NULL, completed_at TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,\n    next_at INTEGER NOT NULL, created_at INTEGER NOT NULL, sent_at INTEGER, PRIMARY KEY (order_id, completed_at))",
+  "CREATE TABLE tracking_work (\n    label_id TEXT PRIMARY KEY, tracking TEXT NOT NULL, action TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,\n    next_at INTEGER NOT NULL, created_at INTEGER NOT NULL)",
+  "CREATE TABLE label_pdf_work (\n    label_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,\n    next_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)",
+  "CREATE TABLE sessions (\n    session_id TEXT PRIMARY KEY, uid TEXT NOT NULL, email TEXT NOT NULL, refresh_token TEXT NOT NULL,\n    checked_at INTEGER NOT NULL, refreshing_until INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)",
+  "CREATE TABLE bound_label_events (\n    label_id TEXT PRIMARY KEY, event_id TEXT NOT NULL, seq INTEGER NOT NULL,\n    acked INTEGER NOT NULL DEFAULT 0, deliverable INTEGER NOT NULL DEFAULT 0)",
+  "CREATE TABLE unbound_acked_events (\n    event_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL,\n    carrier TEXT NOT NULL, tracking TEXT NOT NULL, created_at TEXT NOT NULL)",
+  "CREATE TABLE pending_unbound_events (\n    event_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, order_id TEXT NOT NULL, version INTEGER NOT NULL,\n    carrier TEXT NOT NULL, tracking TEXT NOT NULL, created_at TEXT NOT NULL, is_null INTEGER NOT NULL)",
+  "CREATE TABLE retired_unbound_events (\n    event_id TEXT PRIMARY KEY, seq INTEGER NOT NULL, order_id TEXT NOT NULL, version INTEGER NOT NULL,\n    carrier TEXT NOT NULL, tracking TEXT NOT NULL, created_at TEXT NOT NULL)",
+  "CREATE TABLE track_labels (\n    label_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,\n    status TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL, cancelled_at TEXT)",
+  "CREATE TABLE track_cancelled_spans (\n    order_id TEXT NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,\n    start_at TEXT NOT NULL, end_at TEXT,\n    PRIMARY KEY (order_id, carrier, tracking, start_at)) WITHOUT ROWID",
+  "CREATE TABLE ver_cancelled_spans (\n    order_id TEXT NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL, version INTEGER NOT NULL,\n    start_at TEXT NOT NULL, end_at TEXT,\n    PRIMARY KEY (order_id, carrier, tracking, version, start_at)) WITHOUT ROWID",
+  "CREATE TABLE order_event_index (\n    order_id TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (order_id, seq))",
+  "CREATE TRIGGER labels_ai_track AFTER INSERT ON labels BEGIN\n    INSERT OR REPLACE INTO track_labels (label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at)\n    VALUES (NEW.label_id, NEW.order_id, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'), NEW.status, NEW.version, NEW.created_at, NEW.cancelled_at);\n    UPDATE bound_label_events\n      SET deliverable = CASE\n        WHEN NEW.status = 'bought'\n          AND EXISTS (SELECT 1 FROM label_events WHERE event_id = bound_label_events.event_id AND acked_at IS NULL AND retired = 0 AND held = 0)\n        THEN 1 ELSE 0 END\n      WHERE label_id = NEW.label_id;\n  END",
+  "CREATE TRIGGER labels_au_track AFTER UPDATE OF status, cancelled_at, carrier, tracking, version, created_at ON labels BEGIN\n    INSERT OR REPLACE INTO track_labels (label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at)\n    VALUES (NEW.label_id, NEW.order_id, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'), NEW.status, NEW.version, NEW.created_at, NEW.cancelled_at);\n    UPDATE bound_label_events\n      SET deliverable = CASE\n        WHEN NEW.status = 'bought'\n          AND EXISTS (SELECT 1 FROM label_events WHERE event_id = bound_label_events.event_id AND acked_at IS NULL AND retired = 0 AND held = 0)\n        THEN 1 ELSE 0 END\n      WHERE label_id = NEW.label_id;\n  END",
+  "CREATE TRIGGER labels_ad_track AFTER DELETE ON labels BEGIN\n    DELETE FROM track_labels WHERE label_id = OLD.label_id;\n    UPDATE bound_label_events SET deliverable = 0 WHERE label_id = OLD.label_id;\n  END",
+  "CREATE TRIGGER labels_ai_cancel_spans AFTER INSERT ON labels\n    WHEN NEW.status = 'cancelled' AND (NEW.cancelled_at IS NULL OR NEW.cancelled_at >= NEW.created_at) BEGIN\n    \n    INSERT OR REPLACE INTO track_cancelled_spans (order_id, carrier, tracking, start_at, end_at)\n    VALUES (\n      NEW.order_id, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'),\n      COALESCE(\n        (SELECT CASE WHEN end_at IS NULL OR end_at >= NEW.created_at THEN start_at ELSE NEW.created_at END\n          FROM track_cancelled_spans\n          WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n            AND start_at <= NEW.created_at\n          ORDER BY start_at DESC LIMIT 1),\n        NEW.created_at\n      ),\n      CASE\n        WHEN NEW.cancelled_at IS NULL THEN NULL\n        WHEN (SELECT CASE WHEN end_at IS NULL THEN 1 ELSE 0 END FROM track_cancelled_spans\n               WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n                 AND start_at <= NEW.cancelled_at\n               ORDER BY start_at DESC LIMIT 1) = 1 THEN NULL\n        ELSE COALESCE(\n          (SELECT CASE WHEN end_at > NEW.cancelled_at THEN end_at ELSE NEW.cancelled_at END FROM track_cancelled_spans\n            WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n              AND start_at <= NEW.cancelled_at\n            ORDER BY start_at DESC LIMIT 1),\n          NEW.cancelled_at\n        )\n      END\n    );\n    DELETE FROM track_cancelled_spans\n    WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n      AND start_at > (\n        SELECT start_at FROM track_cancelled_spans\n          WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n            AND start_at <= NEW.created_at\n          ORDER BY start_at DESC LIMIT 1\n      )\n      AND (\n        (SELECT end_at FROM track_cancelled_spans\n          WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n            AND start_at <= NEW.created_at\n          ORDER BY start_at DESC LIMIT 1) IS NULL\n        OR start_at <= (\n          SELECT end_at FROM track_cancelled_spans\n            WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n              AND start_at <= NEW.created_at\n            ORDER BY start_at DESC LIMIT 1\n        )\n      );\n    INSERT OR REPLACE INTO ver_cancelled_spans (order_id, carrier, tracking, version, start_at, end_at)\n    VALUES (\n      NEW.order_id, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'), NEW.version,\n      COALESCE(\n        (SELECT CASE WHEN end_at IS NULL OR end_at >= NEW.created_at THEN start_at ELSE NEW.created_at END\n          FROM ver_cancelled_spans\n          WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n            AND start_at <= NEW.created_at\n          ORDER BY start_at DESC LIMIT 1),\n        NEW.created_at\n      ),\n      CASE\n        WHEN NEW.cancelled_at IS NULL THEN NULL\n        WHEN (SELECT CASE WHEN end_at IS NULL THEN 1 ELSE 0 END FROM ver_cancelled_spans\n               WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n                 AND start_at <= NEW.cancelled_at\n               ORDER BY start_at DESC LIMIT 1) = 1 THEN NULL\n        ELSE COALESCE(\n          (SELECT CASE WHEN end_at > NEW.cancelled_at THEN end_at ELSE NEW.cancelled_at END FROM ver_cancelled_spans\n            WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n              AND start_at <= NEW.cancelled_at\n            ORDER BY start_at DESC LIMIT 1),\n          NEW.cancelled_at\n        )\n      END\n    );\n    DELETE FROM ver_cancelled_spans\n    WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n      AND start_at > (\n        SELECT start_at FROM ver_cancelled_spans\n          WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n            AND start_at <= NEW.created_at\n          ORDER BY start_at DESC LIMIT 1\n      )\n      AND (\n        (SELECT end_at FROM ver_cancelled_spans\n          WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n            AND start_at <= NEW.created_at\n          ORDER BY start_at DESC LIMIT 1) IS NULL\n        OR start_at <= (\n          SELECT end_at FROM ver_cancelled_spans\n            WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n              AND start_at <= NEW.created_at\n            ORDER BY start_at DESC LIMIT 1\n        )\n      );\n  \n  END",
+  "CREATE TRIGGER labels_au_cancel_spans_add AFTER UPDATE OF status, cancelled_at, carrier, tracking, version, created_at ON labels\n    WHEN OLD.status != 'cancelled' AND NEW.status = 'cancelled' AND (NEW.cancelled_at IS NULL OR NEW.cancelled_at >= NEW.created_at) BEGIN\n    \n    INSERT OR REPLACE INTO track_cancelled_spans (order_id, carrier, tracking, start_at, end_at)\n    VALUES (\n      NEW.order_id, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'),\n      COALESCE(\n        (SELECT CASE WHEN end_at IS NULL OR end_at >= NEW.created_at THEN start_at ELSE NEW.created_at END\n          FROM track_cancelled_spans\n          WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n            AND start_at <= NEW.created_at\n          ORDER BY start_at DESC LIMIT 1),\n        NEW.created_at\n      ),\n      CASE\n        WHEN NEW.cancelled_at IS NULL THEN NULL\n        WHEN (SELECT CASE WHEN end_at IS NULL THEN 1 ELSE 0 END FROM track_cancelled_spans\n               WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n                 AND start_at <= NEW.cancelled_at\n               ORDER BY start_at DESC LIMIT 1) = 1 THEN NULL\n        ELSE COALESCE(\n          (SELECT CASE WHEN end_at > NEW.cancelled_at THEN end_at ELSE NEW.cancelled_at END FROM track_cancelled_spans\n            WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n              AND start_at <= NEW.cancelled_at\n            ORDER BY start_at DESC LIMIT 1),\n          NEW.cancelled_at\n        )\n      END\n    );\n    DELETE FROM track_cancelled_spans\n    WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n      AND start_at > (\n        SELECT start_at FROM track_cancelled_spans\n          WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n            AND start_at <= NEW.created_at\n          ORDER BY start_at DESC LIMIT 1\n      )\n      AND (\n        (SELECT end_at FROM track_cancelled_spans\n          WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n            AND start_at <= NEW.created_at\n          ORDER BY start_at DESC LIMIT 1) IS NULL\n        OR start_at <= (\n          SELECT end_at FROM track_cancelled_spans\n            WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n              AND start_at <= NEW.created_at\n            ORDER BY start_at DESC LIMIT 1\n        )\n      );\n    INSERT OR REPLACE INTO ver_cancelled_spans (order_id, carrier, tracking, version, start_at, end_at)\n    VALUES (\n      NEW.order_id, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'), NEW.version,\n      COALESCE(\n        (SELECT CASE WHEN end_at IS NULL OR end_at >= NEW.created_at THEN start_at ELSE NEW.created_at END\n          FROM ver_cancelled_spans\n          WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n            AND start_at <= NEW.created_at\n          ORDER BY start_at DESC LIMIT 1),\n        NEW.created_at\n      ),\n      CASE\n        WHEN NEW.cancelled_at IS NULL THEN NULL\n        WHEN (SELECT CASE WHEN end_at IS NULL THEN 1 ELSE 0 END FROM ver_cancelled_spans\n               WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n                 AND start_at <= NEW.cancelled_at\n               ORDER BY start_at DESC LIMIT 1) = 1 THEN NULL\n        ELSE COALESCE(\n          (SELECT CASE WHEN end_at > NEW.cancelled_at THEN end_at ELSE NEW.cancelled_at END FROM ver_cancelled_spans\n            WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n              AND start_at <= NEW.cancelled_at\n            ORDER BY start_at DESC LIMIT 1),\n          NEW.cancelled_at\n        )\n      END\n    );\n    DELETE FROM ver_cancelled_spans\n    WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n      AND start_at > (\n        SELECT start_at FROM ver_cancelled_spans\n          WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n            AND start_at <= NEW.created_at\n          ORDER BY start_at DESC LIMIT 1\n      )\n      AND (\n        (SELECT end_at FROM ver_cancelled_spans\n          WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n            AND start_at <= NEW.created_at\n          ORDER BY start_at DESC LIMIT 1) IS NULL\n        OR start_at <= (\n          SELECT end_at FROM ver_cancelled_spans\n            WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version\n              AND start_at <= NEW.created_at\n            ORDER BY start_at DESC LIMIT 1\n        )\n      );\n  \n  END",
+  "CREATE TRIGGER labels_au_cancel_spans_rebuild AFTER UPDATE OF status, cancelled_at, carrier, tracking, version, created_at ON labels\n    WHEN OLD.status = 'cancelled' BEGIN\n    \n      DELETE FROM track_cancelled_spans\n        WHERE order_id = OLD.order_id AND carrier = UPPER(TRIM(OLD.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(OLD.tracking, ' \t\n\u000b\f\r                 　﻿');\n      INSERT INTO track_cancelled_spans (order_id, carrier, tracking, start_at, end_at)\n      SELECT OLD.order_id, UPPER(TRIM(OLD.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(OLD.tracking, ' \t\n\u000b\f\r                 　﻿'),\n        MIN(s), CASE WHEN MAX(e) = char(1114111) THEN NULL ELSE MAX(e) END\n      FROM (\n        SELECT s, e,\n          SUM(CASE WHEN prev_max_e IS NULL OR s > prev_max_e THEN 1 ELSE 0 END)\n            OVER (ORDER BY s ASC, e DESC ROWS UNBOUNDED PRECEDING) AS grp\n        FROM (\n          SELECT s, e,\n            MAX(e) OVER (ORDER BY s ASC, e DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_max_e\n          FROM (\n            SELECT created_at AS s, COALESCE(cancelled_at, char(1114111)) AS e\n            FROM labels\n            WHERE order_id = OLD.order_id AND UPPER(TRIM(carrier, ' \t\n\u000b\f\r                 　﻿')) = UPPER(TRIM(OLD.carrier, ' \t\n\u000b\f\r                 　﻿')) AND TRIM(tracking, ' \t\n\u000b\f\r                 　﻿') = TRIM(OLD.tracking, ' \t\n\u000b\f\r                 　﻿')\n              AND status = 'cancelled' AND (cancelled_at IS NULL OR cancelled_at >= created_at)\n          )\n        )\n      )\n      GROUP BY grp;\n      DELETE FROM ver_cancelled_spans\n        WHERE order_id = OLD.order_id AND carrier = UPPER(TRIM(OLD.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(OLD.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = OLD.version;\n      INSERT INTO ver_cancelled_spans (order_id, carrier, tracking, version, start_at, end_at)\n      SELECT OLD.order_id, UPPER(TRIM(OLD.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(OLD.tracking, ' \t\n\u000b\f\r                 　﻿'), OLD.version,\n        MIN(s), CASE WHEN MAX(e) = char(1114111) THEN NULL ELSE MAX(e) END\n      FROM (\n        SELECT s, e,\n          SUM(CASE WHEN prev_max_e IS NULL OR s > prev_max_e THEN 1 ELSE 0 END)\n            OVER (ORDER BY s ASC, e DESC ROWS UNBOUNDED PRECEDING) AS grp\n        FROM (\n          SELECT s, e,\n            MAX(e) OVER (ORDER BY s ASC, e DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_max_e\n          FROM (\n            SELECT created_at AS s, COALESCE(cancelled_at, char(1114111)) AS e\n            FROM labels\n            WHERE order_id = OLD.order_id AND UPPER(TRIM(carrier, ' \t\n\u000b\f\r                 　﻿')) = UPPER(TRIM(OLD.carrier, ' \t\n\u000b\f\r                 　﻿')) AND TRIM(tracking, ' \t\n\u000b\f\r                 　﻿') = TRIM(OLD.tracking, ' \t\n\u000b\f\r                 　﻿')\n              AND version = OLD.version AND status = 'cancelled' AND (cancelled_at IS NULL OR cancelled_at >= created_at)\n          )\n        )\n      )\n      GROUP BY grp;\n    \n    \n      DELETE FROM track_cancelled_spans\n        WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿');\n      INSERT INTO track_cancelled_spans (order_id, carrier, tracking, start_at, end_at)\n      SELECT NEW.order_id, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'),\n        MIN(s), CASE WHEN MAX(e) = char(1114111) THEN NULL ELSE MAX(e) END\n      FROM (\n        SELECT s, e,\n          SUM(CASE WHEN prev_max_e IS NULL OR s > prev_max_e THEN 1 ELSE 0 END)\n            OVER (ORDER BY s ASC, e DESC ROWS UNBOUNDED PRECEDING) AS grp\n        FROM (\n          SELECT s, e,\n            MAX(e) OVER (ORDER BY s ASC, e DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_max_e\n          FROM (\n            SELECT created_at AS s, COALESCE(cancelled_at, char(1114111)) AS e\n            FROM labels\n            WHERE order_id = NEW.order_id AND UPPER(TRIM(carrier, ' \t\n\u000b\f\r                 　﻿')) = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND TRIM(tracking, ' \t\n\u000b\f\r                 　﻿') = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n              AND status = 'cancelled' AND (cancelled_at IS NULL OR cancelled_at >= created_at)\n          )\n        )\n      )\n      GROUP BY grp;\n      DELETE FROM ver_cancelled_spans\n        WHERE order_id = NEW.order_id AND carrier = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = NEW.version;\n      INSERT INTO ver_cancelled_spans (order_id, carrier, tracking, version, start_at, end_at)\n      SELECT NEW.order_id, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'), NEW.version,\n        MIN(s), CASE WHEN MAX(e) = char(1114111) THEN NULL ELSE MAX(e) END\n      FROM (\n        SELECT s, e,\n          SUM(CASE WHEN prev_max_e IS NULL OR s > prev_max_e THEN 1 ELSE 0 END)\n            OVER (ORDER BY s ASC, e DESC ROWS UNBOUNDED PRECEDING) AS grp\n        FROM (\n          SELECT s, e,\n            MAX(e) OVER (ORDER BY s ASC, e DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_max_e\n          FROM (\n            SELECT created_at AS s, COALESCE(cancelled_at, char(1114111)) AS e\n            FROM labels\n            WHERE order_id = NEW.order_id AND UPPER(TRIM(carrier, ' \t\n\u000b\f\r                 　﻿')) = UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')) AND TRIM(tracking, ' \t\n\u000b\f\r                 　﻿') = TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿')\n              AND version = NEW.version AND status = 'cancelled' AND (cancelled_at IS NULL OR cancelled_at >= created_at)\n          )\n        )\n      )\n      GROUP BY grp;\n    \n  END",
+  "CREATE TRIGGER labels_ad_cancel_spans_rebuild AFTER DELETE ON labels\n    WHEN OLD.status = 'cancelled' BEGIN\n    \n      DELETE FROM track_cancelled_spans\n        WHERE order_id = OLD.order_id AND carrier = UPPER(TRIM(OLD.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(OLD.tracking, ' \t\n\u000b\f\r                 　﻿');\n      INSERT INTO track_cancelled_spans (order_id, carrier, tracking, start_at, end_at)\n      SELECT OLD.order_id, UPPER(TRIM(OLD.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(OLD.tracking, ' \t\n\u000b\f\r                 　﻿'),\n        MIN(s), CASE WHEN MAX(e) = char(1114111) THEN NULL ELSE MAX(e) END\n      FROM (\n        SELECT s, e,\n          SUM(CASE WHEN prev_max_e IS NULL OR s > prev_max_e THEN 1 ELSE 0 END)\n            OVER (ORDER BY s ASC, e DESC ROWS UNBOUNDED PRECEDING) AS grp\n        FROM (\n          SELECT s, e,\n            MAX(e) OVER (ORDER BY s ASC, e DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_max_e\n          FROM (\n            SELECT created_at AS s, COALESCE(cancelled_at, char(1114111)) AS e\n            FROM labels\n            WHERE order_id = OLD.order_id AND UPPER(TRIM(carrier, ' \t\n\u000b\f\r                 　﻿')) = UPPER(TRIM(OLD.carrier, ' \t\n\u000b\f\r                 　﻿')) AND TRIM(tracking, ' \t\n\u000b\f\r                 　﻿') = TRIM(OLD.tracking, ' \t\n\u000b\f\r                 　﻿')\n              AND status = 'cancelled' AND (cancelled_at IS NULL OR cancelled_at >= created_at)\n          )\n        )\n      )\n      GROUP BY grp;\n      DELETE FROM ver_cancelled_spans\n        WHERE order_id = OLD.order_id AND carrier = UPPER(TRIM(OLD.carrier, ' \t\n\u000b\f\r                 　﻿')) AND tracking = TRIM(OLD.tracking, ' \t\n\u000b\f\r                 　﻿') AND version = OLD.version;\n      INSERT INTO ver_cancelled_spans (order_id, carrier, tracking, version, start_at, end_at)\n      SELECT OLD.order_id, UPPER(TRIM(OLD.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(OLD.tracking, ' \t\n\u000b\f\r                 　﻿'), OLD.version,\n        MIN(s), CASE WHEN MAX(e) = char(1114111) THEN NULL ELSE MAX(e) END\n      FROM (\n        SELECT s, e,\n          SUM(CASE WHEN prev_max_e IS NULL OR s > prev_max_e THEN 1 ELSE 0 END)\n            OVER (ORDER BY s ASC, e DESC ROWS UNBOUNDED PRECEDING) AS grp\n        FROM (\n          SELECT s, e,\n            MAX(e) OVER (ORDER BY s ASC, e DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_max_e\n          FROM (\n            SELECT created_at AS s, COALESCE(cancelled_at, char(1114111)) AS e\n            FROM labels\n            WHERE order_id = OLD.order_id AND UPPER(TRIM(carrier, ' \t\n\u000b\f\r                 　﻿')) = UPPER(TRIM(OLD.carrier, ' \t\n\u000b\f\r                 　﻿')) AND TRIM(tracking, ' \t\n\u000b\f\r                 　﻿') = TRIM(OLD.tracking, ' \t\n\u000b\f\r                 　﻿')\n              AND version = OLD.version AND status = 'cancelled' AND (cancelled_at IS NULL OR cancelled_at >= created_at)\n          )\n        )\n      )\n      GROUP BY grp;\n    \n  END",
+  "CREATE TRIGGER label_events_ai_order AFTER INSERT ON label_events BEGIN\n    INSERT OR IGNORE INTO order_event_index (order_id, seq) VALUES (NEW.order_id, NEW.seq);\n  END",
+  "CREATE TRIGGER label_events_ai_bound AFTER INSERT ON label_events\n    WHEN NEW.label_id IS NOT NULL AND substr(NEW.label_id, 1, 7) != 'record_' BEGIN\n    INSERT OR REPLACE INTO bound_label_events (label_id, event_id, seq, acked, deliverable)\n    VALUES (\n      NEW.label_id, NEW.event_id, NEW.seq,\n      CASE WHEN NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired') THEN 1 ELSE 0 END,\n      CASE WHEN NEW.acked_at IS NULL AND NEW.retired = 0 AND NEW.held = 0\n             AND EXISTS (SELECT 1 FROM labels WHERE label_id = NEW.label_id AND status = 'bought')\n           THEN 1 ELSE 0 END\n    );\n  END",
+  "CREATE TRIGGER label_events_au_bound AFTER UPDATE OF acked_at, retired, held, label_id ON label_events\n    WHEN NEW.label_id IS NOT NULL AND substr(NEW.label_id, 1, 7) != 'record_' BEGIN\n    INSERT OR REPLACE INTO bound_label_events (label_id, event_id, seq, acked, deliverable)\n    VALUES (\n      NEW.label_id, NEW.event_id, NEW.seq,\n      CASE WHEN NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired') THEN 1 ELSE 0 END,\n      CASE WHEN NEW.acked_at IS NULL AND NEW.retired = 0 AND NEW.held = 0\n             AND EXISTS (SELECT 1 FROM labels WHERE label_id = NEW.label_id AND status = 'bought')\n           THEN 1 ELSE 0 END\n    );\n  END",
+  "CREATE TRIGGER label_events_ai_unbound_acked AFTER INSERT ON label_events\n    WHEN (NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_')\n      AND NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired') BEGIN\n    INSERT OR REPLACE INTO unbound_acked_events (event_id, order_id, version, carrier, tracking, created_at)\n    VALUES (NEW.event_id, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'), NEW.created_at);\n  END",
+  "CREATE TRIGGER label_events_au_unbound_acked AFTER UPDATE OF acked_at, retired, label_id ON label_events\n    WHEN NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_' BEGIN\n    DELETE FROM unbound_acked_events WHERE event_id = NEW.event_id AND (NEW.acked_at IS NULL OR NEW.acked_at IN ('held', 'retired'));\n    INSERT OR REPLACE INTO unbound_acked_events (event_id, order_id, version, carrier, tracking, created_at)\n    SELECT NEW.event_id, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'), NEW.created_at\n    WHERE NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired');\n  END",
+  "CREATE TRIGGER label_events_ai_pending_unbound AFTER INSERT ON label_events\n    WHEN (NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_')\n      AND NEW.retired = 0 AND (NEW.acked_at IS NULL OR NEW.acked_at = 'held') BEGIN\n    INSERT OR REPLACE INTO pending_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at, is_null)\n    VALUES (NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'), NEW.created_at, CASE WHEN NEW.label_id IS NULL THEN 1 ELSE 0 END);\n  END",
+  "CREATE TRIGGER label_events_au_pending_unbound AFTER UPDATE OF acked_at, retired, held, label_id ON label_events\n    WHEN NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_' BEGIN\n    DELETE FROM pending_unbound_events WHERE event_id = NEW.event_id AND (NEW.retired != 0 OR (NEW.acked_at IS NOT NULL AND NEW.acked_at != 'held'));\n    INSERT OR REPLACE INTO pending_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at, is_null)\n    SELECT NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'), NEW.created_at, CASE WHEN NEW.label_id IS NULL THEN 1 ELSE 0 END\n    WHERE NEW.retired = 0 AND (NEW.acked_at IS NULL OR NEW.acked_at = 'held');\n  END",
+  "CREATE TRIGGER label_events_ai_retired_unbound AFTER INSERT ON label_events\n    WHEN (NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_')\n      AND NEW.retired != 0 AND (NEW.acked_at IS NULL OR NEW.acked_at IN ('held', 'retired')) BEGIN\n    INSERT OR REPLACE INTO retired_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at)\n    VALUES (NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'), NEW.created_at);\n  END",
+  "CREATE TRIGGER label_events_au_retired_unbound AFTER UPDATE OF acked_at, retired, label_id ON label_events\n    WHEN NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_' BEGIN\n    DELETE FROM retired_unbound_events WHERE event_id = NEW.event_id AND (NEW.retired = 0 OR (NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired')));\n    INSERT OR REPLACE INTO retired_unbound_events (event_id, seq, order_id, version, carrier, tracking, created_at)\n    SELECT NEW.event_id, NEW.seq, NEW.order_id, NEW.version, UPPER(TRIM(NEW.carrier, ' \t\n\u000b\f\r                 　﻿')), TRIM(NEW.tracking, ' \t\n\u000b\f\r                 　﻿'), NEW.created_at\n    WHERE NEW.retired != 0 AND (NEW.acked_at IS NULL OR NEW.acked_at IN ('held', 'retired'));\n  END",
+  "CREATE TRIGGER label_events_ad_cleanup AFTER DELETE ON label_events BEGIN\n    DELETE FROM order_event_index WHERE order_id = OLD.order_id AND seq = OLD.seq;\n    DELETE FROM bound_label_events WHERE event_id = OLD.event_id;\n    DELETE FROM unbound_acked_events WHERE event_id = OLD.event_id;\n    DELETE FROM pending_unbound_events WHERE event_id = OLD.event_id;\n    DELETE FROM retired_unbound_events WHERE event_id = OLD.event_id;\n  END",
+  "CREATE INDEX label_events_waiting ON label_events (acked_at, seq)",
+  "CREATE INDEX labels_by_order ON labels (order_id, created_at)",
+  "CREATE INDEX shipped_emails_due ON shipped_emails (state, next_at)",
+  "CREATE INDEX label_pdf_work_due ON label_pdf_work (next_at)",
+  "CREATE INDEX bound_label_events_deliverable\n    ON bound_label_events (seq) WHERE deliverable = 1",
+  "CREATE INDEX unbound_acked_events_lookup\n    ON unbound_acked_events (order_id, version, carrier, tracking, created_at)",
+  "CREATE INDEX pending_unbound_by_track\n    ON pending_unbound_events (order_id, carrier, tracking, version, is_null, created_at, seq)",
+  "CREATE INDEX retired_unbound_by_track\n    ON retired_unbound_events (order_id, version, carrier, tracking, seq)",
+  "CREATE INDEX track_labels_lookup\n    ON track_labels (order_id, carrier, tracking, status, version, created_at)",
+  "CREATE INDEX track_labels_cancelled_end\n    ON track_labels (order_id, carrier, tracking, status, cancelled_at DESC, created_at)",
+  "CREATE INDEX track_labels_ver_cancelled_end\n    ON track_labels (order_id, carrier, tracking, status, version, cancelled_at DESC, created_at)"
+ ],
+ "rows": {
+  "orders": [
+   {
+    "order_id": "'order:1'",
+    "version": "1",
+    "record": "'{\"orderId\":\"order:1\",\"number\":1001,\"version\":1,\"status\":\"processing\",\"test\":true,\"shipTo\":{\"name\":\"Demo Shopper\",\"line1\":\"1 Example Way\",\"city\":\"Testville\",\"region\":\"CA\",\"postalCode\":\"90000\",\"country\":\"US\"},\"email\":\"shopper@example.test\",\"storeName\":\"Demo Shop\",\"completed\":null,\"lines\":[{\"catalogItemId\":\"item_demo\",\"name\":\"Demo Mug\",\"quantity\":1,\"weightOz\":12.5}]}'",
+    "first_received_at": "'2026-12-22T15:08:31.758Z'",
+    "updated_at": "'2026-12-22T15:08:31.758Z'"
+   },
+   {
+    "order_id": "'order:2'",
+    "version": "2",
+    "record": "'{\"orderId\":\"order:2\",\"number\":1002,\"version\":2,\"status\":\"completed\",\"test\":true,\"shipTo\":{\"name\":\"Demo Shopper\",\"line1\":\"1 Example Way\",\"city\":\"Testville\",\"region\":\"CA\",\"postalCode\":\"90000\",\"country\":\"US\"},\"email\":\"shopper@example.test\",\"storeName\":\"Demo Shop\",\"completed\":{\"at\":\"2026-12-22T15:08:31.717Z\",\"carrier\":\"USPS\",\"tracking\":\"SANDBOX-TRACKING-0\"},\"lines\":[{\"catalogItemId\":\"item_demo\",\"name\":\"Demo Mug\",\"quantity\":1,\"weightOz\":12.5}]}'",
+    "first_received_at": "'2026-12-22T15:08:31.766Z'",
+    "updated_at": "'2026-12-22T15:08:32.208Z'"
+   },
+   {
+    "order_id": "'order:5'",
+    "version": "1",
+    "record": "'{\"orderId\":\"order:5\",\"number\":1005,\"version\":1,\"status\":\"processing\",\"test\":true,\"shipTo\":{\"name\":\"Demo Shopper\",\"line1\":\"1 Example Way\",\"city\":\"Testville\",\"region\":\"CA\",\"postalCode\":\"90000\",\"country\":\"US\"},\"email\":\"shopper@example.test\",\"storeName\":\"Demo Shop\",\"completed\":null,\"lines\":[{\"catalogItemId\":\"item_demo\",\"name\":\"Demo Mug\",\"quantity\":1,\"weightOz\":12.5}]}'",
+    "first_received_at": "'2026-12-22T15:08:31.801Z'",
+    "updated_at": "'2026-12-22T15:08:31.801Z'"
+   },
+   {
+    "order_id": "'order:3'",
+    "version": "2",
+    "record": "'{\"orderId\":\"order:3\",\"number\":1003,\"version\":2,\"status\":\"completed\",\"test\":false,\"shipTo\":{\"name\":\"Demo Shopper\",\"line1\":\"1 Example Way\",\"city\":\"Testville\",\"region\":\"CA\",\"postalCode\":\"90000\",\"country\":\"US\"},\"email\":\"shopper@example.test\",\"storeName\":\"Demo Shop\",\"completed\":{\"at\":\"2026-12-22T15:08:31.717Z\",\"carrier\":\"USPS\",\"tracking\":\"SANDBOX-TRACKING-0\"},\"lines\":[{\"catalogItemId\":\"item_demo\",\"name\":\"Demo Mug\",\"quantity\":1,\"weightOz\":12.5}]}'",
+    "first_received_at": "'2026-12-22T15:08:32.349Z'",
+    "updated_at": "'2026-12-22T15:08:32.349Z'"
+   },
+   {
+    "order_id": "'order:4'",
+    "version": "2",
+    "record": "'{\"orderId\":\"order:4\",\"number\":1004,\"version\":2,\"status\":\"completed\",\"test\":false,\"shipTo\":{\"name\":\"Demo Shopper\",\"line1\":\"1 Example Way\",\"city\":\"Testville\",\"region\":\"CA\",\"postalCode\":\"90000\",\"country\":\"US\"},\"email\":\"shopper@example.test\",\"storeName\":\"Demo Shop\",\"completed\":{\"at\":\"2026-12-22T15:08:31.717Z\",\"carrier\":\"USPS\",\"tracking\":\"SANDBOX-TRACKING-0\"},\"lines\":[{\"catalogItemId\":\"item_demo\",\"name\":\"Demo Mug\",\"quantity\":1,\"weightOz\":12.5}]}'",
+    "first_received_at": "'2026-12-22T15:08:32.360Z'",
+    "updated_at": "'2026-12-22T15:08:32.360Z'"
+   }
+  ],
+  "label_events": [
+   {
+    "seq": "1",
+    "event_id": "'lbl_fa0fa63e-1531-4189-a2f6-5f830cb87a47'",
+    "order_id": "'order:2'",
+    "version": "1",
+    "carrier": "'USPS'",
+    "tracking": "'TEST087786460153307339'",
+    "created_at": "'2026-12-22T15:08:32.095Z'",
+    "acked_at": "'2026-12-22T15:08:32.202Z'",
+    "label_id": "'label_ce28bc57-e1b5-4c79-885a-e677d3e8e86a'",
+    "retired": "0",
+    "polled_at": "'2026-12-22T15:08:32.195Z'",
+    "held": "0"
+   },
+   {
+    "seq": "2",
+    "event_id": "'lbl_02ad077a-9180-4851-8a6e-ec99a6803c57'",
+    "order_id": "'order:1'",
+    "version": "1",
+    "carrier": "'USPS'",
+    "tracking": "'TEST236360494753757254'",
+    "created_at": "'2026-12-22T15:08:32.299Z'",
+    "acked_at": "NULL",
+    "label_id": "'label_9e8c6271-760e-47be-b71f-c9ee7bd07d37'",
+    "retired": "0",
+    "polled_at": "NULL",
+    "held": "0"
+   }
+  ],
+  "store_meta": [
+   {
+    "key": "'admin_page'",
+    "value": "'https://shop.example.test/_emdash/admin/plugins/dinkus-ship/shipping'"
+   },
+   {
+    "key": "'admin_page_at'",
+    "value": "'2026-12-22T15:08:31.663Z'"
+   },
+   {
+    "key": "'admin_users'",
+    "value": "'{\"owner@example.test\":\"2026-12-22T15:08:31.666Z\"}'"
+   },
+   {
+    "key": "'ship_from'",
+    "value": "'{\"name\":\"Demo Shop\",\"line1\":\"2 Example Way\",\"city\":\"Testville\",\"region\":\"CA\",\"postalCode\":\"90000\"}'"
+   },
+   {
+    "key": "'reply_to'",
+    "value": "'owner@example.test'"
+   },
+   {
+    "key": "'connected_at'",
+    "value": "'2026-12-22T15:08:31.758Z'"
+   },
+   {
+    "key": "'store_name'",
+    "value": "'Demo Shop'"
+   },
+   {
+    "key": "'sidecars_v'",
+    "value": "'1'"
+   },
+   {
+    "key": "'legacy_events_backfill_v'",
+    "value": "'8'"
+   }
+  ],
+  "boxes": [
+   {
+    "box_id": "'box_6a40ff3a-a4c9-49e3-93be-c220c6db6367'",
+    "name": "'Demo box'",
+    "length_in": "6.0",
+    "width_in": "4.0",
+    "height_in": "3.0",
+    "weight_oz": "1.0",
+    "created_at": "'2026-12-22T15:08:31.750Z'"
+   }
+  ],
+  "labels": [
+   {
+    "label_id": "'label_ce28bc57-e1b5-4c79-885a-e677d3e8e86a'",
+    "order_id": "'order:2'",
+    "version": "1",
+    "test": "1",
+    "service": "'PM'",
+    "box": "'{\"boxId\":\"box_6a40ff3a-a4c9-49e3-93be-c220c6db6367\",\"name\":\"Demo box\",\"lengthIn\":6,\"widthIn\":4,\"heightIn\":3,\"weightOz\":1}'",
+    "weight_oz": "13.5",
+    "carrier": "'USPS'",
+    "tracking": "'TEST087786460153307339'",
+    "pdf": "X'255044462D312E340A312030206F626A0A3C3C202F54797065202F436174616C6F67202F5061676573203220302052203E3E0A656E646F626A0A322030206F626A0A3C3C202F54797065202F5061676573202F4B696473205B33203020525D202F436F756E742031203E3E0A656E646F626A0A332030206F626A0A3C3C202F54797065202F50616765202F506172656E74203220302052202F4D65646961426F78205B30203020363132203739325D202F5265736F7572636573203C3C202F466F6E74203C3C202F4631203420302052203E3E203E3E202F436F6E74656E7473203520302052203E3E0A656E646F626A0A342030206F626A0A3C3C202F54797065202F466F6E74202F53756274797065202F5479706531202F42617365466F6E74202F48656C766574696361203E3E0A656E646F626A0A352030206F626A0A3C3C202F4C656E67746820343633203E3E0A73747265616D0A42540A2F46312032302054660A3530203733302054640A2854455354202D204E4F5420504F53544147452920546A0A2F46312031342054660A30202D33302054640A285052414354494345204C4142454C202D20444F204E4F54204D41494C2920546A0A2F46312031312054660A30202D32302054640A284F524445523A202331303032202020534552564943453A2055535053205072696F72697479204D61696C2920546A0A30202D32302054640A28545241434B494E473A20544553543038373738363436303135333330373333392920546A0A30202D32302054640A2846524F4D3A2044656D6F2053686F702C205465737476696C6C652043412039303030302920546A0A30202D32302054640A28544F3A2044656D6F2053686F707065722920546A0A30202D32302054640A282020202031204578616D706C65205761792920546A0A30202D32302054640A28202020205465737476696C6C652043412039303030302920546A0A30202D32302054640A28424F583A2044656D6F20626F78205C2836207820342078203320696E5C292020205745494748543A2031332E35206F7A2920546A0A45540A30203020302052470A3320770A34302033383020353332203338302072650A530A656E6473747265616D0A656E646F626A0A787265660A3020360A303030303030303030302036353533352066200A30303030303030303039203030303030206E200A30303030303030303538203030303030206E200A30303030303030313135203030303030206E200A30303030303030323431203030303030206E200A30303030303030333131203030303030206E200A747261696C65720A3C3C202F53697A652036202F526F6F74203120302052203E3E0A7374617274787265660A3832340A2525454F460A'",
+    "status": "'bought'",
+    "created_by": "'admin:owner@example.test'",
+    "created_at": "'2026-12-22T15:08:32.093Z'",
+    "cancelled_at": "NULL",
+    "price_cents": "NULL",
+    "shipment_id": "NULL",
+    "pdf_url": "NULL",
+    "pdf_expires_at": "NULL",
+    "refund": "NULL",
+    "delivery_state": "NULL",
+    "delivery_at": "NULL",
+    "delivery_note": "NULL",
+    "pdf_reprint_attempts": "NULL"
+   },
+   {
+    "label_id": "'label_9e8c6271-760e-47be-b71f-c9ee7bd07d37'",
+    "order_id": "'order:1'",
+    "version": "1",
+    "test": "1",
+    "service": "'PM'",
+    "box": "'{\"boxId\":\"box_6a40ff3a-a4c9-49e3-93be-c220c6db6367\",\"name\":\"Demo box\",\"lengthIn\":6,\"widthIn\":4,\"heightIn\":3,\"weightOz\":1}'",
+    "weight_oz": "13.5",
+    "carrier": "'USPS'",
+    "tracking": "'TEST236360494753757254'",
+    "pdf": "X'255044462D312E340A312030206F626A0A3C3C202F54797065202F436174616C6F67202F5061676573203220302052203E3E0A656E646F626A0A322030206F626A0A3C3C202F54797065202F5061676573202F4B696473205B33203020525D202F436F756E742031203E3E0A656E646F626A0A332030206F626A0A3C3C202F54797065202F50616765202F506172656E74203220302052202F4D65646961426F78205B30203020363132203739325D202F5265736F7572636573203C3C202F466F6E74203C3C202F4631203420302052203E3E203E3E202F436F6E74656E7473203520302052203E3E0A656E646F626A0A342030206F626A0A3C3C202F54797065202F466F6E74202F53756274797065202F5479706531202F42617365466F6E74202F48656C766574696361203E3E0A656E646F626A0A352030206F626A0A3C3C202F4C656E67746820343633203E3E0A73747265616D0A42540A2F46312032302054660A3530203733302054640A2854455354202D204E4F5420504F53544147452920546A0A2F46312031342054660A30202D33302054640A285052414354494345204C4142454C202D20444F204E4F54204D41494C2920546A0A2F46312031312054660A30202D32302054640A284F524445523A202331303031202020534552564943453A2055535053205072696F72697479204D61696C2920546A0A30202D32302054640A28545241434B494E473A20544553543233363336303439343735333735373235342920546A0A30202D32302054640A2846524F4D3A2044656D6F2053686F702C205465737476696C6C652043412039303030302920546A0A30202D32302054640A28544F3A2044656D6F2053686F707065722920546A0A30202D32302054640A282020202031204578616D706C65205761792920546A0A30202D32302054640A28202020205465737476696C6C652043412039303030302920546A0A30202D32302054640A28424F583A2044656D6F20626F78205C2836207820342078203320696E5C292020205745494748543A2031332E35206F7A2920546A0A45540A30203020302052470A3320770A34302033383020353332203338302072650A530A656E6473747265616D0A656E646F626A0A787265660A3020360A303030303030303030302036353533352066200A30303030303030303039203030303030206E200A30303030303030303538203030303030206E200A30303030303030313135203030303030206E200A30303030303030323431203030303030206E200A30303030303030333131203030303030206E200A747261696C65720A3C3C202F53697A652036202F526F6F74203120302052203E3E0A7374617274787265660A3832340A2525454F460A'",
+    "status": "'bought'",
+    "created_by": "'admin:owner@example.test'",
+    "created_at": "'2026-12-22T15:08:32.299Z'",
+    "cancelled_at": "NULL",
+    "price_cents": "NULL",
+    "shipment_id": "NULL",
+    "pdf_url": "NULL",
+    "pdf_expires_at": "NULL",
+    "refund": "NULL",
+    "delivery_state": "NULL",
+    "delivery_at": "NULL",
+    "delivery_note": "NULL",
+    "pdf_reprint_attempts": "NULL"
+   }
+  ],
+  "purchases": [],
+  "shipped_emails": [
+   {
+    "order_id": "'order:2'",
+    "completed_at": "'2026-12-22T15:08:31.717Z'",
+    "state": "'sent'",
+    "attempts": "0",
+    "next_at": "1797952112208",
+    "created_at": "1797952112208",
+    "sent_at": "1797952112216"
+   },
+   {
+    "order_id": "'order:3'",
+    "completed_at": "'2026-12-22T15:08:31.717Z'",
+    "state": "'pending'",
+    "attempts": "1",
+    "next_at": "1797952172358",
+    "created_at": "1797952112349",
+    "sent_at": "NULL"
+   },
+   {
+    "order_id": "'order:4'",
+    "completed_at": "'2026-12-22T15:08:31.717Z'",
+    "state": "'pending'",
+    "attempts": "1",
+    "next_at": "1797952172364",
+    "created_at": "1797952112360",
+    "sent_at": "NULL"
+   }
+  ],
+  "tracking_work": [],
+  "label_pdf_work": [],
+  "sessions": [],
+  "bound_label_events": [
+   {
+    "label_id": "'label_ce28bc57-e1b5-4c79-885a-e677d3e8e86a'",
+    "event_id": "'lbl_fa0fa63e-1531-4189-a2f6-5f830cb87a47'",
+    "seq": "1",
+    "acked": "1",
+    "deliverable": "0"
+   },
+   {
+    "label_id": "'label_9e8c6271-760e-47be-b71f-c9ee7bd07d37'",
+    "event_id": "'lbl_02ad077a-9180-4851-8a6e-ec99a6803c57'",
+    "seq": "2",
+    "acked": "0",
+    "deliverable": "1"
+   }
+  ],
+  "unbound_acked_events": [],
+  "pending_unbound_events": [],
+  "retired_unbound_events": [],
+  "track_labels": [
+   {
+    "label_id": "'label_ce28bc57-e1b5-4c79-885a-e677d3e8e86a'",
+    "order_id": "'order:2'",
+    "carrier": "'USPS'",
+    "tracking": "'TEST087786460153307339'",
+    "status": "'bought'",
+    "version": "1",
+    "created_at": "'2026-12-22T15:08:32.093Z'",
+    "cancelled_at": "NULL"
+   },
+   {
+    "label_id": "'label_9e8c6271-760e-47be-b71f-c9ee7bd07d37'",
+    "order_id": "'order:1'",
+    "carrier": "'USPS'",
+    "tracking": "'TEST236360494753757254'",
+    "status": "'bought'",
+    "version": "1",
+    "created_at": "'2026-12-22T15:08:32.299Z'",
+    "cancelled_at": "NULL"
+   }
+  ],
+  "track_cancelled_spans": [],
+  "ver_cancelled_spans": [],
+  "order_event_index": [
+   {
+    "order_id": "'order:2'",
+    "seq": "1"
+   },
+   {
+    "order_id": "'order:1'",
+    "seq": "2"
+   }
+  ]
+ }
+}

@@ -34,6 +34,13 @@ test("In the box shows the options the shopper chose under each item's name, esc
   expect(html).toContain("<td>Demo Mug</td>");
 });
 
+test("an order Ship emails nobody about says so, and never that TEST orders email the owner", () => {
+  const page = (state: string) => orderPage("site:one", "owner@example.test", summary, settings, { shippedEmail: { state, sentAt: null } });
+  expect(page("no_recipient")).toContain("Ship sends no email for this order");
+  expect(page("no_recipient")).not.toContain("TEST orders email you");
+  expect(page("sent")).toContain("TEST orders email you, never the shopper.");
+});
+
 test("label history keeps table semantics and field names when rows reflow on phones", () => {
   const html = render([label]);
   expect(html).toContain('<h2 id="labels-heading">Labels</h2><table class="label-history" role="table" aria-labelledby="labels-heading">');

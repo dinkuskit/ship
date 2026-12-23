@@ -62,7 +62,8 @@ Minimized recipient data, each field sent for a reason:
 
 - name, address lines, city, region, postal code: the label
 - country (`US` for approved v1)
-- the shopper's email: Ship sends the shipped email
+- the shopper's email is not sent: Store emails sends the shipping email
+  ([ship-sync-v1.md](ship-sync-v1.md))
 - the box lines (item name, quantity, weight, price paid per unit): package
   weight, packing slips and declared value
 

@@ -189,7 +189,7 @@ export interface LabelForm {
 const EMAIL_STATES: Record<string, string> = {
   pending: "Ship is sending the shipped email.",
   sent: "Ship sent the shipped email.",
-  no_recipient: "No shipped email: the order has no email address to send to.",
+  no_recipient: "Ship sends no email for this order: it has no address to send to. The Store emails plugin, when installed, tells the shopper that an order shipped.",
   failed: "The shipped email could not be sent.",
   expired: "The shipped email could not be sent in time and was dropped.",
 };
@@ -249,7 +249,7 @@ export function orderPage(site: string, email: string, summary: OrderSummary, se
       <button>Check last label</button></form>` : "";
   const form = order.status === "completed"
     ? `<p>This order is Completed in Commerce${order.completed?.tracking ? ` with tracking ${esc(order.completed.tracking)}` : ""}.</p>${
-      options.shippedEmail && EMAIL_STATES[options.shippedEmail.state] ? `<p class="muted">${esc(EMAIL_STATES[options.shippedEmail.state])}${order.test ? " TEST orders email you, never the shopper." : ""}</p>` : ""}${recovery}`
+      options.shippedEmail && EMAIL_STATES[options.shippedEmail.state] ? `<p class="muted">${esc(EMAIL_STATES[options.shippedEmail.state])}${order.test && options.shippedEmail.state !== "no_recipient" ? " TEST orders email you, never the shopper." : ""}</p>` : ""}${recovery}`
     : label?.status === "cancel_pending" ? `<p>Ship asked Pitney Bowes to cancel this order's label and got no confirmed answer, so the label may already be voided. Its tracking number is held back from Commerce. Press Check cancellation on the label above to ask Pitney Bowes again.</p>`
     : label ? `<p>This order has a label. Commerce marks it Completed with the tracking number on its next check.</p>${recovery}`
     : recovery || (options.reopenLabel ? `<p><a class="label-options" href="${base}">Reopen label options</a></p>`
@@ -321,7 +321,7 @@ export function settingsPage(site: string, email: string, settings: Settings, er
       <div class="row">${field("city", "City", from?.city)}${field("region", "State", from?.region)}${field("postalCode", "ZIP code", from?.postalCode)}</div>
       <button>Save ship-from address</button></form>
     ${postageBox(base, email, settings)}
-    <h2>Shipped email</h2><p class="muted">Sent from orders@dinkuskit.com under ${settings.storeName ? `the name ${esc(settings.storeName)} (your store's Site title)` : "your store's Site title"}. When a shopper replies, the reply goes here.</p>
+    <h2>Shipping email</h2><p class="muted">The Store emails plugin tells the shopper when an order completes. Ship itself emails only on stores whose older Commerce still sends orders to Ship directly: from orders@dinkuskit.com under ${settings.storeName ? `the name ${esc(settings.storeName)} (your store's Site title)` : "your store's Site title"}, with replies going here.</p>
     <form method="post" action="${base}/reply-to">${field("replyTo", "Reply-to email", settings.replyTo ?? "")}
       <button>Save reply-to email</button></form>
     <h2>Box sizes</h2>${boxes ? `<table><thead><tr><th>Name</th><th>Size</th><th>Empty weight</th><th></th></tr></thead><tbody>${boxes}</tbody></table>` : '<p class="muted">No box sizes yet.</p>'}

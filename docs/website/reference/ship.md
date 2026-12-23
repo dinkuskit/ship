@@ -19,16 +19,16 @@ Ship has two parts that work together:
 
 | Part | What it does |
 | --- | --- |
-| Ship plugin (`dinkus-ship`) | Adds two pages to the **Store** folder of the store admin. **Shipments**, for Editors and Administrators, lists the paid orders Commerce sent to Ship, newest first and 50 at a time with **Load more**, shows USPS prices, has **Buy label**, **Print label** and **Cancel label**, and has **Label history**. **Shipping settings**, for Administrators, holds the ship-from address, the Pitney Bowes postage account, the shipped email's reply-to address and box sizes. |
-| Hosted Ship service | Takes Commerce's orders, buys, keeps and cancels labels, keeps the settings, sends the shopper the shipped email, and serves the owner's own pages at ship.dinkuskit.com (sign in with DinkusKit.com), which show the same settings, Pitney Bowes account and label history. |
+| Ship plugin (`dinkus-ship`) | Adds two pages to the **Store** folder of the store admin. **Shipments**, for Editors and Administrators, lists the paid orders the store handed to Ship, newest first and 50 at a time with **Load more**, shows USPS prices, has **Buy label**, **Print label** and **Cancel label**, and has **Label history**. **Shipping settings**, for Administrators, holds the ship-from address, the Pitney Bowes postage account, the shipping email's reply-to address and box sizes. |
+| Hosted Ship service | Takes the store's orders, buys, keeps and cancels labels, keeps the settings, and serves the owner's own pages at ship.dinkuskit.com (sign in with DinkusKit.com), which show the same settings, Pitney Bowes account and label history. |
 
 The plugin keeps no label data and no settings. Every click reads from, saves to, or buys through the hosted service, so the plugin's pages and Ship's own pages always agree. Ship's own pages are the full path, and the fallback when the plugin is not installed.
 
 ## Set up the plugin
 
-Install **DinkusKit Ship** from the plugin Registry. Connect [Commerce](/docs/reference/commerce) first, because Commerce's Connect makes the store at DinkusKit.com. Then an Administrator opens **Store > Shipments** in the store admin and presses **Connect**, and the business owner presses **Approve** at DinkusKit.com. Nothing is pasted: DinkusKit.com gives Ship its own store key, which the plugin keeps, with the Store ID, in its encrypted DinkusKit connection setting. Connect needs the store on its https web address with Ship installed from the Registry. Connecting also turns Ship on for the store; there is no separate switch at DinkusKit.com.
+Install **DinkusKit Ship** from the plugin Registry. No other plugin has to connect first: Ship connects to DinkusKit.com on its own. An Administrator opens **Store > Shipments** in the store admin and presses **Connect**, and the business owner presses **Approve** at DinkusKit.com. Nothing is pasted: DinkusKit.com gives Ship its own store key, which the plugin keeps, with the Store ID, in its encrypted DinkusKit connection setting. Connect needs the store on its https web address with Ship installed from the Registry. Connecting also turns Ship on for the store; there is no separate switch at DinkusKit.com.
 
-If the store is already connected to DinkusKit, for example through Commerce, the Shipments page says "Almost ready: this store is already connected to DinkusKit" and shows one **Finish setup** button instead. An Administrator presses it: there is no second approval, Ship gets its own store key, Ship turns on, and the page opens the orders. DinkusKit.com emails the business owner that Dinkus Ship joined the store. If the owner pressed Disconnect for Ship under Your stores, the page asks for the owner's Approve again instead. The orders page says which business the store is connected to and which DinkusKit plugins share it. Uninstalling Ship cancels only Ship's own key at DinkusKit.com.
+If the store is already connected to DinkusKit, for example through another DinkusKit plugin, the Shipments page says "Almost ready: this store is already connected to DinkusKit" and shows one **Finish setup** button instead. An Administrator presses it: there is no second approval, Ship gets its own store key, Ship turns on, and the page opens the orders. DinkusKit.com emails the business owner that Dinkus Ship joined the store. If the owner pressed Disconnect for Ship under Your stores, the page asks for the owner's Approve again instead. The orders page says which business the store is connected to and which DinkusKit plugins share it. Uninstalling Ship cancels only Ship's own key at DinkusKit.com.
 
 If **Finish setup** says Ship could not confirm the attempt, press **Check setup**. If the attempt ended without a usable reply and the store is still eligible, **Finish setup** starts a fresh attempt without asking the owner to approve. If Ship is still waiting, you can press **Cancel setup** to end the attempt and see the setup option now available.
 
@@ -42,7 +42,7 @@ An Administrator opens **Store > Shipping settings**. Editors see a note to ask 
 
 - **Ship from**: the return address printed on every label.
 - **Pitney Bowes postage**: real orders' labels are paid from your own Pitney Bowes postage account, and Pitney Bowes charges the card you add there, not DinkusKit. Press **Create your Pitney Bowes account** to sign up on Pitney Bowes' site with your ship-from address and email filled in, then come back and enter that account's username and password and press **Connect Pitney Bowes**. Ship sends them to Pitney Bowes once to find your account and keeps neither. Once connected, the page names the account and has **Disconnect Pitney Bowes**. If another tab connects or disconnects postage while Ship is checking your login, Ship discards your pending check, even if postage was already disconnected. Review the current settings before connecting again. TEST orders do not need an account.
-- **Shipped email**: the reply-to address for the email Ship sends the shopper when a label is bought. It is sent from orders@dinkuskit.com under your store's Site title.
+- **Shipping email**: the Store emails plugin tells the shopper when an order completes, so Ship sends no email for the orders this version hands over. Ship itself emails only on stores whose older Commerce still sends orders to Ship directly, from orders@dinkuskit.com under your store's Site title; this reply-to address is for that email.
 - **Box sizes**: each box's name, size in inches and empty weight in ounces, with **Remove** and **Add box size**. Labels need at least one.
 
 Labels need the ship-from address and a box size; the Shipments page says so until both are set. Ship's own Settings page at ship.dinkuskit.com shows and changes the same settings.
@@ -61,7 +61,7 @@ On **Store > Shipments**, **Label history** lists every label the store bought, 
 
 Once a label is bought, the order page shows the **Label** beside Ship to (service, tracking number, box and weight, and where the parcel is), then the date and price with **Print label** beside them, and **Track on USPS** and **Cancel label** below. The **Labels** table lists every label Ship made for the order, cancelled ones included. For live parcels, the daily tracking check can recover a missed **Delivered** update and uses the carrier's time zone to put it in order with earlier scans.
 
-Within a few minutes Commerce picks the label up from Ship and marks the order Completed with USPS and the tracking number, the same as when the label is bought on Ship's own page. If you press **Cancel label** before Commerce picks the label up, Commerce never gets that tracking number: the order stays as it is until you buy a new label, and only the new label completes it. A label cancelled after Commerce picked it up leaves the order Completed with the old tracking number. Pressing **Cancel label** twice, or in two tabs at once, cancels the label once. **Cancel label** cancels the label only; it does not cancel or refund the Commerce order. Payment refunds belong to the payment and order workflow.
+Within a few minutes the store hands the label to Commerce, which marks the order Completed with USPS and the tracking number, the same as when the label is bought on Ship's own page. Commerce completes only the exact order version the label was bought for: if the address was corrected after the purchase, the order stays as it is until you cancel that label and buy a new one. If you press **Cancel label** before Commerce picks the label up, Commerce never gets that tracking number: the order stays as it is until you buy a new label, and only the new label completes it. A label cancelled after Commerce picked it up leaves the order Completed with the old tracking number. Pressing **Cancel label** twice, or in two tabs at once, cancels the label once. **Cancel label** cancels the label only; it does not cancel or refund the Commerce order. Payment refunds belong to the payment and order workflow.
 
 If Pitney Bowes does not confirm a cancellation — its answer is lost after Ship asked — Ship does not guess. The order shows red **Cancellation unconfirmed**, the tracking number is held back from Commerce so the order is never completed with a label that may already be voided, and Ship makes no replacement label yet. Do not mail with that label. Press **Check cancellation** on the order: Ship asks Pitney Bowes again. If Pitney Bowes confirms the cancel, or says the label is already cancelled, the label is cancelled and you can buy a new one. If Pitney Bowes shows the label is still a live shipment (the void window has passed), the label is valid again and Commerce gets its tracking number as before. A check that comes back unauthorized, forbidden, or otherwise does not show the label is still live leaves the cancellation unconfirmed and keeps the tracking number held back. The same **Check cancellation** is on Ship's own order page.
 
@@ -90,15 +90,25 @@ Tracking updates (In transit, Out for delivery, Delivered, Problem) come from Pi
 
 ## Integration boundary
 
-Commerce calls three routes on the hosted service with a DinkusKit store pass scoped `ship:orders`:
+The store's own code carries orders and labels between Commerce and Ship, once a minute, through the Ship plugin's private `sync` route. Checkout never calls ship.dinkuskit.com, so sales go on while Ship is down and labels wait. (On a store with an older Commerce, Commerce itself still calls the three hosted routes below.)
+
+| Call to `sync` | What happens |
+| --- | --- |
+| `{ orders }` | Up to 8 order versions go to Ship. The answer is `{ status, taken, labels, done }`: the versions Commerce need not offer again, and up to 8 bought labels, each with the exact order version it was bought for. |
+| `{ done }` | Up to 8 label event ids Commerce has settled are acknowledged. |
+| `{ poll: true }` | Bought labels are read with no order to send. Without orders, `done` or `poll`, Ship is not called. |
+
+The route is POST only and refuses every signed-in person, an Administrator included. Repeats, late calls and calls out of order change nothing twice. A store that has not connected Ship gets `status: "not_connected"`, and an outage gets `status: "unavailable"` with whatever did go through. The [handoff contract](https://github.com/dinkuskit/ship/blob/v{{version}}/docs/contracts/ship-sync-v1.md) has the full rules.
+
+The plugin calls three routes on the hosted service for this, with a DinkusKit store pass scoped `ship:orders` that it trades its own store key for:
 
 | Route | Purpose |
 | --- | --- |
 | `POST /v1/orders` | Accept a versioned Commerce shipping record. |
-| `GET /v1/labels` | Read label events awaiting acknowledgement. |
+| `GET /v1/labels?limit=8` | Read label events awaiting acknowledgement. |
 | `POST /v1/labels/ack` | Acknowledge a delivered label event. |
 
-The plugin's Shipments and Shipping settings pages call routes under `/v1/admin/` with a pass scoped `ship:admin`. The store always comes from the signed pass, never from anything in the request. Ship accepts the current or a newer order version and never overwrites it with an older one. It keeps the US delivery address, line quantities and email; billing details and payment credentials stay out of Ship. None of these is a public, unauthenticated API.
+The plugin's Shipments and Shipping settings pages call routes under `/v1/admin/` with a pass scoped `ship:admin`. The store always comes from the signed pass, never from anything in the request. Ship accepts the current or a newer order version and never overwrites it with an older one. It keeps the US delivery address and line quantities; the shopper's email, billing details and payment credentials stay out of the handoff. None of these is a public, unauthenticated API.
 
 ## Sources and review scope
 
@@ -107,4 +117,5 @@ This article lives in the Ship repository, is reviewed with the code it describe
 - [Release notes](https://github.com/dinkuskit/ship/releases/tag/v{{version}}) and [changelog](https://github.com/dinkuskit/ship/blob/v{{version}}/CHANGELOG.md)
 - [Repository overview](https://github.com/dinkuskit/ship/blob/v{{version}}/README.md) and [plugin manifest](https://github.com/dinkuskit/ship/blob/v{{version}}/emdash-plugin.jsonc)
 - [What the Ship plugin calls](https://github.com/dinkuskit/ship/blob/v{{version}}/docs/contracts/ship-plugin-v1.md)
+- [The order handoff](https://github.com/dinkuskit/ship/blob/v{{version}}/docs/contracts/ship-sync-v1.md)
 - [Hosted service contract](https://github.com/dinkuskit/ship/blob/v{{version}}/service/README.md)

@@ -7,7 +7,7 @@ import {
   quoteAdminLabel, removeAdminBox, saveAdminReplyTo, saveAdminShipFrom, showAdminOrder, showAdminSettings,
 } from "./admin.js";
 import { checkDeliveries, handleTrackingWebhook, PB_TRACKING_PATH } from "./tracking.js";
-import type { StoreShipping } from "./store.js";
+import { LABELS_PER_LIST, type StoreShipping } from "./store.js";
 
 export { StoreShipping } from "./store.js";
 export { TrackingIndex } from "./tracking.js";
@@ -24,10 +24,14 @@ const SEGMENT = "([A-Za-z0-9._:%-]{1,600})";
 const route = (method: string, path: string, scope: ShipScope, handle: Handler): Route =>
   ({ method, pattern: new RegExp(`^${path.replaceAll("/", "\\/").replaceAll(":id", SEGMENT)}$`), scope, handle });
 
+/** `?limit=`, from 1 to 99: a caller that takes fewer labels is recorded as seeing only those. Anything else is the full 100. */
+const labelLimit = (value: string | null): number =>
+  value !== null && /^[1-9][0-9]?$/.test(value) ? Number(value) : LABELS_PER_LIST;
+
 const ROUTES: Route[] = [
-  // What Commerce's Orders calls (dinkuskit/commerce docs/implementation/registry-ship-sync.md).
+  // The order handoff: the Ship plugin's sync route (docs/contracts/ship-sync-v1.md), and an older Commerce that still calls Ship itself.
   route("POST", "/v1/orders", "ship:orders", ({ store, body, admission }) => store.receiveOrder(body, admission)),
-  route("GET", "/v1/labels", "ship:orders", ({ store, admission }) => store.listLabels(admission)),
+  route("GET", "/v1/labels", "ship:orders", ({ store, admission, query }) => store.listLabels(admission, labelLimit(query.get("limit")))),
   route("POST", "/v1/labels/ack", "ship:orders", ({ store, body, admission }) => store.ackLabel(body, admission)),
   // What the Ship Registry plugin calls (docs/contracts/ship-plugin-v1.md).
   route("GET", "/v1/admin/orders", ADMIN_SCOPE, ({ store, adminUser }) => listAdminOrders(store, adminUser)),
