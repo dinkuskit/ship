@@ -7,4 +7,4 @@ tests, CI-only and hosted-service-only pull requests use an empty changeset
 (`npx changeset --empty`): the hosted service under `service/` is deployed
 from Ronald's Mac, not released through the Registry.
 
-See [RELEASING.md](../RELEASING.md) for the full release flow.
+See [docs/RELEASING.md](../docs/RELEASING.md) for the full release flow.
