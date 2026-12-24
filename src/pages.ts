@@ -29,7 +29,7 @@ export interface OrderView {
   /** A local validation error keeps the editable weight and cannot advance a quote. */
   labelInputError?: { quote: boolean; weight?: string };
   /** Accept a replacement only for the attempt and order version that Ship checked. */
-  replacement?: { transactionId: string; version: number };
+  replacement?: { transactionId: string; version: number; lastLabelUnverified?: boolean };
   /** The five-minute link that opens the live label's PDF in a new tab. */
   printUrl?: string;
   /** undefined: opened from Shipments; null: opened from the newest Label history page. */
@@ -337,7 +337,8 @@ function labelForm(view: OrderView): Block[] {
       options: [...(practiceOnly ? [] : [{ label: "Pitney Bowes sandbox (no charge)", value: "sandbox" }]),
         { label: "Practice label (no postage)", value: "practice" }] });
   }
-  if (quoted && buyAgain) form.push({ type: "toggle", action_id: "buyAgain", label: "Buy a new label", description: "Pitney Bowes has no record of the last one Ship bought for this order.", initial_value: false });
+  const lastLabelUnverified = Boolean(view.replacement?.lastLabelUnverified);
+  if (quoted && buyAgain) form.push({ type: "toggle", action_id: "buyAgain", label: "Buy a new label", description: lastLabelUnverified ? "I checked my Pitney Bowes transactions and the last label was not bought." : "Pitney Bowes has no record of the last one Ship bought for this order.", initial_value: false });
   const action = (id: string) => orderAction(id, view.historyFrom);
   // A real quote carries the quoted services, box and weight on the buy submit so edits cannot bypass See prices.
   const buyTarget = `${id}:${review ? (order.test ? "review-sandbox" : "review") : buyAgain ?? "fresh"}`;
@@ -354,7 +355,7 @@ function labelForm(view: OrderView): Block[] {
     blocks.push({ type: "actions", elements: [{ type: "button", label: "Edit package", action_id: action("edit-package"), value: `buy:${buyId}` }] });
   } else {
     if (quoted && practice && !practiceOnly) blocks.push(context("A practice label is free and asks Pitney Bowes nothing, so there are no prices to see. Want a sandbox label instead? Press See prices."));
-    else if (quoted && buyAgain) blocks.push(context("Pitney Bowes has no record of the last label Ship bought for this order. Tick Buy a new label and press Buy label to buy one, with the service you chose."));
+    else if (quoted && buyAgain) blocks.push(context(lastLabelUnverified ? "Pitney Bowes cannot confirm whether the last label was bought because the 24-hour lookup window has closed. Check your Pitney Bowes transactions, then tick Buy a new label and press Buy label to buy one, with the service you chose." : "Pitney Bowes has no record of the last label Ship bought for this order. Tick Buy a new label and press Buy label to buy one, with the service you chose."));
     if (quoted && !practiceOnly) blocks.push({ type: "actions", elements: [{ type: "button", label: "See prices again", action_id: action("open"), value: order.orderId }] });
   }
   return blocks;

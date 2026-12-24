@@ -156,7 +156,7 @@ const V031_LABEL_COLUMNS = ["label_id", "order_id", "version", "test", "service"
 // ALTER TABLE appends, so the upgrade's new columns land after the earlier revision's columns.
 const CURRENT_LABEL_COLUMNS = [...V031_LABEL_COLUMNS, "pdf_expires_at", "pdf_reprint_attempts"];
 const V031_PURCHASE_COLUMNS = ["transaction_id", "order_id", "version", "service", "box", "weight_oz", "state", "created_by", "created_at", "test"];
-const CURRENT_PURCHASE_COLUMNS = [...V031_PURCHASE_COLUMNS, "retry_id", "retry_version", "retry_ship_from", "shipper_id", "carrier_origin"];
+const CURRENT_PURCHASE_COLUMNS = [...V031_PURCHASE_COLUMNS, "retry_id", "retry_version", "retry_ship_from", "shipper_id", "carrier_origin", "retry_unverified", "lookup_attempts", "next_lookup_at"];
 const V031_LABEL_EVENT_COLUMNS = ["seq", "event_id", "order_id", "version", "carrier", "tracking", "created_at", "acked_at"];
 const CURRENT_LABEL_EVENT_COLUMNS = [...V031_LABEL_EVENT_COLUMNS, "label_id", "retired", "polled_at", "held"];
 
@@ -213,7 +213,7 @@ test("current initialization runs against v0.3.1 storage with settings and label
       "shipped_emails", "tracking_work", "label_pdf_work", "sessions",
       "bound_label_events", "unbound_acked_events", "pending_unbound_events",
       "retired_unbound_events", "track_labels", "track_cancelled_spans",
-      "ver_cancelled_spans", "order_event_index",
+      "ver_cancelled_spans", "order_event_index", "replaced_purchases",
     ]) {
       sql.exec(`DROP TABLE IF EXISTS ${table}`);
     }

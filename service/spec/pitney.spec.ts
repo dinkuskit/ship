@@ -1,9 +1,9 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { buy, findPurchase, PitneyError, quote, reprintShipment, voidLabel, PB_SANDBOX_LABEL_HOST, PB_SANDBOX_ORIGIN, type PbShipment } from "../src/pitney";
+import { buy, downloadPdf, findPurchase, quote, reprintShipment, voidLabel, PB_SANDBOX_LABEL_HOST, PB_SANDBOX_ORIGIN, type PbShipment } from "../src/pitney";
 
 afterEach(() => vi.restoreAllMocks());
 
-test("malformed label documents and rates preserve purchase and lookup error kinds", async () => {
+test("a paid label needs its shipment id, tracking number and price, never a PDF link; malformed rates preserve error kinds", async () => {
   const config = { apiKey: "synthetic-key", apiSecret: "synthetic-value", shipperId: "synthetic-shipper", origin: PB_SANDBOX_ORIGIN };
   const address = { name: "Test", lines: ["1 Example St"], city: "Testville", state: "CA", zip: "90000" };
   const shipment: PbShipment = { from: address, to: address, service: "GA", weightOz: 8, lengthIn: 4, widthIn: 4, heightIn: 4 };
@@ -17,10 +17,20 @@ test("malformed label documents and rates preserve purchase and lookup error kin
     expect(url.pathname).toBe("/shippingservices/v1/shipments");
     return Response.json(answerBody);
   });
-  await expect(buy(config, shipment, "transaction-1")).rejects.toBeInstanceOf(PitneyError);
-  await expect(buy(config, shipment, "transaction-2")).rejects.toMatchObject({ kind: "unknown", detail: "it gave no PDF label link" });
-  await expect(findPurchase(config, "transaction-1")).rejects.toBeInstanceOf(PitneyError);
-  await expect(findPurchase(config, "transaction-1")).rejects.toMatchObject({ kind: "not_started" });
+  const paid = { shipmentId: "shipment-1", tracking: "tracking-1", priceCents: 500 };
+  const link = (contents: unknown) => ({ contentType: "URL", fileFormat: "PDF", contents });
+  const listed = `https://${PB_SANDBOX_LABEL_HOST}/usps/sample/outbound/label/sample.pdf`, unlisted = "https://labels.example.invalid/label.pdf?token=secret";
+  for (const [documents, pdfUrl] of [
+    [[null, false, 42, "invalid"], null], [undefined, null], [[], null],
+    [[link("http://labels.example.invalid/label.pdf")], null], [[link("not a link")], null], [[link(7)], null],
+    [[link(unlisted)], unlisted], [[link(unlisted), link(listed)], listed],
+  ] as [unknown, string | null][]) {
+    answerBody = { ...answerBody as object, documents };
+    await expect(buy(config, shipment, "transaction-1")).resolves.toEqual({ ...paid, pdfUrl });
+    await expect(findPurchase(config, "transaction-1")).resolves.toEqual({ ...paid, pdfUrl });
+  }
+  // A link Ship keeps is still not one it opens.
+  await expect(downloadPdf(unlisted)).rejects.toMatchObject({ kind: "not_started" });
 
   answerBody = {
     shipmentId: "shipment-2", parcelTrackingNumber: "tracking-2",
@@ -28,6 +38,7 @@ test("malformed label documents and rates preserve purchase and lookup error kin
     documents: [{ contentType: "URL", fileFormat: "PDF", contents: `https://${PB_SANDBOX_LABEL_HOST}/usps/sample/outbound/label/sample.pdf` }],
   };
   await expect(buy(config, shipment, "transaction-3")).rejects.toMatchObject({ kind: "unknown", detail: "it gave no price" });
+  await expect(findPurchase(config, "transaction-3")).rejects.toMatchObject({ kind: "not_started" });
 });
 
 test("voidLabel: only a still-live shipment is a proving refusal, a lost or auth reply is not, and an already-cancelled label counts as cancelled", async () => {

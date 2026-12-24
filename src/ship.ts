@@ -356,7 +356,7 @@ export function hostedShip(ctx: PluginContext, origin: string, siteId: string, k
     const code = typeof error?.code === "string" ? error.code : "SHIP", message = typeof error?.message === "string" ? error.message : `Ship answered ${response.status}.`;
     const retry = error?.retryTransactionId;
     throw new ShipError(code, code === "INTERNAL" ? "Ship could not finish that. Try again." : message, response.status,
-      code === "CHECK_PITNEY_BOWES" && typeof retry === "string" && /^shp[a-z0-9]{22}$/.test(retry) ? retry : undefined);
+      (code === "CHECK_PITNEY_BOWES" || code === "LAST_LABEL_UNVERIFIED") && typeof retry === "string" && /^shp[a-z0-9]{22}$/.test(retry) ? retry : undefined);
   }
   return call;
 }

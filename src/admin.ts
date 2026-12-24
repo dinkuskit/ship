@@ -167,8 +167,9 @@ async function refused(hosted: Ship, orderId: string, error: ShipError, typed: O
   if (error.code === "RECONNECT") throw error;
   if (error.code === "NOT_FOUND") return problemPage(hosted.pages, "Order not at Ship", error.message);
   try {
-    const replacement = error.retryTransactionId && version !== undefined ? { transactionId: error.retryTransactionId, version } : undefined;
-    const failure = error.code === "CHECK_PITNEY_BOWES" && !replacement
+    const lastLabelUnverified = error.code === "LAST_LABEL_UNVERIFIED";
+    const replacement = error.retryTransactionId && version !== undefined ? { transactionId: error.retryTransactionId, version, ...(lastLabelUnverified ? { lastLabelUnverified: true } : {}) } : undefined;
+    const failure = (error.code === "CHECK_PITNEY_BOWES" || lastLabelUnverified) && !replacement
       ? "Open in Ship to check the last label and confirm a replacement there." : error.message;
     return await openOrder(hosted, orderId, { failure, typed, labelInputError, replacement, ...(replacement && quoted ? { quoted } : {}), historyFrom });
   } catch (again) {
