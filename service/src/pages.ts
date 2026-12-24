@@ -182,6 +182,8 @@ function labelRow(site: string, label: Label, current: boolean): string {
 /** What the label form shows besides the order: an error, the owner's last choices, prices. */
 export interface LabelForm {
   error?: string; fields?: Record<string, string>; quotes?: Quotes; retryTransactionId?: string; reopenLabel?: boolean;
+  /** Pitney Bowes can no longer say whether the last label was bought, so the owner has to. */
+  lastLabelUnverified?: boolean;
   /** The latest completion's shipped email. */
   shippedEmail?: { state: string; sentAt: number | null } | null;
 }
@@ -263,7 +265,7 @@ export function orderPage(site: string, email: string, summary: OrderSummary, se
       <p class="muted">Items ${Math.round(knownWeight * 10) / 10} oz plus the empty box. Change it if your scale says otherwise.</p>
       <label for="service">Service</label><select id="service" name="service">${Object.entries(SERVICES).map(([code, name]) =>
         `<option value="${code}"${code === chosenService ? " selected" : ""}>${esc(name)}${esc(price(code as ServiceCode))}</option>`).join("")}</select>
-      ${retryTransactionId ? `<input type="hidden" name="retryTransactionId" value="${esc(retryTransactionId)}"><label class="replacement"><input type="checkbox" name="buyAgain" value="${esc(retryTransactionId)}"> Buy a new label (Pitney Bowes has no record of the last one)</label>` : `<input type="hidden" name="intent" value="buy">`}
+      ${retryTransactionId ? `<input type="hidden" name="retryTransactionId" value="${esc(retryTransactionId)}"><label class="replacement"><input type="checkbox" name="buyAgain" value="${esc(retryTransactionId)}"> ${options.lastLabelUnverified ? "I checked my Pitney Bowes transactions and the last label was not bought. Buy a new label" : "Buy a new label (Pitney Bowes has no record of the last one)"}</label>` : `<input type="hidden" name="intent" value="buy">`}
       ${!recovering && sandbox ? `<p class="muted">Sandbox prices come from Pitney Bowes's test system. Nothing is charged to any postage account.</p>`
       : !recovering && !order.test ? `<p class="muted">${quotes ? "Prices come from your Pitney Bowes postage account." : "Check prices before buying, or buy at the price Pitney Bowes charges."} Postage is paid from your Pitney Bowes postage account.</p>` : ""}
       ${actions}${recovering ? ` <a class="label-options" href="${base}">Check last label instead</a>` : ""}</form>`);

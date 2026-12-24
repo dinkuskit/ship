@@ -5,6 +5,7 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import worker from "../src/worker";
 import { PRINT_LINK_SECONDS } from "../src/admin";
 import { StoreShipping } from "../src/store";
+import { trackingIndex } from "../src/tracking";
 
 // What the Ship Registry plugin does with a ship:admin store pass: list orders, see
 // prices, buy, print through a five-minute link, and cancel. Pitney Bowes's sandbox
@@ -1777,12 +1778,75 @@ test("admin order list returns delivery: null once a scanned label transitions t
     delivery: { state: "in_transit", at, note: "Arrived at hub" },
   });
 
+  // The cancel was sent before USPS scanned the package, and is still unconfirmed.
+  await runInDurableObject(shipStore(), async (_, state) => state.storage.sql.exec("UPDATE labels SET status = 'cancel_pending' WHERE label_id = 'label_scanned'"));
   pbCancel = () => Response.json({ errors: [{ message: "temporarily unavailable" }] }, { status: 503 });
   expect((await call("POST", "/v1/admin/labels/label_scanned/cancel")).status).toBe(503);
   expect((await call("GET", "/v1/admin/orders")).json.orders[0]).toMatchObject({
     labelStatus: "cancel_pending",
     delivery: null,
   });
+});
+
+for (const [state, words] of [["in_transit", "in transit"], ["out_for_delivery", "out for delivery"], ["delivered", "delivered"]] as const) {
+  test(`a label USPS shows as ${words} cannot be cancelled: no Pitney Bowes call, and its tracking stays as it was`, async () => {
+    await sendOrder({ test: false });
+    const tracking = `9400-${site}`, labelId = `label_${state}`, at = "2026-10-19T22:00:00.000Z";
+    await runInDurableObject(shipStore(), async (_, { storage: { sql } }) => {
+      sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id)
+        VALUES (?, 'order:abc', 1, 0, 'PM', ?, 28, 'USPS', ?, x'', 'bought', 'staff@example.test', ?, 935, 'SHIP-SCANNED')`,
+        labelId, JSON.stringify({ boxId: "box_old", name: "Small", lengthIn: 8, widthIn: 6, heightIn: 4, weightOz: 3 }), tracking, at);
+      sql.exec("INSERT INTO label_events (event_id, order_id, version, carrier, tracking, created_at, label_id) VALUES (?, 'order:abc', 1, 'USPS', ?, ?, ?)", `lbl_${state}`, tracking, at, labelId);
+    });
+    const index = trackingIndex(env as unknown as Env);
+    await index.add({ tracking, site, labelId });
+    await shipStore().recordDelivery(labelId, { state, at, note: "Scanned" });
+    const kept = () => runInDurableObject(shipStore(), async (_, { storage: { sql } }) => ({
+      label: sql.exec("SELECT status, cancelled_at, refund, delivery_state, delivery_at, delivery_note FROM labels").toArray(),
+      events: sql.exec("SELECT event_id, tracking, acked_at, retired, held FROM label_events").toArray(),
+      work: sql.exec("SELECT * FROM tracking_work").toArray(),
+    }));
+    const before = await kept();
+    expect(before.label).toMatchObject([{ status: "bought", delivery_state: state }]);
+
+    const refused = await call("POST", `/v1/admin/labels/${labelId}/cancel`);
+    expect(refused).toMatchObject({ status: 409, json: { error: { code: "LABEL_IN_USE" } } });
+    expect(refused.json.error.message).toContain(words);
+    expect(pbCalls).toEqual([]);
+    expect(await kept()).toEqual(before);
+    expect(await index.find(tracking)).toEqual({ tracking, site, labelId });
+    expect((await call("GET", "/v1/labels", { scope: "ship:orders" })).json).toMatchObject([{ orderId: "order:abc", tracking }]);
+
+    // A cancel sent before the scan can still be checked.
+    await runInDurableObject(shipStore(), async (_, { storage: { sql } }) => sql.exec("UPDATE labels SET status = 'cancel_pending'"));
+    expect((await call("POST", `/v1/admin/labels/${labelId}/cancel`)).status).toBe(200);
+    expect(pbCalls.filter(c => c.method === "DELETE")).toHaveLength(1);
+  });
+}
+
+test("a label USPS reports a problem with, or has not scanned, can still be cancelled", async () => {
+  await sendOrder({ test: false });
+  for (const state of [null, "problem"]) {
+    const labelId = `label_${state}`;
+    await runInDurableObject(shipStore(), async (_, { storage: { sql } }) => sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id, delivery_state)
+      VALUES (?, 'order:abc', 1, 0, 'PM', '{}', 28, 'USPS', ?, x'', 'bought', 'staff@example.test', '2026-10-19T22:00:00.000Z', 935, ?, ?)`, labelId, `TRACK-${labelId}`, `SHIP-${labelId}`, state));
+    expect((await call("POST", `/v1/admin/labels/${labelId}/cancel`)).status).toBe(200);
+  }
+});
+
+test("the plugin gets its own code, not CHECK_PITNEY_BOWES, once Pitney Bowes can no longer say whether a label was bought", async () => {
+  await sendOrder();
+  const boxId = await setUp();
+  const form = { version: 1, boxId, weightOz: 28, service: "PM", intent: "buy", by: "staff@example.test" };
+  shipmentAnswer = method => method === "POST" ? new Response("busy", { status: 503 }) : new Response("{}", { status: 404 });
+  expect((await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form })).json.error.code).toBe("PITNEY_BOWES_NO_ANSWER");
+  expect((await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form })).json.error).toMatchObject({ code: "CHECK_PITNEY_BOWES", message: "Pitney Bowes did not find the last label." });
+  await runInDurableObject(shipStore(), async (_, state) => state.storage.sql.exec("UPDATE purchases SET created_at = created_at - 86400000"));
+  const late = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: form });
+  expect(late).toMatchObject({ status: 409, json: { error: { code: "LAST_LABEL_UNVERIFIED", retryTransactionId: expect.stringMatching(/^shp[a-z0-9]{22}$/) } } });
+  expect(late.json.error.message).toContain("Look for it in your Pitney Bowes transactions.");
+  expect(late.json.error.message).not.toContain("did not find");
+  expect(shipmentPosts()).toHaveLength(1);
 });
 
 test("unavailable Pitney Bowes cancel pre-flight keeps a bought label bought (POSTAGE_NOT_CONNECTED) but keeps a cancel_pending label CANCEL_UNCERTAIN", async () => {

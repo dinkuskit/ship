@@ -1523,8 +1523,6 @@ test("once the store's Ship plugin has called, Commerce's label button lands a s
 test("an answer Ship cannot read as a label says which part was missing, in plain words and never a link", async () => {
   const { buy } = await liveOrder();
   const answers: [Record<string, unknown>, string][] = [
-    [{ ...pbLabel("PM"), documents: [{ ...(pbLabel("PM").documents as Record<string, unknown>[])[0], contents: "https://labels-cls.gcs.pitneybowes.com/usps/x/label.pdf?token=secret" }] }, "(its label link was on another host, labels-cls.gcs.pitneybowes.com)"],
-    [{ ...pbLabel("PM"), documents: [] }, "(it gave no label document)"],
     [{ ...pbLabel("PM"), parcelTrackingNumber: "" }, "(it gave no tracking number)"],
     [{ ...pbLabel("PM"), rates: [{ carrier: "USPS", serviceId: "PM", totalCarrierCharge: 0 }] }, "(it gave no price)"],
     [{ ...pbLabel("PM"), shipmentId: undefined }, "(it gave no shipment id)"],
@@ -1555,4 +1553,247 @@ test("Ship's own order page shows the options Commerce sent under each item, and
   expect(tees).toContain('<td>Wrong Turn Tee<br><span class="muted">Size: L</span></td>');
   const mug = await (await request("GET", `/stores/${site}/orders/order%3Adef`, { cookie })).text();
   expect(mug).toContain("<td>Demo Mug</td>");
+});
+
+const UNLISTED_URL = "https://labels-cls.gcs.pitneybowes.com/usps/x/label.pdf?token=secret";
+const isShipments = (call: { url: URL }) => call.url.pathname === "/shippingservices/v1/shipments";
+const lookups = () => pbCalls.filter(call => call.method === "GET" && isShipments(call));
+const rows = <T extends Record<string, SqlStorageValue>>(query: string) => runInDurableObject(shipStore(), async (_, state) => state.storage.sql.exec<T>(query).toArray());
+const purchases = () => rows<{ transaction_id: string; state: string; created_at: number; lookup_attempts: number; next_lookup_at: number | null }>("SELECT * FROM purchases");
+const replaced = () => rows<{ transaction_id: string; order_id: string; version: number; shipper_id: string; unverified: number; replaced_by: string; replaced_by_uid: string }>("SELECT * FROM replaced_purchases ORDER BY replaced_at");
+/** Moves the open purchase into the past, as if this much time had gone by since it was sent. */
+const agePurchase = (ms: number) => rows(`UPDATE purchases SET created_at = created_at - ${ms}, next_lookup_at = next_lookup_at - ${ms}`);
+const lookupDue = () => rows("UPDATE purchases SET next_lookup_at = 1");
+const HOUR = 3_600_000;
+/** Pitney Bowes loses the answer to a purchase and then answers lookups with `found`. */
+const loseAnswers = (found: () => Response) => {
+  pbAnswer = call => isShipments(call) ? call.method === "POST" ? new Response("busy", { status: 503 }) : found() : sandbox(call);
+};
+const notFound = () => Response.json({ errors: [{ message: "Not found" }] }, { status: 404 });
+const approvalOf = (page: string) => page.match(/name="buyAgain" value="(shp[a-z0-9]{22})"/)?.[1];
+
+for (const [name, documents, url] of [
+  ["whose PDF link is on a host Ship does not open", [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", contents: UNLISTED_URL }], UNLISTED_URL],
+  ["that comes with no PDF link", [], null],
+] as const) {
+  test(`a paid label ${name} is recorded, not treated as unconfirmed, and is never bought twice`, async () => {
+    const { cookie, orderPath, buy } = await liveOrder();
+    pbAnswer = call => isShipments(call) && call.method === "POST" ? Response.json({ ...pbLabel("PM"), documents }) : sandbox(call);
+    // The fetch stand-in throws for any address it does not know, the unlisted host included.
+    expect((await buy()).status).toBe(303);
+    expect(await rows("SELECT shipment_id, tracking, price_cents, pdf_url, status, length(pdf) AS bytes FROM labels")).toEqual([
+      { shipment_id: "SANDBOX-SHIPMENT-A", tracking: "SANDBOX-TRACKING-A", price_cents: 935, pdf_url: url, status: "bought", bytes: 0 }]);
+    expect(await purchases()).toEqual([]);
+    expect(await labels()).toHaveLength(1);
+    expect(await rows("SELECT attempts FROM label_pdf_work")).toHaveLength(url ? 1 : 0);
+    const page = await (await request("GET", orderPath, { cookie })).text();
+    expect(page).toContain("SANDBOX-TRACKING-A");
+    expect(page).not.toContain("token=secret");
+    if (url) {
+      await rows("UPDATE label_pdf_work SET next_at = 1");
+      await runDurableObjectAlarm(shipStore());
+      expect(await rows("SELECT attempts FROM label_pdf_work")).toEqual([{ attempts: 1 }]);
+    }
+    expect(vi.mocked(fetch).mock.calls.some(([input]) => new Request(input).url.includes("labels-cls.gcs.pitneybowes.com/usps/x"))).toBe(false);
+    expect((await buy()).status).toBe(409);
+    expect(creates()).toHaveLength(1);
+  });
+}
+
+test("after 24 hours a missing purchase is unknown: the owner checks Pitney Bowes and says so before a new label, and the old id is kept", async () => {
+  const { cookie, orderPath, buy } = await liveOrder();
+  loseAnswers(notFound);
+  expect((await buy()).status).toBe(502);
+  const [first] = await purchases();
+  await agePurchase(24 * HOUR);
+  const checked = await request("POST", `${orderPath}/labels`, { cookie, form: { version: "1", intent: "lookup" } });
+  expect(checked.status).toBe(409);
+  const page = await checked.text();
+  expect(page).toContain("Ship cannot tell whether the last label was bought");
+  expect(page).toContain("Look for it in your Pitney Bowes transactions.");
+  expect(page).toContain("I checked my Pitney Bowes transactions and the last label was not bought. Buy a new label");
+  expect(page).not.toContain("has no record of the last one");
+  expect(page).not.toContain("did not find the last label");
+  const approval = approvalOf(page)!;
+  expect(approval).toBeTruthy();
+
+  // Buy pressed with the box left unticked checks again and buys nothing.
+  const unticked = await buy({ retryTransactionId: approval });
+  expect(unticked.status).toBe(409);
+  expect(approvalOf(await unticked.text())).toBe(approval);
+  expect(creates()).toHaveLength(1);
+  expect(await replaced()).toEqual([]);
+
+  pbAnswer = call => isShipments(call) && call.method === "GET" ? notFound() : sandbox(call);
+  expect((await buy({ retryTransactionId: approval, buyAgain: approval })).status).toBe(303);
+  expect(creates()).toHaveLength(2);
+  expect(await replaced()).toMatchObject([{
+    transaction_id: first!.transaction_id, order_id: "order:abc", version: 1, shipper_id: "SANDBOX-OWNER-SHIPPER", unverified: 1,
+    replaced_by: creates()[1]!.headers.get("x-pb-transactionid"), replaced_by_uid: "user-1",
+  }]);
+  expect(await purchases()).toEqual([]);
+  expect(await labels()).toHaveLength(1);
+});
+
+test("an approval given within 24 hours does not carry past them, and one used in time keeps the old id too", async () => {
+  const { buy } = await liveOrder();
+  loseAnswers(notFound);
+  expect((await buy()).status).toBe(502);
+  const inTime = approvalOf(await (await buy({ intent: "lookup" })).text())!;
+  await agePurchase(24 * HOUR);
+  const late = await buy({ retryTransactionId: inTime, buyAgain: inTime });
+  expect(late.status).toBe(409);
+  const page = await late.text();
+  expect(page).toContain("I checked my Pitney Bowes transactions");
+  expect(approvalOf(page)).not.toBe(inTime);
+  expect(creates()).toHaveLength(1);
+  // The same purchase, had the approval been used while Pitney Bowes could still answer.
+  await agePurchase(-24 * HOUR);
+  const again = approvalOf(await (await buy({ intent: "lookup" })).text())!;
+  const [first] = await purchases();
+  expect((await buy({ retryTransactionId: again, buyAgain: again })).status).toBe(502);
+  expect(creates()).toHaveLength(2);
+  const [second] = await purchases();
+  expect(await replaced()).toMatchObject([{ transaction_id: first!.transaction_id, unverified: 0, replaced_by: second!.transaction_id }]);
+});
+
+test("a lookup answered only after the 24 hours are up counts as too late", async () => {
+  const { buy } = await liveOrder();
+  loseAnswers(notFound);
+  expect((await buy()).status).toBe(502);
+  await agePurchase(24 * HOUR - 60_000);
+  const now = Date.now.bind(Date);
+  loseAnswers(() => { vi.spyOn(Date, "now").mockImplementation(() => now() + 2 * 60_000); return notFound(); });
+  expect(await (await buy({ intent: "lookup" })).text()).toContain("Ship cannot tell whether the last label was bought");
+  expect(creates()).toHaveLength(1);
+});
+
+test("after 24 hours a found label is still recorded, a declined lookup is unknown, and an outage is still only an outage", async () => {
+  const { buy } = await liveOrder();
+  const declined = () => Response.json({ errors: [{ message: "Invalid transaction" }] }, { status: 400 });
+  loseAnswers(declined);
+  expect((await buy()).status).toBe(502);
+  expect((await buy({ intent: "lookup" })).status).toBe(503);
+  await agePurchase(24 * HOUR);
+  loseAnswers(() => new Response("busy", { status: 503 }));
+  expect((await buy({ intent: "lookup" })).status).toBe(503);
+  loseAnswers(declined);
+  const unknown = await buy({ intent: "lookup" });
+  expect(unknown.status).toBe(409);
+  expect(await unknown.text()).toContain("I checked my Pitney Bowes transactions");
+  loseAnswers(() => Response.json(pbLabel("PM")));
+  expect((await buy({ intent: "lookup" })).status).toBe(303);
+  expect(await labels()).toHaveLength(1);
+  expect(await purchases()).toEqual([]);
+  expect(creates()).toHaveLength(1);
+});
+
+test("a completed order's old purchase is reported as unknown, never as not found", async () => {
+  const { buy } = await liveOrder();
+  loseAnswers(notFound);
+  expect((await buy()).status).toBe(502);
+  await agePurchase(24 * HOUR);
+  await sendOrder({ test: false, version: 2, status: "completed", completed: { at: new Date().toISOString(), carrier: "USPS", tracking: "BY-HAND" } });
+  const page = await (await buy({ version: "2", intent: "lookup" })).text();
+  expect(page).toContain("Ship cannot tell whether the last label was bought");
+  expect(page).not.toContain("did not find the last label");
+  expect(approvalOf(page)).toBeUndefined();
+  expect(await purchases()).toHaveLength(1);
+});
+
+test("the alarm finds a label whose answer was lost and records it, with nobody opening the order", async () => {
+  const { buy } = await liveOrder();
+  loseAnswers(notFound);
+  expect((await buy()).status).toBe(502);
+  const [sent] = await purchases();
+  const alarm = await runInDurableObject(shipStore(), async (_, state) => state.storage.getAlarm());
+  expect(alarm).toBeLessThanOrEqual(sent!.created_at + 60_000);
+  // Too early: a purchase may still be in flight.
+  await runDurableObjectAlarm(shipStore());
+  expect(lookups()).toHaveLength(0);
+
+  // A miss changes nothing but the next time to look.
+  await lookupDue();
+  await runDurableObjectAlarm(shipStore());
+  expect(lookups()).toHaveLength(1);
+  expect(lookups()[0]!.url.searchParams.get("originalTransactionId")).toBe(sent!.transaction_id);
+  const [missed] = await purchases();
+  expect(missed).toMatchObject({ transaction_id: sent!.transaction_id, state: "unknown", lookup_attempts: 1 });
+  expect(missed!.next_lookup_at).toBeGreaterThan(Date.now());
+  expect(await runInDurableObject(shipStore(), async (_, state) => state.storage.getAlarm())).toBeLessThanOrEqual(missed!.next_lookup_at! + 1000);
+  // So does an outage.
+  loseAnswers(() => new Response("busy", { status: 503 }));
+  await lookupDue();
+  await runDurableObjectAlarm(shipStore());
+  expect(await purchases()).toMatchObject([{ lookup_attempts: 2 }]);
+
+  loseAnswers(() => Response.json(pbLabel("PM")));
+  await lookupDue();
+  await runDurableObjectAlarm(shipStore());
+  expect(await purchases()).toEqual([]);
+  expect(await labels()).toMatchObject([{ orderId: "order:abc", version: 1, tracking: "SANDBOX-TRACKING-A" }]);
+  expect((await buy()).status).toBe(409);
+  expect(creates()).toHaveLength(1);
+});
+
+test("the alarm looks a last time just before the 24 hours are up, then stops, and never buys", async () => {
+  const { buy } = await liveOrder();
+  loseAnswers(notFound);
+  expect((await buy()).status).toBe(502);
+  await agePurchase(23 * HOUR + 42 * 60_000);
+  await lookupDue();
+  await runDurableObjectAlarm(shipStore());
+  const [row] = await purchases();
+  expect(row!.next_lookup_at).toBe(row!.created_at + 24 * HOUR - 15 * 60_000);
+  await agePurchase(5 * 60_000);
+  await runDurableObjectAlarm(shipStore());
+  expect(lookups()).toHaveLength(2);
+  // Nothing left to schedule, even before the window closes.
+  await runInDurableObject(shipStore(), async (_, state) => state.storage.deleteAlarm());
+  await labels();
+  expect(await runInDurableObject(shipStore(), async (_, state) => state.storage.getAlarm())).toBeNull();
+  // Once closed, an overdue row is left for the owner.
+  await agePurchase(HOUR);
+  await lookupDue();
+  await runInDurableObject(shipStore(), async instance => instance.alarm());
+  expect(lookups()).toHaveLength(2);
+  expect(await purchases()).toHaveLength(1);
+  expect(creates()).toHaveLength(1);
+});
+
+test("the alarm asks nothing while the store's postage account is not the one that bought the label", async () => {
+  const { buy } = await liveOrder();
+  loseAnswers(() => Response.json(pbLabel("PM")));
+  expect((await buy()).status).toBe(502);
+  await rows("UPDATE purchases SET shipper_id = 'ANOTHER-ACCOUNT', next_lookup_at = 1");
+  await runDurableObjectAlarm(shipStore());
+  expect(lookups()).toHaveLength(0);
+  await rows("UPDATE purchases SET shipper_id = 'SANDBOX-OWNER-SHIPPER', next_lookup_at = 1");
+  await runDurableObjectAlarm(shipStore());
+  expect(await labels()).toHaveLength(1);
+});
+
+test("the alarm and the owner checking at once record one label", async () => {
+  const { buy } = await liveOrder();
+  loseAnswers(() => Response.json(pbLabel("PM")));
+  expect((await buy()).status).toBe(502);
+  await lookupDue();
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>(done => { release = done; }), asked = new Promise<void>(done => { entered = done; });
+  pbAnswer = async call => {
+    if (!isShipments(call) || call.method !== "GET") return sandbox(call);
+    entered();
+    await gate;
+    return Response.json(pbLabel("PM"));
+  };
+  const alarm = runDurableObjectAlarm(shipStore());
+  await asked;
+  const owner = await buy({ intent: "lookup" });
+  expect(owner.status).toBe(409);
+  expect(await owner.text()).toContain("Ship is already checking the last label");
+  release();
+  await alarm;
+  expect(await labels()).toHaveLength(1);
+  expect(lookups()).toHaveLength(1);
+  expect(creates()).toHaveLength(1);
 });

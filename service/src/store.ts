@@ -3,7 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import { ok, ServiceError, toOutcome, type Outcome } from "./errors.js";
 import { labelAddress, type LabelAddress } from "./address.js";
 import { NOT_ONE_LINE, parseShipOrder, type ShipOrder } from "./order.js";
-import { authorizeMerchant, buy, downloadPdf, findPurchase, newTransactionId, PitneyError, pitneyConfig, quote, reprintShipment, voidLabel, type PbConfig, type PbLabel, type PbReprintDocument, type PbShipment } from "./pitney.js";
+import { authorizeMerchant, buy, downloadPdf, findPurchase, newTransactionId, PitneyError, pitneyConfig, PURCHASE_LOOKUP_WINDOW_MS, quote, reprintShipment, voidLabel, type PbConfig, type PbLabel, type PbReprintDocument, type PbShipment } from "./pitney.js";
 import { practiceLabelPdf } from "./practice-pdf.js";
 import { DEFAULT_FROM, shippedEmail } from "./shipped-email.js";
 import { GRACE_SECONDS, REFRESH_SECONDS } from "./session.js";
@@ -64,7 +64,7 @@ export interface PostageAccount {
 
 /** A Pitney Bowes purchase Ship sent and has not finished recording. */
 export type PurchaseState = "pending" | "unknown";
-type Purchase = { transaction_id: string; order_id: string; version: number; test: number; service: string; box: string; weight_oz: number; state: PurchaseState; created_by: string; created_at: number; retry_id: string | null; retry_version: number | null; retry_ship_from: string | null; shipper_id: string | null; carrier_origin: string | null };
+type Purchase = { transaction_id: string; order_id: string; version: number; test: number; service: string; box: string; weight_oz: number; state: PurchaseState; created_by: string; created_at: number; retry_id: string | null; retry_version: number | null; retry_ship_from: string | null; shipper_id: string | null; carrier_origin: string | null; retry_unverified: number | null; lookup_attempts: number; next_lookup_at: number | null };
 
 /** Explicit legal state transitions for labels and in-flight Pitney Bowes purchases. */
 export const LABEL_STATE_TRANSITIONS: Readonly<Record<Label["status"], readonly Label["status"][]>> = {
@@ -91,6 +91,8 @@ export function assertPurchaseStateTransition(from: PurchaseState, to: PurchaseS
     refuse("INVALID_PURCHASE_TRANSITION", `Cannot transition purchase from ${from} to ${to}.`, 409);
   }
 }
+/** Delivery states that show USPS has the package, so its label can no longer be cancelled. */
+const SCANNED_STATES: Readonly<Record<string, string>> = { in_transit: "in transit", out_for_delivery: "out for delivery", delivered: "delivered" };
 const NOT_CONNECTED = "Pitney Bowes is not connected to Ship yet, so only TEST orders can get labels: practice labels with no postage.";
 /**
  * A cancel was sent to Pitney Bowes and no confirmed answer came back (ship#119): the label
@@ -199,8 +201,25 @@ function pdfExpiryMs(createdAt: string | null, pdfExpiresAt: number | null): num
   return Number.isFinite(fromCreation) ? fromCreation + LABEL_PDF_WINDOW_MS : null;
 }
 
+/**
+ * When the alarm looks up a purchase Pitney Bowes never confirmed: once it can no longer be
+ * in flight, then after these waits, and a last time shortly before the lookup window closes.
+ */
+const PURCHASE_RETRY_MS = [5 * 60_000, 30 * 60_000, 2 * 3_600_000, 6 * 3_600_000];
+const PURCHASE_LAST_LOOKUP_MS = PURCHASE_LOOKUP_WINDOW_MS - 15 * 60_000;
+const PURCHASES_PER_ALARM = 25;
+/** Unconfirmed purchases created after the bound time that still have a lookup to come, with when it is due. */
+const OPEN_LOOKUPS = `SELECT transaction_id, COALESCE(next_lookup_at, created_at + ${IN_FLIGHT_MS}) AS due_at FROM purchases
+  WHERE created_at > ? AND COALESCE(next_lookup_at, 0) < created_at + ${PURCHASE_LOOKUP_WINDOW_MS}`;
+/** Whether Pitney Bowes can still say if this purchase was bought. */
+const lookupOpen = (purchase: Pick<Purchase, "created_at">): boolean => Date.now() - purchase.created_at < PURCHASE_LOOKUP_WINDOW_MS;
+
 /** Older purchases have neither account provenance nor permission to retry on another account. */
-const PURCHASE_COLUMNS = { test: "INTEGER NOT NULL DEFAULT 0", retry_id: "TEXT", retry_version: "INTEGER", retry_ship_from: "TEXT", shipper_id: "TEXT", carrier_origin: "TEXT" } as const;
+const PURCHASE_COLUMNS = { test: "INTEGER NOT NULL DEFAULT 0", retry_id: "TEXT", retry_version: "INTEGER", retry_ship_from: "TEXT", shipper_id: "TEXT", carrier_origin: "TEXT",
+  // 1 when the owner's approval was asked for after Pitney Bowes could no longer say whether the label was bought.
+  retry_unverified: "INTEGER",
+  // The alarm's own lookups; no time yet means the first one is due.
+  lookup_attempts: "INTEGER NOT NULL DEFAULT 0", next_lookup_at: "INTEGER" } as const;
 
 /** Columns label_events gained to bind each Commerce event to its exact label row and track Commerce polls/acks vs cancel retirement/hold. */
 const LABEL_EVENT_COLUMNS = { label_id: "TEXT", retired: "INTEGER NOT NULL DEFAULT 0", polled_at: "TEXT", held: "INTEGER NOT NULL DEFAULT 0" } as const;
@@ -283,6 +302,11 @@ export function initializeStoreSchema(sql: SqlStorage): void {
     transaction_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL, service TEXT NOT NULL, box TEXT NOT NULL,
     weight_oz REAL NOT NULL, state TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL)`);
   addPurchaseColumns(sql);
+  // Purchases the owner replaced with a new one. Kept beside `purchases`, not in it: every row there blocks a new label.
+  sql.exec(`CREATE TABLE IF NOT EXISTS replaced_purchases (
+    transaction_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL, test INTEGER NOT NULL, service TEXT NOT NULL,
+    box TEXT NOT NULL, weight_oz REAL NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, shipper_id TEXT, carrier_origin TEXT,
+    unverified INTEGER NOT NULL, replaced_by TEXT NOT NULL, replaced_by_uid TEXT NOT NULL, replaced_at INTEGER NOT NULL)`);
   // Keep ONLY origin/main's existing index on labels (zero table scans on upgrade!).
   sql.exec("CREATE INDEX IF NOT EXISTS labels_by_order ON labels (order_id, created_at)");
   sql.exec(`CREATE TABLE IF NOT EXISTS shipped_emails (
@@ -619,6 +643,11 @@ function asServiceError(error: unknown): unknown {
   if (!(error instanceof PitneyError)) return error;
   if (error.kind === "refused") return new ServiceError(422, "PITNEY_BOWES_REFUSED", error.message);
   return new ServiceError(503, "PITNEY_BOWES_UNAVAILABLE", error.message);
+}
+
+/** A purchase goes ahead without its alarm; Commerce's next call sets it again. */
+function alarmUnavailable(error: unknown): void {
+  console.error("ship purchase lookup alarm unavailable", error instanceof Error ? error.message : "unknown");
 }
 
 function randomDigits(count: number): string {
@@ -1939,6 +1968,7 @@ export class StoreShipping extends DurableObject<Env> {
       refuse("LABEL_FORM_EXPIRED", "This label form is out of date. Reopen the order in Ship to buy a label.", 409);
     }
     const config = this.postageConfig(order.test);
+    const transactionId = newTransactionId();
     if (earlier) {
       const id = earlier.transaction_id;
       // A miss on a different account (or carrier environment) says nothing about the original shipment.
@@ -1958,16 +1988,24 @@ export class StoreShipping extends DurableObject<Env> {
       try {
         const found = await findPurchase(config, id).catch(error => {
           if (!(error instanceof PitneyError)) throw error;
+          // Once the window has closed, a declined lookup says as little as a miss, and trying again will not change it.
+          if (error.kind === "refused" && !lookupOpen(earlier)) return null;
           throw new ServiceError(503, "PITNEY_BOWES_UNAVAILABLE", error.message);
         });
         if (found) return ok(await this.finishPurchase(earlier, found), 201);
+        // Read after the answer came back, so one that straddles the deadline counts as too late.
+        const unverified = !lookupOpen(earlier);
+        const missed = unverified
+          ? `Ship cannot tell whether the last label was bought: Pitney Bowes only answers that for 24 hours, and Ship asked for the label on ${new Date(earlier.created_at).toISOString().slice(0, 10)}. Look for it in your Pitney Bowes transactions.`
+          : "Pitney Bowes did not find the last label.";
+        const missedCode = unverified ? "LAST_LABEL_UNVERIFIED" : "CHECK_PITNEY_BOWES";
         // An order update can land during the lookup. Keep the earlier attempt
         // and require confirmation on the current order before buying anything new.
         const current = this.readOrder(order.orderId);
         if (!current) refuse("NOT_FOUND", "Ship has not received this order.", 404);
         this.requireOrderVersion(current, order.version);
         if (current.status !== "processing") {
-          refuse("ALREADY_COMPLETED", "Pitney Bowes did not find the last label. Ship cannot buy a replacement for a completed order.", 409);
+          refuse("ALREADY_COMPLETED", `${missed} Ship cannot buy a replacement for a completed order.`, 409);
         }
         this.refuseIfLabeled(order.orderId);
         if (this.openPurchase(order.orderId)?.transaction_id !== id) changed();
@@ -1979,25 +2017,31 @@ export class StoreShipping extends DurableObject<Env> {
           refuse("LABEL_ACCOUNT_UNVERIFIED", "Ship cannot verify which postage account bought the last label. Check the original purchase in Pitney Bowes; Ship will not buy a replacement.", 409);
         }
         const currentShipFrom = this.meta("ship_from");
-        if (!confirmation) {
-          if (!currentShipFrom) refuse("NO_SHIP_FROM", "Pitney Bowes did not find the last label. Add a ship-from address in Settings before reviewing a replacement.", 409);
-          if (!this.readSettings().boxes.length) refuse("CHECK_PITNEY_BOWES", "Pitney Bowes did not find the last label. Add a box in Settings before reviewing a replacement.", 409);
+        // An approval given while Pitney Bowes could still answer is not one for buying without knowing.
+        const approvedUnverified = earlier.retry_unverified === 1;
+        if (!confirmation || unverified && !approvedUnverified) {
+          if (!currentShipFrom) refuse("NO_SHIP_FROM", `${missed} Add a ship-from address in Settings before reviewing a replacement.`, 409);
+          if (!this.readSettings().boxes.length) refuse(missedCode, `${missed} Add a box in Settings before reviewing a replacement.`, 409);
           // Approval is for the current order and return address, not just the carrier's originating account.
-          const approval = earlier.retry_version === current.version && earlier.retry_ship_from === currentShipFrom && earlier.retry_id
+          const approval = earlier.retry_version === current.version && earlier.retry_ship_from === currentShipFrom && approvedUnverified === unverified && earlier.retry_id
             ? earlier.retry_id : newTransactionId();
-          this.sql.exec("UPDATE purchases SET retry_id = ?, retry_version = ?, retry_ship_from = ? WHERE transaction_id = ?",
-            approval, current.version, currentShipFrom, id);
-          throw new ServiceError(409, "CHECK_PITNEY_BOWES", "Pitney Bowes did not find the last label.", { retryTransactionId: approval });
+          this.sql.exec("UPDATE purchases SET retry_id = ?, retry_version = ?, retry_ship_from = ?, retry_unverified = ? WHERE transaction_id = ?",
+            approval, current.version, currentShipFrom, unverified ? 1 : null, id);
+          throw new ServiceError(409, missedCode, unverified ? `${missed} Buy another only if it is not there; Ship's own page for this order asks you to confirm that.` : missed, { retryTransactionId: approval });
         }
         if (!request) return changed();
         const currentSettings = this.readSettings();
         const currentBox = currentSettings.boxes.find(box => box.boxId === request.box.boxId);
         if (!earlier.retry_ship_from || earlier.retry_ship_from !== JSON.stringify(request.from) ||
             currentShipFrom !== earlier.retry_ship_from || JSON.stringify(currentBox) !== JSON.stringify(request.box)) {
-          this.sql.exec("UPDATE purchases SET retry_id = NULL, retry_version = NULL, retry_ship_from = NULL WHERE transaction_id = ?", id);
+          this.sql.exec("UPDATE purchases SET retry_id = NULL, retry_version = NULL, retry_ship_from = NULL, retry_unverified = NULL WHERE transaction_id = ?", id);
           refuse("LABEL_PACKAGE_CHANGED", "Ship-from or box settings changed since you reviewed the replacement. Check the last label again before approving a new one.", 409);
         }
         // Keep the lookup locked through the claim. The replacement is recorded below without yielding.
+        // The old transaction id is kept: it is the only way to trace that purchase at Pitney Bowes.
+        this.sql.exec(`INSERT INTO replaced_purchases (transaction_id, order_id, version, test, service, box, weight_oz, created_by, created_at, shipper_id, carrier_origin, unverified, replaced_by, replaced_by_uid, replaced_at)
+          SELECT transaction_id, order_id, version, test, service, box, weight_oz, created_by, created_at, shipper_id, carrier_origin, ?, ?, ?, ? FROM purchases WHERE transaction_id = ?`,
+          unverified ? 1 : 0, transactionId, input.uid, Date.now(), id);
         const claimed = this.sql.exec("DELETE FROM purchases WHERE transaction_id = ? RETURNING transaction_id", id);
         if (claimed.toArray().length === 0) changed();
       } catch (error) {
@@ -2013,15 +2057,18 @@ export class StoreShipping extends DurableObject<Env> {
     this.refuseIfLabeled(order.orderId);
     if (this.openPurchase(order.orderId)) refuse("LABEL_IN_PROGRESS", "Ship is buying a label for this order right now. Reload the page in a moment.", 409);
     const purchase: Purchase = {
-      transaction_id: newTransactionId(), order_id: order.orderId, version: order.version, test: order.test ? 1 : 0, service: request.service,
+      transaction_id: transactionId, order_id: order.orderId, version: order.version, test: order.test ? 1 : 0, service: request.service,
       box: JSON.stringify(request.box), weight_oz: request.weightOz, state: "pending", created_by: input.uid, created_at: Date.now(),
       retry_id: null, retry_version: null, retry_ship_from: null, shipper_id: config.shipperId, carrier_origin: config.origin,
+      retry_unverified: null, lookup_attempts: 0, next_lookup_at: null,
     };
     this.sql.exec(`INSERT INTO purchases (transaction_id, order_id, version, test, service, box, weight_oz, state, created_by, created_at, shipper_id, carrier_origin)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, purchase.transaction_id, purchase.order_id, purchase.version, purchase.test, purchase.service,
       purchase.box, purchase.weight_oz, purchase.state, purchase.created_by, purchase.created_at, purchase.shipper_id, purchase.carrier_origin);
     this.purchaseWrites.add(purchase.transaction_id);
     try {
+      // Set before the purchase is sent, so it is looked up even if this Worker stops before the answer.
+      await this.wakeForPurchases().catch(alarmUnavailable);
       let bought: PbLabel;
       try {
         bought = await buy(config, request.shipment(request.service), purchase.transaction_id);
@@ -2029,6 +2076,7 @@ export class StoreShipping extends DurableObject<Env> {
         if (error instanceof PitneyError && error.kind === "unknown") {
           assertPurchaseStateTransition(purchase.state, "unknown");
           this.sql.exec("UPDATE purchases SET state = 'unknown' WHERE transaction_id = ? AND state = 'pending'", purchase.transaction_id);
+          await this.wakeForPurchases().catch(alarmUnavailable);
           refuse("PITNEY_BOWES_NO_ANSWER", `Pitney Bowes did not confirm the label${error.detail ? ` (${error.detail})` : ""}, so Ship does not know yet whether it was bought. Check the last label first. Ship does not buy a second label without asking.`, 502);
         }
         this.sql.exec("DELETE FROM purchases WHERE transaction_id = ?", purchase.transaction_id);
@@ -2040,13 +2088,61 @@ export class StoreShipping extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Looks up purchases Pitney Bowes never confirmed while it can still say whether they
+   * were bought, whether or not anyone opens the order. A label it finds is recorded; a
+   * miss or an error waits for the next try. This never buys, replaces or drops a purchase.
+   */
+  private async syncPurchases(): Promise<void> {
+    const due = this.sql.exec<{ transaction_id: string }>(
+      `SELECT transaction_id FROM (${OPEN_LOOKUPS}) WHERE due_at <= ? ORDER BY due_at LIMIT ?`, Date.now() - PURCHASE_LOOKUP_WINDOW_MS, Date.now(), PURCHASES_PER_ALARM).toArray();
+    for (const { transaction_id: id } of due) {
+      // Read again: the owner may have resolved this one while an earlier lookup waited.
+      const row = this.sql.exec<Purchase>("SELECT * FROM purchases WHERE transaction_id = ?", id).toArray()[0];
+      if (!row || !lookupOpen(row)) continue;
+      if (this.purchaseWrites.has(id) || this.purchaseLookups.has(id)) {
+        this.sql.exec("UPDATE purchases SET next_lookup_at = ? WHERE transaction_id = ?", Date.now() + IN_FLIGHT_MS, id);
+        continue;
+      }
+      this.purchaseLookups.add(id);
+      try {
+        // Next time first, so a Worker that stops here does not repeat this lookup at once.
+        const now = Date.now(), last = row.created_at + PURCHASE_LAST_LOOKUP_MS;
+        const wait = PURCHASE_RETRY_MS[Math.min(row.lookup_attempts, PURCHASE_RETRY_MS.length - 1)]!;
+        this.sql.exec("UPDATE purchases SET lookup_attempts = lookup_attempts + 1, next_lookup_at = ? WHERE transaction_id = ?",
+          now < last ? Math.min(now + wait, last) : row.created_at + PURCHASE_LOOKUP_WINDOW_MS, id);
+        // Throws for an order this Ship does not admit.
+        this.readOrder(row.order_id);
+        if (row.test && !testUsesSandbox(this.env)) continue;
+        const config = this.postageConfig(row.test === 1);
+        // Another account's answer says nothing about this purchase.
+        if ((row.shipper_id !== null && row.shipper_id !== config.shipperId) || (row.carrier_origin !== null && row.carrier_origin !== config.origin)) continue;
+        const found = await findPurchase(config, id);
+        if (found) await this.finishPurchase(row, found);
+      } catch (error) {
+        console.error("ship purchase lookup failed", JSON.stringify({ attempts: row.lookup_attempts, message: error instanceof Error ? error.message : "unknown" }));
+      } finally {
+        this.purchaseLookups.delete(id);
+      }
+    }
+    await this.wakeForPurchases();
+  }
+
+  /** Sets the alarm for the next lookup. Commerce's calls do this too, for purchases left by an earlier version of Ship. */
+  private async wakeForPurchases(): Promise<void> {
+    const next = this.sql.exec<{ due_at: number | null }>(`SELECT MIN(due_at) AS due_at FROM (${OPEN_LOOKUPS})`, Date.now() - PURCHASE_LOOKUP_WINDOW_MS).one().due_at;
+    if (next === null) return;
+    this.rememberStoreSiteId();
+    await this.wakeAt(Math.max(next, Date.now() + 1000));
+  }
+
   /** Keeps a label Pitney Bowes sold, with a copy of its PDF, and queues it for Commerce. */
   private async finishPurchase(purchase: Purchase, bought: PbLabel): Promise<Label> {
     // The original link's deadline runs from when Ship first asked Pitney Bowes for this
     // label, never from a later recovery, download or print (provider-pdf-qualification).
     const pdfExpiresAt = purchase.created_at + LABEL_PDF_WINDOW_MS;
     let pdf: Uint8Array = new Uint8Array();
-    if (Date.now() < pdfExpiresAt) {
+    if (bought.pdfUrl && Date.now() < pdfExpiresAt) {
       try {
         pdf = await downloadPdf(bought.pdfUrl);
       } catch {
@@ -2081,7 +2177,8 @@ export class StoreShipping extends DurableObject<Env> {
       label.labelId, label.orderId, label.version, purchase.test, label.service, purchase.box, label.weightOz, label.carrier, label.tracking, pdf,
       label.createdBy, now, label.priceCents, bought.shipmentId, bought.pdfUrl, pdfExpiresAt);
     this.queueLabel({ orderId: label.orderId, version: label.version, carrier: label.carrier, tracking: label.tracking }, label.labelId);
-    if (pdf.byteLength === 0) await this.queueLabelPdf(label.labelId, pdfExpiresAt);
+    // With no link at all there is nothing to try again; Print asks Pitney Bowes for a reprint.
+    if (pdf.byteLength === 0 && bought.pdfUrl) await this.queueLabelPdf(label.labelId, pdfExpiresAt);
     // A live label's number goes in the tracking index, so the carrier's updates find this store (ship-tracking-001).
     if (!label.test) await this.queueTracking(label.labelId, label.tracking, "add");
     return label;
@@ -2230,9 +2327,13 @@ export class StoreShipping extends DurableObject<Env> {
   private async cancelOnce(labelId: string): Promise<Outcome> {
     try {
       await this.admitLabel(labelId);
-      const row = this.sql.exec<{ order_id: string; version: number; test: number; carrier: string; shipment_id: string | null; tracking: string; created_at: string; status: Label["status"] }>(
-        "SELECT order_id, version, test, carrier, shipment_id, tracking, created_at, status FROM labels WHERE label_id = ? AND status IN ('bought', 'cancel_pending')", labelId).toArray()[0];
+      const row = this.sql.exec<{ order_id: string; version: number; test: number; carrier: string; shipment_id: string | null; tracking: string; created_at: string; status: Label["status"]; delivery_state: string | null }>(
+        "SELECT order_id, version, test, carrier, shipment_id, tracking, created_at, status, delivery_state FROM labels WHERE label_id = ? AND status IN ('bought', 'cancel_pending')", labelId).toArray()[0];
       if (!row) refuse("NOT_FOUND", "No label to cancel.", 404);
+      // A label USPS has scanned is in use: voiding it would hold back the tracking of a package on its way.
+      // One already waiting on a cancellation still gets its check.
+      const scanned = row.status === "bought" && row.delivery_state ? SCANNED_STATES[row.delivery_state] : undefined;
+      if (scanned) refuse("LABEL_IN_USE", `USPS already has this package (${scanned}), so its label cannot be cancelled. Tracking continues as before.`, 409);
       let refund: string | null = null;
       let currentStatus: Label["status"] = row.status;
       if (row.shipment_id || !row.test) {
@@ -2531,6 +2632,7 @@ export class StoreShipping extends DurableObject<Env> {
       if (order.storeName) this.setMeta("store_name", order.storeName);
       await this.queueShippedEmail(order);
       await this.wakeForEmails();
+      await this.wakeForPurchases();
       return ok({ orderId: order.orderId, version: order.version, ...tuple(this.env) });
     } catch (error) {
       return toOutcome(error);
@@ -2577,7 +2679,8 @@ export class StoreShipping extends DurableObject<Env> {
   }
 
   /**
-   * Finishes tracking-index work the index was not there for, downloads label
+   * Finishes tracking-index work the index was not there for, looks up purchases
+   * Pitney Bowes never confirmed while it can still find them, downloads label
    * PDFs Pitney Bowes could not hand over at purchase while their original
    * links still live, then sends the shipped emails that are due and tries
    * failed ones again later. A failed email never changes an order.
@@ -2587,6 +2690,7 @@ export class StoreShipping extends DurableObject<Env> {
     this.checkIsolation();
     await this.advanceBackfill();
     await this.syncTracking();
+    await this.syncPurchases();
     await this.syncLabelPdfs();
     const sender = this.emailSender();
     if (!sender) return;
@@ -3195,6 +3299,7 @@ export class StoreShipping extends DurableObject<Env> {
       this.checkIsolation();
       await this.advanceBackfill();
       await this.wakeForEmails();
+      await this.wakeForPurchases();
       const ready = this.sidecarsReady();
       // Select via origin/main's existing label_events_waiting (acked_at, seq) index —
       // acked_at IS NULL skips all Commerce-acked, retired ('retired'), and held ('held') rows in O(1).

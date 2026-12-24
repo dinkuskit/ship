@@ -46,17 +46,18 @@ const ROUTES: PageRoute[] = [
       const summary = await store.orderSummary(params[0]!);
       if (!summary) return messagePage("Order not found", outcome.message, { href: `${storePath(site)}/orders`, text: "Back to orders" }, 404);
       const retry = outcome.detail?.retryTransactionId;
+      const lastLabelUnverified = outcome.code === "LAST_LABEL_UNVERIFIED", checked = lastLabelUnverified || outcome.code === "CHECK_PITNEY_BOWES";
       // A pre-upgrade form without intent may enter lookup, never come back as a new buy.
       const recovering = fields.intent !== "buy" || fields.retryTransactionId !== undefined || fields.buyAgain !== undefined ||
-        outcome.detail?.labelLookup === true || outcome.code === "PITNEY_BOWES_NO_ANSWER" || outcome.code === "CHECK_PITNEY_BOWES";
+        outcome.detail?.labelLookup === true || outcome.code === "PITNEY_BOWES_NO_ANSWER" || checked;
       const changedOrder = recovering && Number(fields.version) !== summary.order.version;
       const pending = Boolean(summary.pendingPackage);
-      const retryTransactionId = pending && outcome.code === "CHECK_PITNEY_BOWES" && !changedOrder && typeof retry === "string" ? retry : undefined;
+      const retryTransactionId = pending && checked && !changedOrder && typeof retry === "string" ? retry : undefined;
       const reopenLabel = recovering || ["LABEL_FORM_EXPIRED", "LABEL_IN_PROGRESS", "LABEL_ATTEMPT_CHANGED", "TEST_ORDER", "SANDBOX_UNAVAILABLE", "POSTAGE_ACCOUNT_CHANGED", "LABEL_ACCOUNT_UNVERIFIED"].includes(outcome.code);
       const nextAction = pending ? "Check the last label against the updated order." : "Check the updated details before buying a label.";
       return html(orderPage(site, session.email, summary, await store.getSettings(), {
         error: changedOrder ? `The order changed in Commerce. ${nextAction}` : outcome.message,
-        fields, retryTransactionId, reopenLabel: !retryTransactionId && reopenLabel,
+        fields, retryTransactionId, lastLabelUnverified, reopenLabel: !retryTransactionId && reopenLabel,
       }), errorStatus(outcome));
     },
   },

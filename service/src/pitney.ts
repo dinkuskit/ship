@@ -31,7 +31,9 @@ export interface PbShipment {
   from: PbAddress; to: PbAddress; service: PbService;
   weightOz: number; lengthIn: number; widthIn: number; heightIn: number;
 }
-export interface PbLabel { shipmentId: string; tracking: string; priceCents: number; pdfUrl: string }
+export interface PbLabel { shipmentId: string; tracking: string; priceCents: number;
+  /** PB's link to the label PDF as given, or null when it gave none. Only `downloadPdf` decides whether Ship may open it. */
+  pdfUrl: string | null }
 /** A printable label PDF returned by Pitney Bowes's Reprint Shipment endpoint. */
 export type PbReprintDocument = { kind: "url"; url: string } | { kind: "bytes"; bytes: Uint8Array };
 /** A store owner's own PB postage account, as PB describes it once they connect it. */
@@ -182,20 +184,13 @@ export function isLabelUrl(value: unknown): value is string {
 
 /**
  * Why PB's shipment answer is not a label, in plain words the owner's page can show
- * and a journey can name: the status, or the first field Ship could not read. A
- * hostname at most, never a link, a token or PB's text.
+ * and a journey can name: the status, or the first field Ship could not read. Never a
+ * link, a token or PB's text.
  */
 export function whyNotLabel(status: number, body: unknown): string {
   if (status < 200 || status >= 300) return `it answered ${status}`;
   const value = body as Record<string, unknown> | undefined;
   if (!value || typeof value !== "object") return "its answer was not JSON";
-  const documents = Array.isArray(value.documents) ? value.documents as Record<string, unknown>[] : [];
-  const pdfs = documents.filter(item => typeof item === "object" && item !== null && item.contentType === "URL" && item.fileFormat === "PDF");
-  if (pdfs.length === 0) return documents.length ? "it gave no PDF label link" : "it gave no label document";
-  if (!pdfs.some(item => isLabelUrl(item.contents))) {
-    const host = pdfs.map(item => { try { return new URL(String(item.contents)).hostname; } catch { return ""; } }).find(Boolean);
-    return host ? `its label link was on another host, ${host.replace(/[^A-Za-z0-9.-]/g, "").slice(0, 80)}` : "its label link was not a web address";
-  }
   if (typeof value.shipmentId !== "string" || !value.shipmentId || value.shipmentId.length > 100) return "it gave no shipment id";
   const tracking = value.parcelTrackingNumber;
   if (typeof tracking !== "string" || !tracking || tracking.length > 64 || NOT_ONE_LINE.test(tracking)) return "it gave no tracking number";
@@ -204,20 +199,30 @@ export function whyNotLabel(status: number, body: unknown): string {
   return "its answer could not be read";
 }
 
-/** A bought label from PB's answer, or null when the answer is not one. */
+/** PB's PDF link: one Ship can open when there is one, else the first secure link given, else null. */
+function labelLink(documents: unknown): string | null {
+  const links = (Array.isArray(documents) ? documents as Record<string, unknown>[] : [])
+    .filter(item => typeof item === "object" && item !== null && item.contentType === "URL" && item.fileFormat === "PDF")
+    .map(item => item.contents);
+  return links.find(isLabelUrl) ?? links.find((link): link is string => typeof link === "string" && link.length <= 4096 && /^https:\/\//i.test(link) && URL.canParse(link)) ?? null;
+}
+
+/**
+ * A bought label from PB's answer, or null when the answer is not one. The shipment id,
+ * tracking number and price make it a paid label. Its PDF link does not: a label whose
+ * link is missing or on a host Ship does not open yet was still paid for.
+ */
 function readLabel(body: unknown): PbLabel | null {
   const value = body as Record<string, unknown> | undefined;
-  const documents = Array.isArray(value?.documents) ? value.documents as Record<string, unknown>[] : [];
-  const pdf = documents.find(item => typeof item === "object" && item !== null && item.contentType === "URL" && item.fileFormat === "PDF" && isLabelUrl(item.contents));
   const rate = Array.isArray(value?.rates) ? (value.rates as Record<string, unknown>[])[0] : undefined;
   const tracking = value?.parcelTrackingNumber;
   const shipmentId = value?.shipmentId;
   const priceCents = cents(rate?.totalCarrierCharge);
-  if (!pdf || typeof shipmentId !== "string" || !shipmentId || shipmentId.length > 100 ||
+  if (typeof shipmentId !== "string" || !shipmentId || shipmentId.length > 100 ||
       typeof tracking !== "string" || !tracking || tracking.length > 64 || NOT_ONE_LINE.test(tracking) || priceCents === null) {
     return null;
   }
-  return { shipmentId, tracking, priceCents, pdfUrl: pdf.contents as string };
+  return { shipmentId, tracking, priceCents, pdfUrl: labelLink(value?.documents) };
 }
 
 /**
@@ -316,7 +321,17 @@ export async function buy(config: PbConfig, shipment: PbShipment, transactionId:
   return label;
 }
 
-/** The label PB made for a purchase whose answer was lost, or null if PB has none. */
+/**
+ * How long PB can find a purchase by its transaction id. A "not found" after that says
+ * nothing about whether the label was bought.
+ */
+export const PURCHASE_LOOKUP_WINDOW_MS = 24 * 3_600_000;
+
+/**
+ * The label PB made for a purchase whose answer was lost, or null if PB finds none.
+ * Null means "not bought" only within PURCHASE_LOOKUP_WINDOW_MS of the purchase. A
+ * `refused` error is PB declining the lookup itself; `not_started` is worth trying again.
+ */
 export async function findPurchase(config: PbConfig, transactionId: string): Promise<PbLabel | null> {
   let response: Response;
   try {
@@ -327,7 +342,10 @@ export async function findPurchase(config: PbConfig, transactionId: string): Pro
   const answer = await readJson(response);
   if (response.status === 404) return null;
   const label = response.ok ? readLabel(answer) : null;
-  if (!label) throw new PitneyError("not_started", "Pitney Bowes could not say whether the last label was bought. Try again in a minute.");
+  if (!label) {
+    const declined = response.status >= 400 && response.status < 500 && ![401, 403, 408, 429].includes(response.status);
+    throw new PitneyError(declined ? "refused" : "not_started", "Pitney Bowes could not say whether the last label was bought. Try again in a minute.");
+  }
   return label;
 }
 
@@ -583,7 +601,12 @@ export async function voidLabel(config: PbConfig, shipmentId: string): Promise<s
 
 /** Downloads the label PDF PB made; its link only lasts about a day, so Ship keeps a copy. */
 export async function downloadPdf(url: string): Promise<Uint8Array> {
-  if (!isLabelUrl(url)) throw new PitneyError("not_started", "The label link is not a Pitney Bowes label.");
+  if (!isLabelUrl(url)) {
+    // The host alone, so whoever runs Ship can see which one PB used; never the link, which can carry a token.
+    const host = URL.canParse(url) ? new URL(url).hostname.replace(/[^A-Za-z0-9.-]/g, "").slice(0, 80) : "";
+    console.error("ship pitney label link not opened", JSON.stringify({ host }));
+    throw new PitneyError("not_started", "The label link is not a Pitney Bowes label.");
+  }
   try {
     const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) });
     if (!response.ok) throw new Error(`status ${response.status}`);

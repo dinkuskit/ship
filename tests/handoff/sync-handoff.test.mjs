@@ -183,12 +183,18 @@ test("a store saved by Ship 0.4.0 keeps its connection, orders, labels and waiti
 
   await ship.stop();
   const now = readStoreFile(data), untouched = rows => rows.filter(row => ["'order:1'", "'order:3'"].includes(row.order_id));
-  assert.deepEqual(now.schema, saved.schema, "no table, index or trigger was added, changed or dropped");
+  // The one change to 0.4.0's schema is additive: purchases gains columns, and the purchases an owner replaces get a table of their own.
+  const purchases = sql => /^CREATE TABLE purchases /.test(sql), replaced = sql => /^CREATE TABLE replaced_purchases /.test(sql);
+  assert.deepEqual(now.schema.filter(sql => !purchases(sql) && !replaced(sql)), saved.schema.filter(sql => !purchases(sql)), "no other table, index or trigger was added, changed or dropped");
+  assert.equal(now.schema.filter(replaced).length, 1);
+  assert.equal(now.schema.find(purchases), saved.schema.find(purchases).replace(/\)$/, ", retry_unverified INTEGER, lookup_attempts INTEGER NOT NULL DEFAULT 0, next_lookup_at INTEGER)"));
+  assert.deepEqual(now.rows.replaced_purchases, []);
+  delete now.rows.replaced_purchases;
   assert.deepEqual(now.rows.labels, saved.rows.labels);
   assert.deepEqual(now.rows.boxes, saved.rows.boxes);
   assert.deepEqual(untouched(now.rows.orders), untouched(saved.rows.orders));
   assert.deepEqual(Object.entries(now.rows).map(([name, rows]) => [name, rows.length]), Object.entries(saved.rows).map(([name, rows]) => [name, rows.length]));
-  trace("3 upgrade", `on disk afterwards: ${now.schema.length} tables, indexes and triggers identical, labels and boxes identical, no row lost or added in any table`);
+  trace("3 upgrade", `on disk afterwards: ${saved.schema.length - 1} tables, indexes and triggers identical, 3 columns added to purchases and an empty replaced_purchases table, labels and boxes identical, no row lost or added in any table`);
 });
 
 /** Commerce's side of the contract (docs/contracts/ship-sync-v1.md): a label completes only the exact version it was bought for. */
