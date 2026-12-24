@@ -108,9 +108,15 @@ export default { fetch: () => new Response(null, { status: 404 }) };`;
 /** Hosted Ship from a deployment bundle, on the data in `dir`; `vars` replaces hosted Ship's own vars, as a self-hosted Ship's config does. */
 export async function hostedShip({ issuer, dir, vars = { ACCOUNT_ISSUER: ISSUER, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: JWKS, SHIP_EMAIL_FROM: "orders@dinkuskit.com", PB_ENVIRONMENT: "sandbox" }, bundle = fileURLToPath(new URL("service/dist/entry.js", root)) }) {
   const worker = { modules: true, compatibilityDate: "2026-09-29" };
-  const ship = { calls: [], mail: [], mailbox: "up", refused: 0 };
+  let activeVars = vars;
+  const ship = { calls: [], mail: [], pdfGets: 0, pdfStatus: 200, mailbox: "up", refused: 0, pdfBody: "%PDF-1.4 recovered label" };
   const outboundService = async request => {
     if (request.url === JWKS) return issuer.jwks();
+    if (request.url.startsWith("https://stg-labels-cls.gcs.pitneybowes.com/")) {
+      ship.pdfGets++;
+      if (ship.pdfStatus !== 200) return new Response(null, { status: ship.pdfStatus });
+      return new Response(ship.pdfBody, { status: 200, headers: { "content-type": "application/pdf" } });
+    }
     if (request.url !== "https://mailbox.example.test/") throw new Error(`hosted Ship reached ${request.url}`);
     if (ship.mailbox === "down") { ship.refused++; return new Response(null, { status: 503 }); }
     ship.mail.push(await request.json());
@@ -125,7 +131,7 @@ export async function hostedShip({ issuer, dir, vars = { ACCOUNT_ISSUER: ISSUER,
         SHIP_TRACKING: { className: "TrackingIndex", useSQLite: true, unsafeUniqueKey: "ship-tracking" },
       },
       serviceBindings: { EMAIL: { name: "mailbox", entrypoint: "Mailbox" } },
-      bindings: vars,
+      bindings: activeVars,
       outboundService,
     }, { ...worker, name: "mailbox", script: MAILBOX, outboundService }],
   }));
@@ -147,7 +153,7 @@ export async function hostedShip({ issuer, dir, vars = { ACCOUNT_ISSUER: ISSUER,
       return stores.get(stores.idFromName(siteId));
     },
     /** Another isolate on the same data, as after a deploy: nothing held in memory survives. `between` runs while it is stopped. */
-    async restart(between) { await mf.dispose(); between?.(); mf = start(); await mf.ready; },
+    async restart(between, nextVars) { await mf.dispose(); between?.(); if (nextVars) activeVars = nextVars; mf = start(); await mf.ready; },
     async stop() { await mf?.dispose(); mf = null; },
   });
   return ship;
@@ -203,6 +209,26 @@ export async function restoreStore(dir, issuer, saved) {
 export function emailsDue(dir) {
   const db = new DatabaseSync(storeFile(dir));
   try { db.exec("UPDATE shipped_emails SET next_at = 1 WHERE state = 'pending'"); } finally { db.close(); }
+}
+
+/** Queues a due label_pdf_work row on a stopped Ship's label with no cached PDF bytes yet. */
+export function queueDueLabelPdf(dir, labelId, pdfUrl) {
+  const db = new DatabaseSync(storeFile(dir));
+  try {
+    const expiresAt = Date.now() + 3_600_000;
+    db.prepare("UPDATE labels SET pdf = x'', pdf_url = ?, pdf_expires_at = ? WHERE label_id = ?").run(pdfUrl, expiresAt, labelId);
+    db.prepare("INSERT OR REPLACE INTO label_pdf_work (label_id, attempts, next_at, expires_at, created_at) VALUES (?, 0, 1, ?, ?)").run(labelId, expiresAt, Date.now());
+  } finally { db.close(); }
+}
+
+/** Reads the queued label_pdf_work count/attempts and cached PDF byte length on a stopped Ship. */
+export function readLabelPdfState(dir, labelId) {
+  const db = new DatabaseSync(storeFile(dir));
+  try {
+    const work = db.prepare("SELECT COUNT(*) AS rows, COALESCE(MAX(attempts), 0) AS attempts FROM label_pdf_work WHERE label_id = ?").get(labelId);
+    const label = db.prepare("SELECT length(pdf) AS pdfBytes FROM labels WHERE label_id = ?").get(labelId);
+    return { rows: Number(work.rows), attempts: Number(work.attempts), pdfBytes: Number(label?.pdfBytes ?? 0) };
+  } finally { db.close(); }
 }
 
 /**

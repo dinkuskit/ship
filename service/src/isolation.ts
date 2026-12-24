@@ -37,8 +37,13 @@ export function assertTuple(env: Env, value: Record<string, unknown>, claims = f
  * The stores a self-hosted Ship serves (docs/self-hosting.md). DinkusKit.com signs passes for every connected store,
  * so a public Ship without this list serves them all, as hosted Ship means to. Set but empty serves none.
  */
-function servesStore(env: Env, site: string): boolean {
-  return env.SHIP_STORE_IDS === undefined || env.SHIP_STORE_IDS.split(",").some(id => id.trim() === site);
+export function servesStore(env: Env, site: string): boolean {
+  if (env.SHIP_STORE_IDS === undefined) return true;
+  if (!site) return false;
+  return env.SHIP_STORE_IDS.split(",").some(id => {
+    const trimmed = id.trim();
+    return trimmed.length > 0 && trimmed === site;
+  });
 }
 export function assertSite(env: Env, site: string): void {
   const config = isolation(env);

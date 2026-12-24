@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { parse } from "jsonc-parser";
 import descriptor from "../../dist/index.mjs";
-import { buyLabel, connection, dinkusKit, emdashStore, handoffCall, hostedShip, newStoreKey, order, setUpShipping, trace } from "./harness.mjs";
+import { buyLabel, connection, dinkusKit, emdashStore, handoffCall, hostedShip, newStoreKey, order, queueDueLabelPdf, readLabelPdfState, readStoreFile, setUpShipping, sleep, trace, until } from "./harness.mjs";
 
 // A store with its own Ship, as docs/self-hosting.md sets it up: this package mounted under its Registry id with the
 // store's own Ship among its hosts, and the service bundle running on the vars of service/wrangler.self-host.jsonc.
@@ -26,15 +26,16 @@ async function selfHosted(t, serves = siteId => siteId) {
   const siteId = `site_own_${randomBytes(4).toString("hex")}`, dir = mkdtempSync(join(tmpdir(), "ship-self-host-")), issuer = await dinkusKit();
   const undo = [() => rmSync(dir, { recursive: true, force: true })];
   t.after(async () => { for (const step of undo.reverse()) await step(); });
+  const shipDir = join(dir, "ship");
   const vars = { ...config.vars, SHIP_STORE_IDS: serves(siteId), SHIP_SESSION_SECRET: randomBytes(32).toString("hex") };
-  const ship = await hostedShip({ issuer, dir: join(dir, "ship"), vars });
+  const ship = await hostedShip({ issuer, dir: shipDir, vars });
   undo.push(() => ship.stop());
   const store = await emdashStore({ issuer, ship, dir, mount, shipAt: OWN });
   undo.push(() => store.stop());
   const admin = await store.signIn("owner@example.test", 50), key = newStoreKey();
   issuer.keys.set(key, siteId);
   await store.connect(admin, connection(siteId, key));
-  return { issuer, ship, store, admin, key, siteId };
+  return { issuer, ship, store, admin, key, siteId, shipDir, vars };
 }
 
 test("a mounted store runs the whole label journey on its own Ship, and hosted Ship is never called", async t => {
@@ -84,4 +85,85 @@ test("until the service lists the store, the Shipments page names the store id t
   assert.match(page, new RegExp(`does not serve store ${siteId}\\.`));
   assert.match(page, /"action_id":"list"/);
   assert.equal((await store.sync({ orders: [order(1)] })).status, "unavailable");
+});
+
+test("a foreign store cannot write orders, acks, labels or settings on a self-hosted Ship", async t => {
+  const { issuer, ship, siteId, shipDir } = await selfHosted(t);
+  // Warm the admitted store DO so the SQLite file exists on disk to count rows if desired,
+  // and verify foreign-store writes leave zero persisted records.
+  const foreign = `site_other_${randomBytes(4).toString("hex")}`;
+  const orderPass = await issuer.sign(foreign, "ship:orders");
+  const adminPass = await issuer.sign(foreign, "ship:admin");
+  const checks = [
+    ["POST", "/v1/orders", orderPass, order(1)],
+    ["POST", "/v1/labels/ack", orderPass, { eventId: "lbl_foreign" }],
+    ["POST", "/v1/admin/orders/order%3A1/labels", adminPass, { version: 1, boxId: "box_1", weightOz: 8, service: "GA", intent: "buy", by: "other@example.test" }],
+    ["POST", "/v1/admin/settings/reply-to", adminPass, { replyTo: "other@example.test" }],
+  ];
+  for (const [method, path, pass, body] of checks) {
+    const answer = await handoffCall({ ship }, pass, method, path, body);
+    assert.deepEqual([answer.status, answer.body.error.code], [403, "STORE_NOT_SERVED"], `${method} ${path}`);
+    trace("self-host", `foreign ${method} ${path} -> ${answer.status} ${answer.body.error.code}`);
+  }
+  const admitted = await handoffCall({ ship }, await issuer.sign(siteId, "ship:orders"), "GET", "/v1/labels");
+  assert.equal(admitted.status, 200);
+  await ship.restart();
+  const saved = readStoreFile(shipDir);
+  assert.equal(saved.rows.orders.length, 0);
+  assert.equal(saved.rows.labels.length, 0);
+  assert.equal(saved.rows.purchases.length, 0);
+  assert.equal(saved.rows.label_pdf_work.length, 0);
+  assert.equal(ship.pdfGets, 0);
+  trace("self-host", "foreign writes persisted orders=0 labels=0 purchases=0 label_pdf_work=0 pdf_gets=0");
+});
+
+test("removing a store from SHIP_STORE_IDS stops print links, sync writes and queued label_pdf_work downloads across restart", async t => {
+  const { issuer, ship, store, admin, siteId, shipDir, vars } = await selfHosted(t);
+  await store.saveSettings(admin, { serviceOrigin: OWN });
+  await setUpShipping({ issuer, ship, siteId });
+  assert.equal((await store.sync({ orders: [order(1)] })).status, "ok");
+  const label = await buyLabel({ store, ship, siteId }, admin, "order:1", 1);
+  const page = JSON.stringify((await store.press(admin, { type: "block_action", action_id: "open", value: "order:1" })).body);
+  const [printUrl] = /https:\/\/[^"]+\/print\/[^"]+/.exec(page) ?? [];
+  assert.ok(printUrl, "expected print link");
+
+  // Schedule a real workerd alarm while the store is still admitted, with PDF host temporarily 503.
+  ship.pdfStatus = 503;
+  await ship.restart(() => queueDueLabelPdf(shipDir, label.labelId, "https://stg-labels-cls.gcs.pitneybowes.com/usps/sample/outbound/label/sample.pdf"));
+  assert.equal(await (await ship.store(siteId)).labelPdf(label.labelId), "not_ready");
+  const initialGets = ship.pdfGets;
+  assert.equal(initialGets, 1);
+
+  // Now remove the store from SHIP_STORE_IDS with the PDF host back online and work due.
+  ship.pdfStatus = 200;
+  await ship.restart(
+    () => queueDueLabelPdf(shipDir, label.labelId, "https://stg-labels-cls.gcs.pitneybowes.com/usps/sample/outbound/label/sample.pdf"),
+    { ...vars, SHIP_STORE_IDS: "site_other_only" },
+  );
+
+  const deniedPrint = await ship.fetch(printUrl);
+  assert.equal(deniedPrint.status, 403);
+  const deniedWrite = await handoffCall({ ship }, await issuer.sign(siteId, "ship:orders"), "POST", "/v1/orders", order(2));
+  assert.deepEqual([deniedWrite.status, deniedWrite.body.error.code], [403, "STORE_NOT_SERVED"]);
+  assert.equal((await store.sync({ orders: [order(2)] })).status, "unavailable");
+
+  // Wait past the 1s real workerd alarm window while unserved: zero extra PDF fetches, queued work preserved.
+  await sleep(1500);
+  assert.equal(ship.pdfGets, initialGets);
+  await ship.restart();
+  const whileRemoved = readLabelPdfState(shipDir, label.labelId);
+  assert.deepEqual(whileRemoved, { rows: 1, attempts: 0, pdfBytes: 0 });
+  trace("self-host", `removed store: GET /print/<redacted> -> ${deniedPrint.status}, POST /v1/orders -> ${deniedWrite.status} ${deniedWrite.body.error.code}, alarm_new_pdf_gets=0, label_pdf_work rows=${whileRemoved.rows} attempts=${whileRemoved.attempts} pdf_bytes=${whileRemoved.pdfBytes}`);
+
+  // Re-admitting the store re-enables printing, downloads the preserved PDF, and clears label_pdf_work.
+  await ship.restart(undefined, { ...vars, SHIP_STORE_IDS: siteId });
+  const allowedPrint = await ship.fetch(printUrl);
+  assert.equal(allowedPrint.status, 200);
+  assert.equal(allowedPrint.headers.get("content-type"), "application/pdf");
+  assert.equal(ship.pdfGets, initialGets + 1);
+  await ship.restart();
+  const afterReadmit = readLabelPdfState(shipDir, label.labelId);
+  assert.equal(afterReadmit.rows, 0);
+  assert.ok(afterReadmit.pdfBytes > 0);
+  trace("self-host", `re-admitted store: GET /print/<redacted> -> ${allowedPrint.status} application/pdf, new_pdf_gets=${ship.pdfGets - initialGets}, label_pdf_work rows=${afterReadmit.rows} pdf_bytes=${afterReadmit.pdfBytes}`);
 });

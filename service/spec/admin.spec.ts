@@ -3902,3 +3902,103 @@ test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed track
     expect(trackLabelOverlapScans).toBe(0);
   });
 });
+
+test("non-admitted store writes are refused before touching storage or provider I/O", async () => {
+  const foreign = `site-foreign-${crypto.randomUUID()}`;
+  const foreignStore = env.SHIP_STORES.get(env.SHIP_STORES.idFromName(foreign));
+  const counts = () => runInDurableObject(foreignStore, async (_, state) =>
+    Object.fromEntries(["orders", "labels", "purchases", "boxes", "label_pdf_work", "store_meta"].map(table =>
+      [table, state.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`).one().n])));
+  const before = await counts();
+  const prevStores = (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = site;
+  try {
+    const writes: Array<[string, string, string, unknown]> = [
+      ["POST", "/v1/orders", "ship:orders", {
+        schema: "dinkuskit.commerce.ship-order/v1", orderId: "order:blocked", number: 1099, version: 1,
+        status: "processing", test: false, completed: null,
+        shipTo: { name: "Blocked", line1: "1 No St", city: "Example", region: "CA", postalCode: "90000", country: "US" },
+        lines: [{ catalogItemId: "item", name: "Item", quantity: 1, weightOz: 8 }],
+      }],
+      ["POST", "/v1/labels/ack", "ship:orders", { eventId: "lbl_blocked" }],
+      ["POST", "/v1/admin/orders/order%3Ablocked/labels", "ship:admin", { version: 1, boxId: "box_1", weightOz: 8, service: "GA", intent: "buy", by: "staff@example.test" }],
+      ["POST", "/v1/admin/labels/lbl_blocked/cancel", "ship:admin", undefined],
+      ["POST", "/v1/admin/settings/reply-to", "ship:admin", { replyTo: "blocked@example.test" }],
+    ];
+    for (const [method, path, scope, body] of writes) {
+      const response = await call(method, path, { scope, site: foreign, body });
+      expect([method, path, response.status, response.json.error?.code]).toEqual([method, path, 403, "STORE_NOT_SERVED"]);
+    }
+    expect(await counts()).toEqual(before);
+    expect(pbCalls).toHaveLength(0);
+    expect(pdfGets).toBe(0);
+  } finally {
+    if (prevStores === undefined) delete (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+    else (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = prevStores;
+  }
+});
+
+test("removing a store from SHIP_STORE_IDS stops deferred label_pdf_work downloads without deleting queued work", async () => {
+  const prevStores = (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  const setAllowed = async (value: string) => {
+    (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = value;
+    await runInDurableObject(shipStore(), async instance => {
+      (instance as unknown as { env: Env }).env = { ...configured(), SHIP_STORE_IDS: value } as Env;
+    });
+  };
+  try {
+    await setAllowed(site);
+    pdfFails = true;
+    const labelId = await buySandboxLabel();
+    expect(pdfGets).toBe(1);
+    expect(await pdfWorkRows()).toBe(1);
+
+    // Mint a valid print link while the store is still admitted.
+    const linkResp = await call("POST", `/v1/admin/labels/${labelId}/print-link`);
+    expect(linkResp.status).toBe(200);
+    const printUrl = linkResp.json.url as string;
+
+    // Remove the store from SHIP_STORE_IDS and make its queued PDF retry due.
+    pdfFails = false;
+    await makePdfRetryDue();
+    await setAllowed("site-other-only");
+
+    // Existing print link and direct labelPdf RPC are refused.
+    const printDenied = await worker.fetch(new Request(printUrl), configured());
+    expect(printDenied.status).toBe(403);
+    await runInDurableObject(shipStore(), async instance => { await expect(instance.labelPdf(labelId)).rejects.toThrow("does not serve store"); });
+
+    // Cold alarm (with ctx.id.name absent) still refuses via persisted store_meta.site_id.
+    await runInDurableObject(shipStore(), async (instance, state) => {
+      const savedSite = state.storage.sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'site_id'").one().value;
+      expect(savedSite).toBe(site);
+      const fakeCtx = Object.create(state);
+      Object.defineProperty(fakeCtx, "id", { value: { name: undefined } });
+      const origCtx = (instance as unknown as { ctx: DurableObjectState }).ctx;
+      (instance as unknown as { ctx: DurableObjectState }).ctx = fakeCtx;
+      try {
+        await instance.alarm();
+      } finally {
+        (instance as unknown as { ctx: DurableObjectState }).ctx = origCtx;
+      }
+    });
+    expect(pdfGets).toBe(1);
+    const queuedWhileRemoved = await runInDurableObject(shipStore(), async (_, state) => ({
+      rows: state.storage.sql.exec<{ attempts: number }>("SELECT attempts FROM label_pdf_work WHERE label_id = ?", labelId).toArray(),
+      pdfLen: state.storage.sql.exec<{ len: number }>("SELECT length(pdf) AS len FROM labels WHERE label_id = ?", labelId).one().len,
+    }));
+    expect(queuedWhileRemoved).toEqual({ rows: [{ attempts: 0 }], pdfLen: 0 });
+
+    // Re-admitting the store resumes the preserved queued download and re-enables printing.
+    await setAllowed(site);
+    await runDurableObjectAlarm(shipStore());
+    expect(pdfGets).toBe(2);
+    expect(await pdfWorkRows()).toBe(0);
+    const printOk = await worker.fetch(new Request(printUrl), configured());
+    expect(printOk.status).toBe(200);
+    expect(printOk.headers.get("content-type")).toBe("application/pdf");
+  } finally {
+    if (prevStores === undefined) delete (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+    else (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = prevStores;
+  }
+});
