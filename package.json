@@ -27,12 +27,12 @@
   "devDependencies": {
     "@changesets/changelog-github": "^1.0.1",
     "@changesets/cli": "^3.0.3",
-    "@emdash-cms/auth": "1.7.1",
-    "@emdash-cms/blocks": "1.7.1",
+    "@emdash-cms/auth": "1.8.0",
+    "@emdash-cms/blocks": "1.8.0",
     "@emdash-cms/plugin-cli": "0.13.9",
     "@emdash-cms/plugin-types": "0.6.1",
-    "@emdash-cms/sandbox-workerd": "0.9.10",
-    "emdash": "1.7.1",
+    "@emdash-cms/sandbox-workerd": "0.9.11",
+    "emdash": "1.8.0",
     "jose": "6.2.12",
     "jsonc-parser": "3.3.1",
     "react": "19.3.0",
@@ -54,6 +54,6 @@
     "./sandbox": "./dist/plugin.mjs"
   },
   "peerDependencies": {
-    "emdash": "1.7.1"
+    "emdash": "1.8.0"
   }
 }
