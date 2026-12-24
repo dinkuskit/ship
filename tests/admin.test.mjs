@@ -1819,6 +1819,35 @@ test("a missing-purchase confirmation keeps only quoted USPS services and still 
   assert.match(bought.toast.message, /Label bought/);
 });
 
+test("LAST_LABEL_UNVERIFIED keeps replacement recovery with explicit transaction-check wording", async () => {
+  const retryTransactionId = "shpabcdefghijklmnopqrstuv";
+  let answers = 0;
+  const sent = [];
+  const h = host({ ship: {
+    "GET /v1/admin/orders/order%3Aabc": { order: order({ test: false }), settings },
+    "POST /v1/admin/orders/order%3Aabc/prices": () => Response.json({ prices: { GA: 420, PM: 950, EM: null } }),
+    "POST /v1/admin/orders/order%3Aabc/labels": body => { sent.push(body); return answers++ === 0
+      ? Response.json({ error: { code: "LAST_LABEL_UNVERIFIED", message: "The 24-hour lookup window has closed. Check your Pitney Bowes transactions.", retryTransactionId } }, { status: 409 })
+      : Response.json({ label: label({ test: false, service: body.service, priceCents: 950, tracking: "9400100000000000000004" }) }, { status: 201 }); },
+    "POST /v1/admin/labels/label_1/print-link": { url: "https://ship.dinkuskit.com/print/tok.sig", expiresAt: "2026-10-19T22:05:00.000Z" },
+  } });
+  const priced = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values: { boxId: "box_small", weightOz: 31 } });
+  const pricedForm = priced.blocks.find(block => block.type === "form");
+  const refused = await h.page({ type: "form_submit", action_id: pricedForm.submit.action_id, values: { boxId: "box_small", weightOz: 31, service: "PM" } });
+  const form = refused.blocks.find(block => block.type === "form");
+  assert.equal(form.submit.label, "Buy label");
+  assert.equal(form.submit.action_id, `buy:1:order%3Aabc:${retryTransactionId}:GA,PM:box_small:31`);
+  const toggle = form.fields.find(field => field.action_id === "buyAgain");
+  assert.ok(toggle);
+  assert.match(toggle.description, /I checked my Pitney Bowes transactions/);
+  assert.match(text(refused), /24-hour lookup window has closed/);
+  assert.doesNotMatch(text(refused), /has no record of the last label/);
+  const bought = await h.page({ type: "form_submit", action_id: form.submit.action_id, values: { boxId: "box_small", weightOz: 31, service: "PM", buyAgain: true } });
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1], { version: 1, boxId: "box_small", weightOz: 31, service: "PM", buyAgain: retryTransactionId, by: "staff@example.test" });
+  assert.match(bought.toast.message, /Label bought/);
+});
+
 test("changing box or weight after quoting, skipping a quote, or sending prototype keys never reaches /labels", async () => {
   const tall = { ...box, boxId: "box_tall", name: "Tall", heightIn: 8 };
   const h = host({ ship: {
