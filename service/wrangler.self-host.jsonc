@@ -1,0 +1,36 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  // Your own Ship service, on your own Cloudflare account: docs/self-hosting.md has the steps.
+  // Hosted Ship (ship.dinkuskit.com) does not use this file. Change the two lines marked CHANGE.
+  "name": "dinkus-ship-self-hosted",
+  "main": "src/entry.ts",
+  "compatibility_date": "2026-09-29",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": false,
+  "preview_urls": false,
+  // CHANGE: a hostname on a domain in your Cloudflare account.
+  "routes": [{ "pattern": "ship.example.com", "custom_domain": true }],
+  "observability": { "enabled": true, "head_sampling_rate": 0.1 },
+  "durable_objects": { "bindings": [
+    { "name": "SHIP_STORES", "class_name": "StoreShipping" },
+    { "name": "SHIP_TRACKING", "class_name": "TrackingIndex" }
+  ] },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["StoreShipping"] },
+    { "tag": "v2", "new_sqlite_classes": ["TrackingIndex"] }
+  ],
+  "vars": {
+    // CHANGE: your store's DinkusKit Store ID, or several separated by commas. Empty serves no store.
+    "SHIP_STORE_IDS": "",
+    // DinkusKit.com stays the store's sign-in: it signs the passes this service checks.
+    "ACCOUNT_ISSUER": "https://dinkuskit.com/account",
+    "ACCOUNT_AUDIENCE": "dinkus-ship",
+    "ACCOUNT_JWKS_URL": "https://dinkuskit.com/account/.well-known/jwks.json",
+    // The only Pitney Bowes environment Ship supports today.
+    "PB_ENVIRONMENT": "sandbox"
+  },
+  "triggers": { "crons": ["0 14 * * *"] }
+  // No EMAIL binding (the Store emails plugin writes to shoppers) and no ACCOUNT_SIGNIN_URL or
+  // ACCOUNT_TOKEN_URL (DinkusKit.com returns owners only to ship.dinkuskit.com).
+  // Secrets, set with `wrangler secret put`, never written here: see docs/self-hosting.md.
+}

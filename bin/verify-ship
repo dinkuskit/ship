@@ -18,7 +18,7 @@ case "$mode" in
   full)
     "$script_dir/verify-ship" quick
     # The hosted service under service/ (install it first: cd service && npm ci --ignore-scripts).
-    (cd service && npm run typecheck && npm test && npm run build && npm run build:sandbox && npm run verify:entry)
+    (cd service && npm run typecheck && npm test && npm run build && npm run build:sandbox && npm run build:self-host && npm run verify:entry)
     # The order handoff through EmDash's own dispatch to hosted Ship's bundle.
     npm run test:handoff
     # A dry release preparation, as the release workflow runs it (a beta version routes to dinkus-ship-beta).

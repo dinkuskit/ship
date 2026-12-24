@@ -28,13 +28,13 @@ beforeEach(async () => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-async function call(method: string, path: string, body?: unknown, token?: string | null) {
+async function call(method: string, path: string, body?: unknown, token?: string | null, vars: Partial<Env> = {}) {
   const bearer = token === undefined ? await sign() : token;
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (bearer) headers.authorization = `Bearer ${bearer}`;
   const response = await worker.fetch(new Request(`https://ship.example.invalid${path}`, {
     method, headers, ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
-  }), configured());
+  }), { ...configured(), ...vars });
   return { status: response.status, json: await response.json() as any };
 }
 
@@ -185,6 +185,18 @@ test("only a current ship:orders pass from DinkusKit.com for some store gets in"
   expect((await call("GET", "/v1/labels", undefined, await sign({ scope: "coupons:checkout" }))).status).toBe(403);
   expect((await call("GET", "/v1/labels", undefined, await sign({ site: 42 }))).status).toBe(403);
   expect((await call("GET", "/v1/labels", undefined, await sign({ site: "bad/site" }))).status).toBe(403);
+});
+
+test("a Ship that lists its stores serves only those; without a list it serves every connected store", async () => {
+  const other = `site-${crypto.randomUUID()}`;
+  for (const list of [site, `${other}, ${site}`]) {
+    expect((await call("POST", "/v1/orders", order(), undefined, { SHIP_STORE_IDS: list })).status).toBe(200);
+  }
+  for (const list of ["", " ", other, `${site}x`, `${site};${other}`]) {
+    const refused = await call("GET", "/v1/labels", undefined, undefined, { SHIP_STORE_IDS: list });
+    expect([refused.status, refused.json.error.code]).toEqual([403, "STORE_NOT_SERVED"]);
+  }
+  expect((await call("GET", "/v1/labels")).status).toBe(200);
 });
 
 test("requests Commerce never makes are refused before any store is touched", async () => {

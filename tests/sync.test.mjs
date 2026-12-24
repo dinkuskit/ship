@@ -55,14 +55,14 @@ function shipService() {
   };
 }
 
-function host({ connection = { siteId: SITE, storeKey: KEY }, service = shipService(), kv = new Map(), trade = () => Response.json({ access_token: pass() }), ship = null } = {}) {
+function host({ connection = { siteId: SITE, storeKey: KEY }, service = shipService(), kv = new Map(), trade = () => Response.json({ access_token: pass() }), ship = null, settings = {}, origin = "https://ship.dinkuskit.com" } = {}) {
   const counted = { calls: 0 }, sent = [], trades = [], logs = [];
   const count = fn => async (...args) => { counted.calls++; return fn(...args); };
   let revision = 1;
   const revisions = new Map();
   const ctx = {
     plugin: { id: "dinkus-ship", version: "0.4.0" }, site: { url: "https://shop.example.test", name: "Shop", locale: "en" },
-    settings: { getVersioned: count(name => name === "connection" && connection ? { value: JSON.stringify(connection), revision: "1" } : null) },
+    settings: { get: count(name => settings[name] ?? null), getVersioned: count(name => name === "connection" && connection ? { value: JSON.stringify(connection), revision: "1" } : null) },
     kv: {
       get: count(name => kv.get(name) ?? null),
       set: count((name, value) => { kv.set(name, value); revisions.set(name, String(++revision)); }),
@@ -78,7 +78,7 @@ function host({ connection = { siteId: SITE, storeKey: KEY }, service = shipServ
         trades.push({ authorization: init.headers.authorization, body });
         return trade();
       }
-      assert.ok(url.startsWith("https://ship.dinkuskit.com/"), url);
+      assert.ok(url.startsWith(`${origin}/`), url);
       const call = { method: init.method, path: new URL(url).pathname, query: new URL(url).searchParams, body, headers: init.headers };
       sent.push(call);
       return await ship?.(call) ?? service.answer(call.method, call.path, body, call.query);
@@ -335,15 +335,36 @@ test("a full call stays inside the sandbox's 30 calls, whatever happens to its p
   const kept = async () => { const kv = new Map(); await host({ kv }).call({ poll: true }); return kv; };
   const refuseCalls = (...numbers) => { let n = 0; return () => numbers.includes(++n) ? refusal(401, "UNAUTHENTICATED") : null; };
   const whole = answer => assert.deepEqual([answer.status, answer.taken.length, answer.done.length], ["ok", 8, 8]);
-  whole(await full(new Map(), {}, 22));
-  whole(await full(await kept(), { ship: refuseCalls(1) }, 25));
+  whole(await full(new Map(), {}, 23));
+  whole(await full(await kept(), { ship: refuseCalls(1) }, 26));
   // The replacement pass is refused too, on the very last call: Ship is asked nothing more.
-  const twice = await full(await kept(), { ship: refuseCalls(1, 18) }, 27);
+  const twice = await full(await kept(), { ship: refuseCalls(1, 18) }, 28);
   assert.deepEqual([twice.status, twice.taken.length, twice.done.length], ["unavailable", 7, 8]);
   // A pass that does not say when it was issued, or says long ago, is still traded for only once.
   for (const iat of [undefined, Math.floor(Date.now() / 1000) - 120]) {
-    whole(await full(new Map(), { trade: () => Response.json({ access_token: pass({ iat }) }) }, 22));
+    whole(await full(new Map(), { trade: () => Response.json({ access_token: pass({ iat }) }) }, 23));
   }
+});
+
+test("a store that names its own Ship hands orders there; the store key still goes only to DinkusKit.com", async () => {
+  const origin = "https://ship.shop.example.test";
+  for (const serviceOrigin of [origin, `${origin}/`]) {
+    const h = host({ origin, settings: { serviceOrigin } });
+    assert.deepEqual((await h.call({ orders: [order(1)] })).taken, [{ orderId: "order:1", version: 1 }]);
+    assert.deepEqual(h.trades.map(trade => trade.authorization), [`Bearer ${KEY}`]);
+    assert.ok(h.sent.every(call => !JSON.stringify(call).includes(KEY)));
+  }
+});
+
+test("a Ship address that is not a plain https address stops the handoff: nothing goes to hosted Ship instead", async () => {
+  for (const serviceOrigin of ["http://ship.example.test", "https://ship.example.test/v1", "https://ship.example.test?x=1", "https://user:word@ship.example.test", "ship.example.test", " ", 7, {}]) {
+    const h = host({ settings: { serviceOrigin } });
+    assert.deepEqual(await h.call({ orders: [order(1)] }), { status: "unavailable", taken: [], labels: [], done: [] }, String(serviceOrigin));
+    assert.deepEqual([h.sent.length, h.trades.length], [0, 0]);
+    assert.deepEqual(h.logs.map(log => log.data.notes), [["SERVICE_ADDRESS 0"]]);
+  }
+  const h = host({ settings: { serviceOrigin: "" } });
+  assert.equal((await h.call({ orders: [order(1)] })).status, "ok", "a cleared address is hosted Ship");
 });
 
 test("a backlog of labels comes eight at a time, oldest first", async () => {

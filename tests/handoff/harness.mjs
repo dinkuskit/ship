@@ -105,8 +105,8 @@ export class Mailbox extends WorkerEntrypoint {
 }
 export default { fetch: () => new Response(null, { status: 404 }) };`;
 
-/** Hosted Ship from a deployment bundle, on the data in `dir`. */
-export async function hostedShip({ issuer, dir, bundle = fileURLToPath(new URL("service/dist/entry.js", root)) }) {
+/** Hosted Ship from a deployment bundle, on the data in `dir`; `vars` replaces hosted Ship's own vars, as a self-hosted Ship's config does. */
+export async function hostedShip({ issuer, dir, vars = { ACCOUNT_ISSUER: ISSUER, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: JWKS, SHIP_EMAIL_FROM: "orders@dinkuskit.com", PB_ENVIRONMENT: "sandbox" }, bundle = fileURLToPath(new URL("service/dist/entry.js", root)) }) {
   const worker = { modules: true, compatibilityDate: "2026-09-29" };
   const ship = { calls: [], mail: [], mailbox: "up", refused: 0 };
   const outboundService = async request => {
@@ -125,7 +125,7 @@ export async function hostedShip({ issuer, dir, bundle = fileURLToPath(new URL("
         SHIP_TRACKING: { className: "TrackingIndex", useSQLite: true, unsafeUniqueKey: "ship-tracking" },
       },
       serviceBindings: { EMAIL: { name: "mailbox", entrypoint: "Mailbox" } },
-      bindings: { ACCOUNT_ISSUER: ISSUER, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: JWKS, SHIP_EMAIL_FROM: "orders@dinkuskit.com", PB_ENVIRONMENT: "sandbox" },
+      bindings: vars,
       outboundService,
     }, { ...worker, name: "mailbox", script: MAILBOX, outboundService }],
   }));
@@ -205,14 +205,18 @@ export function emailsDue(dir) {
   try { db.exec("UPDATE shipped_emails SET next_at = 1 WHERE state = 'pending'"); } finally { db.close(); }
 }
 
-/** One EmDash store with the built plugin in the sandbox, and people who sign in to it. */
-export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", root) }) {
+/**
+ * One EmDash store with the built plugin in the sandbox, and people who sign in to it. `mount` is what a store that
+ * mounts the package itself changes in its descriptor (id, allowedHosts, settingsSchema); `shipAt` is where its Ship answers.
+ */
+export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", root), mount = {}, shipAt = SHIP }) {
   const manifest = JSON.parse(readFileSync(new URL("manifest.json", build), "utf8")), url = `file:${join(dir, "store.db")}`;
-  const realFetch = globalThis.fetch;
+  const plugin = mount.id ?? manifest.id, realFetch = globalThis.fetch, outside = [];
   globalThis.fetch = async (input, init) => {
     const address = new URL(input instanceof Request ? input.url : String(input));
     if (address.hostname === "127.0.0.1") return realFetch(input, init);
-    if (address.origin === SHIP) return ship.fetch(address.href, init);
+    outside.push(address.origin);
+    if (address.origin === shipAt) return ship.fetch(address.href, init);
     if (address.href === "https://dinkuskit.com/api/store-passes") return issuer.passes(init);
     // EmDash checks that the plugin's hosts are public before each call; the rest of DinkusKit.com has nothing to say here.
     if (address.hostname === "cloudflare-dns.com") return Response.json({ Status: 0, Answer: address.searchParams.get("type") === "A" ? [{ type: 1, data: "104.16.0.1" }] : [] });
@@ -224,8 +228,8 @@ export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", 
     siteInfo: { name: "Demo Shop", url: ORIGIN }, plugins: [], createDialect: () => createDialect({ url }), createStorage: null, createScheduler: null,
     sandboxEnabled: true, createSandboxRunner: options => new WorkerdSandboxRunner(options),
     sandboxedPluginEntries: [{
-      id: manifest.id, version: manifest.version, code: readFileSync(new URL("plugin.mjs", build), "utf8"), capabilities: manifest.capabilities, allowedHosts: manifest.allowedHosts,
-      storage: manifest.storage, hooks: manifest.hooks, routes: manifest.routes, adminPages: manifest.admin.pages, settingsSchema: manifest.admin.settingsSchema,
+      id: plugin, version: manifest.version, code: readFileSync(new URL("plugin.mjs", build), "utf8"), capabilities: manifest.capabilities, allowedHosts: mount.allowedHosts ?? manifest.allowedHosts,
+      storage: manifest.storage, hooks: manifest.hooks, routes: manifest.routes, adminPages: manifest.admin.pages, settingsSchema: mount.settingsSchema ?? manifest.admin.settingsSchema,
     }],
   }).catch(error => { globalThis.fetch = realFetch; throw error; });
   const users = createKyselyAdapter(runtime.db), sessions = new Map();
@@ -243,6 +247,8 @@ export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", 
   const base = `http://127.0.0.1:${server.address().port}/_emdash/api`;
   const store = {
     runtime,
+    /** The origin of every address the store called, allowed or not. */
+    outside,
     /** An HTTP request to the store: `who` is a signIn() or apiToken() answer, or nothing for an anonymous one. */
     async http(method, path, body, who = {}, headers = { "X-EmDash-Request": "1" }) {
       const answer = await realFetch(`${base}${path}`, { method, headers: { "Content-Type": "application/json", ...headers, ...who }, body: JSON.stringify(body) });
@@ -260,20 +266,22 @@ export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", 
       if (made.status !== 201) throw new Error(`no API token: ${JSON.stringify(made)}`);
       return { Authorization: `Bearer ${made.body.data.token}` };
     },
+    /** A save on EmDash's own settings form for the plugin. */
+    saveSettings: (admin, values) => store.http("PUT", `/admin/plugins/${plugin}/settings`, { values }, admin),
     /** Saves the plugin's encrypted connection setting, as a finished Connect leaves it; null clears it. */
     async connect(admin, connection) {
-      const saved = await store.http("PUT", `/admin/plugins/${PLUGIN}/settings`, { values: { connection } }, admin);
+      const saved = await store.saveSettings(admin, { connection });
       if (saved.status !== 200) throw new Error(`connection not saved: ${JSON.stringify(saved)}`);
     },
     /** The store's host Worker: EmDash's in-process dispatch, with nobody signed in. */
     async sync(input) {
-      const answer = await runtime.handlePluginApiRoute(PLUGIN, "POST", "/sync",
-        new Request(`${ORIGIN}/_emdash/api/plugins/${PLUGIN}/sync`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) }));
+      const answer = await runtime.handlePluginApiRoute(plugin, "POST", "/sync",
+        new Request(`${ORIGIN}/_emdash/api/plugins/${plugin}/sync`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) }));
       if (!answer.success) throw new Error(JSON.stringify(answer.error));
       return answer.data;
     },
     /** A press on the plugin's Shipments page. */
-    press: (who, input) => store.http("POST", `/plugins/${PLUGIN}/admin`, { page: "/shipping", ...input }, who),
+    press: (who, input) => store.http("POST", `/plugins/${plugin}/admin`, { page: "/shipping", ...input }, who),
     async stop() {
       server.closeAllConnections();
       await new Promise(resolve => { server.close(resolve); });

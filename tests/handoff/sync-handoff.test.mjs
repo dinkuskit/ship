@@ -253,3 +253,12 @@ test("labels settle by exact version, late and repeated handoffs change nothing,
   assert.deepEqual(ship.mail.map(mail => [mail.to, /1002/.test(mail.subject + mail.text)]), [[SHOPPER, true]]);
   trace("4 email", "Commerce gave sync the shopper's email: Ship kept null, state no_recipient, emails sent=0; control order from an older Commerce: 1 email");
 });
+
+test("a Registry install has no Ship address to set: EmDash refuses it, and orders go to hosted Ship as before", async t => {
+  const { ship, store, admin } = await connectedStore(t);
+  const refused = await store.saveSettings(admin, { serviceOrigin: "https://ship.shop.example.test" });
+  assert.equal(refused.status, 400, JSON.stringify(refused.body));
+  assert.match(JSON.stringify(refused.body), /Unknown setting/);
+  assert.equal((await store.sync({ orders: [order(1)] })).status, "ok");
+  assert.deepEqual(calls(ship), ["GET /v1/labels?limit=8 200", "POST /v1/orders 200"]);
+});

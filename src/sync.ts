@@ -1,6 +1,6 @@
 import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import { savedConnection } from "./connect.js";
-import { hostedShip, ORDERS_SCOPE, ShipError, type HostedCall } from "./ship.js";
+import { hostedShip, ORDERS_SCOPE, ShipError, shipOrigin, type HostedCall } from "./ship.js";
 
 /**
  * The private `sync` route (docs/contracts/ship-sync-v1.md): the store's own code carries paid orders
@@ -8,7 +8,7 @@ import { hostedShip, ORDERS_SCOPE, ShipError, type HostedCall } from "./ship.js"
  * nor checkout ever calls ship.dinkuskit.com. Nothing is kept here: hosted Ship decides by order version
  * and label event id, so a repeated, late or out-of-order call changes nothing twice.
  */
-/** Orders, acknowledgments and labels per call: at most 27 of the sandbox's 30 calls. */
+/** Orders, acknowledgments and labels per call: at most 28 of the sandbox's 30 calls. */
 export const SYNC_LIMIT = 8;
 /** Hosted Ship gets this long per call, inside the sandbox's 30 seconds, so a stalled Ship still gets the store a plain answer. */
 export const SYNC_DEADLINE_MS = 20_000;
@@ -116,7 +116,8 @@ export async function syncOrders(route: SandboxedRouteContext, ctx: PluginContex
   try {
     const connection = await Promise.race([savedConnection(ctx), late]);
     if (!connection) return { ...answer, status: "not_connected" };
-    const hosted = hostedShip(ctx, connection.siteId, connection.key, ORDERS_SCOPE);
+    const origin = await Promise.race([shipOrigin(ctx), late]);
+    const hosted = hostedShip(ctx, origin, connection.siteId, connection.key, ORDERS_SCOPE);
     const call: HostedCall = (method, path, body) => Promise.race([hosted(method, path, body), late]);
 
     // Settled labels first, so they are not listed again; then the labels, so an order Ship fails on never holds one back.
