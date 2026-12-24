@@ -1393,6 +1393,15 @@ export class StoreShipping extends DurableObject<Env> {
       `SELECT ${LABEL_FIELDS} FROM labels WHERE order_id = ? ORDER BY created_at`, orderId).toArray().map(labelFromRow);
   }
 
+  /** `labelsFor` many orders in one query, through the same labels_by_order index and in the same order. */
+  private labelsByOrder(orderIds: string[]): Map<string, Label[]> {
+    const byOrder = new Map<string, Label[]>(orderIds.map(orderId => [orderId, []]));
+    const rows = this.sql.exec<Record<string, string | number | null>>(
+      `SELECT ${LABEL_FIELDS} FROM labels WHERE order_id IN (SELECT value FROM json_each(?)) ORDER BY order_id, created_at, rowid`, JSON.stringify(orderIds));
+    for (const row of rows) byOrder.get(row.order_id as string)!.push(labelFromRow(row));
+    return byOrder;
+  }
+
   /**
    * Computes two observation maps per label for completed-order attribution in O(E log L + L):
    * - `deliveredAt`: earliest *proven* Commerce observation (`polled_at` / `acked_at`, never backdated
@@ -1701,12 +1710,13 @@ export class StoreShipping extends DurableObject<Env> {
   /** Orders waiting to ship first, then the most recently changed; at most 200. */
   async listOrders(): Promise<OrderSummary[]> {
     this.checkIsolation();
-    const rows = this.sql.exec<{ record: string }>(
-      `SELECT record FROM orders ORDER BY CASE WHEN json_extract(record, '$.status') = 'processing' THEN 0 ELSE 1 END, updated_at DESC LIMIT 200`).toArray();
+    const rows = this.sql.exec<{ order_id: string; record: string }>(
+      `SELECT order_id, record FROM orders ORDER BY CASE WHEN json_extract(record, '$.status') = 'processing' THEN 0 ELSE 1 END, updated_at DESC LIMIT 200`).toArray();
+    const labelsByOrder = this.labelsByOrder(rows.map(row => row.order_id));
     return rows.map(row => {
       const order = JSON.parse(row.record) as ShipOrder;
       this.admitStoredOrder(order);
-      const labels = this.labelsFor(order.orderId);
+      const labels = labelsByOrder.get(row.order_id)!;
       const delivery = this.needsDeliveryAttribution(order, labels) ? this.deliveredLabelsFor(order.orderId, labels) : null;
       return {
         order,
