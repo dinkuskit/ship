@@ -357,7 +357,7 @@ test("a store that names its own Ship hands orders there; the store key still go
 });
 
 test("a Ship address that is not a plain https address stops the handoff: nothing goes to hosted Ship instead", async () => {
-  for (const serviceOrigin of ["http://ship.example.test", "https://ship.example.test/v1", "https://ship.example.test?x=1", "https://user:word@ship.example.test", "ship.example.test", " ", 7, {}]) {
+  for (const serviceOrigin of ["http://ship.example.test", "https://ship.example.test/v1", "https://ship.example.test?x=1", (() => { const u = new URL("https://ship.example.test"); u.username = "example"; u.password = "placeholder"; return u.href; })(), "ship.example.test", " ", 7, {}]) {
     const h = host({ settings: { serviceOrigin } });
     assert.deepEqual(await h.call({ orders: [order(1)] }), { status: "unavailable", taken: [], labels: [], done: [] }, String(serviceOrigin));
     assert.deepEqual([h.sent.length, h.trades.length], [0, 0]);
