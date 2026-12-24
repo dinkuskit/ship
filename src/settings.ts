@@ -3,7 +3,7 @@ import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import type { Interaction } from "./admin.js";
 import { connectionState, type ConnectView } from "./connect.js";
 import { banner, context, day, header, link, pageLink, section, SHIPMENTS_PATH, weight, type Toast } from "./pages.js";
-import { adminPageFrom, adminUserFrom, ship, ShipError, shipOrigin, type Ship, type SettingsForm, type ShipPages, type ShipSettingsPage } from "./ship.js";
+import { adminPageFrom, adminUserFrom, errorText, ship, ShipError, shipOrigin, type Ship, type SettingsForm, type ShipPages, type ShipSettingsPage } from "./ship.js";
 
 /**
  * The Shipping settings page (ship-settings-in-admin-129, Store folder, Administrators only): Ship's
@@ -124,7 +124,7 @@ export async function settingsAdmin(input: Interaction, isAdmin: boolean, route:
   try {
     connection = await connectionState(ctx, false);
   } catch (error) {
-    ctx.log.error("Connect state failed", { message: error instanceof Error ? error.message : String(error) });
+    ctx.log.error("Connect state failed", { message: errorText(error) });
     return settingsNotice("Ship could not be used", "Try again in a moment.", null, "error");
   }
   if (connection.state !== "connected") return settingsNotice("Connect Ship first", "Connect this plugin to DinkusKit.com on the Shipments page; its settings show here once it is connected.", null, "alert");
@@ -132,7 +132,7 @@ export async function settingsAdmin(input: Interaction, isAdmin: boolean, route:
   try {
     hosted = ship(ctx, await shipOrigin(ctx), connection.siteId, connection.key, adminPageFrom(route.request?.url), adminUserFrom(route.user?.email));
   } catch (error) {
-    if (!(error instanceof ShipError)) ctx.log.error("Ship address not read", { message: error instanceof Error ? error.message : String(error) });
+    if (!(error instanceof ShipError)) ctx.log.error("Ship address not read", { message: errorText(error) });
     return settingsNotice("Ship could not be used", error instanceof ShipError ? error.message : "Try again in a moment.", null, "error");
   }
   const shown = async (pending: Promise<ShipSettingsPage>, toast?: Toast) => settingsPage(hosted.pages, await pending, {}, toast);
@@ -164,7 +164,7 @@ export async function settingsAdmin(input: Interaction, isAdmin: boolean, route:
       if (error.status === 404) return settingsNotice("Shipping settings are on Ship's page for now", "Ship has not been updated to show its settings here yet. Change them on Ship's own Settings page.", hosted.pages);
       return settingsNotice(error.code === "NETWORK" ? "Ship could not be reached" : "Ship could not be used", error.message, hosted.pages, "error");
     }
-    ctx.log.error("Shipping settings failed", { message: error instanceof Error ? error.message : String(error) });
+    ctx.log.error("Shipping settings failed", { message: errorText(error) });
     return settingsNotice("Something went wrong", "The Shipping settings page could not finish that. Try again, or open Ship's own Settings.", hosted.pages, "error");
   }
 }
