@@ -1,5 +1,5 @@
 import { NOT_ONE_LINE } from "./order.js";
-import { deliveryFromScan, scanTime, type Delivery } from "./delivery.js";
+import { deliveryFromScan, oneLineNote, scanTime, type Delivery } from "./delivery.js";
 
 /**
  * Pitney Bowes Shipping API calls for USPS labels (PB Expedited, carrier "USPS").
@@ -113,7 +113,7 @@ function refusalText(body: unknown): string {
   const errors = (body as { errors?: unknown })?.errors;
   const first = Array.isArray(errors) ? errors[0] as Record<string, unknown> | undefined : undefined;
   const text = [first?.message, first?.errorDescription, first?.additionalInfo].find(value => typeof value === "string" && value.trim());
-  const clean = typeof text === "string" ? text.replace(new RegExp(NOT_ONE_LINE.source, "g"), " ").replace(/ {2,}/g, " ").trim().slice(0, 200) : "";
+  const clean = oneLineNote(text, 200);
   return clean ? `Pitney Bowes said: ${clean}` : "Pitney Bowes refused the label.";
 }
 

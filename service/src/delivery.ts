@@ -29,11 +29,11 @@ const PHRASE: Record<DeliveryState, string> = { in_transit: "In transit", out_fo
 
 export const TRACKING_NUMBER = /^[A-Za-z0-9]{6,64}$/;
 
-/** A carrier's description as one short line, or null. */
-export function oneLineNote(value: unknown): string | null {
+/** A carrier's words as one line of at most `max` characters, or null. */
+export function oneLineNote(value: unknown, max = 120): string | null {
   if (typeof value !== "string") return null;
   const clean = value.replace(CONTROL, " ").replace(/ {2,}/g, " ").trim();
-  return clean ? clean.slice(0, 120) : null;
+  return clean ? clean.slice(0, max) : null;
 }
 
 /** A scan's date and time as UTC ISO; the moment Ship heard of it when they cannot be read. */
