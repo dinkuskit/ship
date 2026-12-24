@@ -76,8 +76,9 @@ export function pitneyConfig(env: Env): PbConfig | null {
   return apiKey && apiSecret && shipperId ? { apiKey, apiSecret, shipperId, origin: PB_SANDBOX_ORIGIN } : null;
 }
 
-async function readBytes(response: Response, max: number): Promise<Uint8Array> {
-  const reader = response.body?.getReader();
+/** Reads a body of at most `max` bytes, and stops at the limit whatever Content-Length said (or if it is absent). */
+export async function readBytes(source: Request | Response, max: number, tooLarge = () => new Error("response too large")): Promise<Uint8Array> {
+  const reader = source.body?.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
   while (reader) {
@@ -86,7 +87,7 @@ async function readBytes(response: Response, max: number): Promise<Uint8Array> {
     size += value.byteLength;
     if (size > max) {
       await reader.cancel();
-      throw new Error("response too large");
+      throw tooLarge();
     }
     chunks.push(value);
   }

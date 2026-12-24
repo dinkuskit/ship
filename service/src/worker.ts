@@ -6,6 +6,7 @@ import {
   ADMIN_SCOPE, addAdminBox, adminLabelHistory, buyAdminLabel, cancelAdminLabel, connectAdminPostage, disconnectAdminPostage, listAdminOrders, printLink,
   quoteAdminLabel, removeAdminBox, saveAdminReplyTo, saveAdminShipFrom, showAdminOrder, showAdminSettings,
 } from "./admin.js";
+import { readBytes } from "./pitney.js";
 import { checkDeliveries, handleTrackingWebhook, PB_TRACKING_PATH } from "./tracking.js";
 import { LABELS_PER_LIST, type StoreShipping } from "./store.js";
 
@@ -103,24 +104,11 @@ const tooLarge = () => new ServiceError(413, "BODY_TOO_LARGE", `request bodies a
 async function readBody(request: Request): Promise<unknown> {
   if (request.method === "GET") return undefined;
   if (Number(request.headers.get("content-length") ?? "0") > MAX_BODY_BYTES) throw tooLarge();
-  // Stop reading at the limit, whatever Content-Length said (or if it is absent).
-  const bytes = new Uint8Array(MAX_BODY_BYTES);
-  let length = 0;
-  const reader = request.body?.getReader();
-  while (reader) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (length + value.byteLength > MAX_BODY_BYTES) {
-      await reader.cancel();
-      throw tooLarge();
-    }
-    bytes.set(value, length);
-    length += value.byteLength;
-  }
+  const bytes = await readBytes(request, MAX_BODY_BYTES, tooLarge);
   // The plugin's cancel and print-link calls carry no body.
-  if (length === 0) return undefined;
+  if (bytes.byteLength === 0) return undefined;
   try {
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes.subarray(0, length)));
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes));
   } catch {
     throw new ServiceError(400, "INVALID_INPUT", "body must be UTF-8 JSON");
   }
