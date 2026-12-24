@@ -131,6 +131,44 @@ with a message rather than falling back to hosted Ship.
 | This Ship service does not serve store … | That Store ID is not in `SHIP_STORE_IDS` |
 | Print label is missing after a buy | `SHIP_SESSION_SECRET` is not set |
 
+## Managing the store allowlist and troubleshooting
+
+`SHIP_STORE_IDS` in `service/wrangler.self-host.jsonc` is the whole list. A change takes
+effect when you deploy the service again. To serve no store, leave the value empty; do not
+delete the line, because a service without the variable serves every connected store.
+
+**When you remove a store:**
+
+- Its calls get `403 STORE_NOT_SERVED`, and its Shipments page names the store id that is
+  not served. Orders it has not handed over stay in the store and are offered again later.
+- Print links already open or copied show a `403` page with the same message.
+- Downloads of label PDFs that Pitney Bowes could not hand over at purchase stop. Their
+  rows in `label_pdf_work` are kept, also when the Worker restarts or the store's Durable
+  Object hibernates.
+- Nothing is deleted: its orders, labels and settings stay in your account.
+
+**When you add it back:**
+
+- Its calls and print links work again. A print link lasts five minutes, so press
+  **Print label** for a new one if it has expired.
+- A queued PDF download whose next try is still ahead runs on time. One that came due while
+  the store was removed is still queued, but adding the store back does not start it by
+  itself. Press **Print label** on that order: Ship fetches the PDF then and clears the
+  queued row.
+
+**When the `serviceOrigin` address is wrong**, no order leaves the store. The store's log has
+a `Ship order handoff` warning with the code shown here:
+
+| Address | Shipments page | Log code | Fix |
+| --- | --- | --- | --- |
+| Not saved, or cleared | Ship could not be reached | `NETWORK` | Fill in the address in the plugin's EmDash settings and press **Save** |
+| Not a plain `https://` address: `http://`, or with a path, query or sign-in details | Ship could not be used, with a message that the address must be a plain https address | `SERVICE_ADDRESS` | Correct it to the form `https://ship.example.com` and press **Save** |
+
+A malformed address is refused before any call is made. A missing one is different: the
+plugin then uses hosted Ship's address, and the `allowedHosts` in step 3 are what block the
+call. Keep `ship.dinkuskit.com` out of that list, or an unsaved address sends orders to
+hosted Ship.
+
 ## What a self-hosted Ship does not have
 
 - **Ship's own pages.** DinkusKit.com signs owners in only for `ship.dinkuskit.com`, so
