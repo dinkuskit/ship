@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit --pretty false",
     "build": "wrangler deploy --dry-run --outdir dist",
     "build:sandbox": "wrangler deploy --dry-run --config wrangler.sandbox.jsonc --outdir dist-sandbox",
+    "build:self-host": "wrangler deploy --dry-run --config wrangler.self-host.jsonc --outdir dist-self-host",
     "verify:entry": "node scripts/verify-entry.mjs"
   },
   "dependencies": {

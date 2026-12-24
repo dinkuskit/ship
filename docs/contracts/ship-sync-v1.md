@@ -2,7 +2,7 @@
 
 The store's own code (its host Worker, on a timer) carries paid orders from
 Commerce to Ship and bought labels back. Only the Ship plugin talks to
-`ship.dinkuskit.com`, with Ship's own store key, so Commerce needs no connection
+`ship.dinkuskit.com` (or [the store's own Ship](../self-hosting.md)), with Ship's own store key, so Commerce needs no connection
 and no network access, and checkout never waits for Ship. When Ship is down,
 sales continue and labels wait.
 
@@ -99,7 +99,7 @@ to Ship itself beside this handoff, since that one sends the shopper's email add
 ## Limits
 
 EmDash's sandbox allows 30 calls and 30 seconds per invocation. A full request (8
-orders, 8 acknowledgments, the label list) takes at most 27 calls, including a kept
+orders, 8 acknowledgments, the label list) takes at most 28 calls, including a kept
 pass that Ship refuses twice. Hosted Ship gets 20 seconds in all, then the answer is
 `unavailable`. Work goes in this order: acknowledgments, labels, orders. The first
 failure stops the call, except that an order Ship alone fails on (`INTERNAL`) or

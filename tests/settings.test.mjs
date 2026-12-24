@@ -62,9 +62,10 @@ function hostedShip({ routes = true } = {}) {
 }
 
 /** A store with the plugin connected (or not), its KV, the fake network and someone at the Shipping settings page. */
-function host({ role = 50, connected = true, routes = true, email = "Owner@Example.test" } = {}) {
+function host({ role = 50, connected = true, routes = true, email = "Owner@Example.test", serviceOrigin = null } = {}) {
   const calls = [], kv = new Map(), hosted = hostedShip({ routes });
   const stored = new Map(connected ? [["connection", { value: JSON.stringify({ siteId: SITE, storeKey: KEY }), revision: "1" }]] : []);
+  if (serviceOrigin !== null) stored.set("serviceOrigin", { value: serviceOrigin, revision: "1" });
   const ctx = {
     plugin: { id: "dinkus-ship", version: "0.4.0" },
     site: { url: "https://shop.example.test", name: "Shop", locale: "en" },
@@ -81,7 +82,7 @@ function host({ role = 50, connected = true, routes = true, email = "Owner@Examp
       if (url === "https://dinkuskit.com/api/store-passes") return Response.json({ access_token: pass(), token_type: "Bearer", expires_in: 300 });
       if (url === "https://dinkuskit.com/api/store-connections/lookup") return Response.json({ finish_setup: false });
       const parsed = new URL(url);
-      if (parsed.origin !== "https://ship.dinkuskit.com") throw new Error(`unexpected call ${url}`);
+      if (parsed.origin !== (serviceOrigin ?? "https://ship.dinkuskit.com")) throw new Error(`unexpected call ${url}`);
       return hosted.handle(init.method ?? "GET", parsed.pathname, body);
     } },
     log: { error() {}, info() {}, warn() {}, debug() {} },
@@ -218,4 +219,20 @@ test("until ship.dinkuskit.com has these routes the page sends the Administrator
   assert.match(page, /https:\/\/ship.dinkuskit.com\/stores\/site_demo\/settings/);
   assert.doesNotMatch(page, /"type":"form"/);
   assert.match(text(await h.page(submit("ship-from", SHIP_FROM))), /Shipping settings are on Ship's page for now/);
+});
+
+test("a store with its own Ship reads settings there and is sent to none of hosted Ship's pages", async () => {
+  const h = host({ serviceOrigin: "https://ship.shop.example.test" });
+  const page = text(await h.page(load));
+  assert.match(page, /Save ship-from address/);
+  assert.doesNotMatch(page, /ship\.dinkuskit\.com|Ship's own Settings/);
+  assert.deepEqual(h.calls.map(call => new URL(call.url).origin), ["https://dinkuskit.com", "https://ship.shop.example.test"]);
+  // A mistyped address says so on both pages, and nothing is asked of either Ship.
+  const wrong = host({ serviceOrigin: "https://ship.shop.example.test/v1" });
+  for (const input of [load, { ...load, page: "/shipping" }]) {
+    const refused = text(await wrong.page(input));
+    assert.match(refused, /must be a plain https address/);
+    assert.doesNotMatch(refused, /ship\.dinkuskit\.com/);
+  }
+  assert.deepEqual(wrong.calls, []);
 });

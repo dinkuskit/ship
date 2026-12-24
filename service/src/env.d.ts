@@ -6,6 +6,8 @@ declare namespace Cloudflare {
     SHIP_SITE_ID?: string;
     SHIP_ALLOWED_ORDER_ID?: string;
     SHIP_EXCLUDED_ORDER_ID?: string;
+    /** A self-hosted Ship's own stores: their DinkusKit Store IDs, comma-separated. Unset (hosted Ship) serves every connected store; empty serves none. */
+    SHIP_STORE_IDS?: string;
     ACCOUNT_ISSUER: string;
     ACCOUNT_AUDIENCE: string;
     ACCOUNT_JWKS_URL: string;

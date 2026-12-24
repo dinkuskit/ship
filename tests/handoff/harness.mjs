@@ -105,12 +105,18 @@ export class Mailbox extends WorkerEntrypoint {
 }
 export default { fetch: () => new Response(null, { status: 404 }) };`;
 
-/** Hosted Ship from a deployment bundle, on the data in `dir`. */
-export async function hostedShip({ issuer, dir, bundle = fileURLToPath(new URL("service/dist/entry.js", root)) }) {
+/** Hosted Ship from a deployment bundle, on the data in `dir`; `vars` replaces hosted Ship's own vars, as a self-hosted Ship's config does. */
+export async function hostedShip({ issuer, dir, vars = { ACCOUNT_ISSUER: ISSUER, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: JWKS, SHIP_EMAIL_FROM: "orders@dinkuskit.com", PB_ENVIRONMENT: "sandbox" }, bundle = fileURLToPath(new URL("service/dist/entry.js", root)) }) {
   const worker = { modules: true, compatibilityDate: "2026-09-29" };
-  const ship = { calls: [], mail: [], mailbox: "up", refused: 0 };
+  let activeVars = vars;
+  const ship = { calls: [], mail: [], pdfGets: 0, pdfStatus: 200, mailbox: "up", refused: 0, pdfBody: "%PDF-1.4 recovered label" };
   const outboundService = async request => {
     if (request.url === JWKS) return issuer.jwks();
+    if (request.url.startsWith("https://stg-labels-cls.gcs.pitneybowes.com/")) {
+      ship.pdfGets++;
+      if (ship.pdfStatus !== 200) return new Response(null, { status: ship.pdfStatus });
+      return new Response(ship.pdfBody, { status: 200, headers: { "content-type": "application/pdf" } });
+    }
     if (request.url !== "https://mailbox.example.test/") throw new Error(`hosted Ship reached ${request.url}`);
     if (ship.mailbox === "down") { ship.refused++; return new Response(null, { status: 503 }); }
     ship.mail.push(await request.json());
@@ -125,7 +131,7 @@ export async function hostedShip({ issuer, dir, bundle = fileURLToPath(new URL("
         SHIP_TRACKING: { className: "TrackingIndex", useSQLite: true, unsafeUniqueKey: "ship-tracking" },
       },
       serviceBindings: { EMAIL: { name: "mailbox", entrypoint: "Mailbox" } },
-      bindings: { ACCOUNT_ISSUER: ISSUER, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: JWKS, SHIP_EMAIL_FROM: "orders@dinkuskit.com", PB_ENVIRONMENT: "sandbox" },
+      bindings: activeVars,
       outboundService,
     }, { ...worker, name: "mailbox", script: MAILBOX, outboundService }],
   }));
@@ -147,7 +153,7 @@ export async function hostedShip({ issuer, dir, bundle = fileURLToPath(new URL("
       return stores.get(stores.idFromName(siteId));
     },
     /** Another isolate on the same data, as after a deploy: nothing held in memory survives. `between` runs while it is stopped. */
-    async restart(between) { await mf.dispose(); between?.(); mf = start(); await mf.ready; },
+    async restart(between, nextVars) { await mf.dispose(); between?.(); if (nextVars) activeVars = nextVars; mf = start(); await mf.ready; },
     async stop() { await mf?.dispose(); mf = null; },
   });
   return ship;
@@ -205,6 +211,26 @@ export function emailsDue(dir) {
   try { db.exec("UPDATE shipped_emails SET next_at = 1 WHERE state = 'pending'"); } finally { db.close(); }
 }
 
+/** Queues a due label_pdf_work row on a stopped Ship's label with no cached PDF bytes yet. */
+export function queueDueLabelPdf(dir, labelId, pdfUrl) {
+  const db = new DatabaseSync(storeFile(dir));
+  try {
+    const expiresAt = Date.now() + 3_600_000;
+    db.prepare("UPDATE labels SET pdf = x'', pdf_url = ?, pdf_expires_at = ? WHERE label_id = ?").run(pdfUrl, expiresAt, labelId);
+    db.prepare("INSERT OR REPLACE INTO label_pdf_work (label_id, attempts, next_at, expires_at, created_at) VALUES (?, 0, 1, ?, ?)").run(labelId, expiresAt, Date.now());
+  } finally { db.close(); }
+}
+
+/** Reads the queued label_pdf_work count/attempts and cached PDF byte length on a stopped Ship. */
+export function readLabelPdfState(dir, labelId) {
+  const db = new DatabaseSync(storeFile(dir));
+  try {
+    const work = db.prepare("SELECT COUNT(*) AS rows, COALESCE(MAX(attempts), 0) AS attempts FROM label_pdf_work WHERE label_id = ?").get(labelId);
+    const label = db.prepare("SELECT length(pdf) AS pdfBytes FROM labels WHERE label_id = ?").get(labelId);
+    return { rows: Number(work.rows), attempts: Number(work.attempts), pdfBytes: Number(label?.pdfBytes ?? 0) };
+  } finally { db.close(); }
+}
+
 /**
  * EmDash 1.8+ routes a sandboxed plugin's outbound fetch through the runner's
  * `httpFetch` option (default: a direct SSRF-safe fetch that bypasses globalThis.fetch,
@@ -213,15 +239,19 @@ export function emailsDue(dir) {
  */
 const sandboxHttp = { current: undefined };
 
-/** One EmDash store with the built plugin in the sandbox, and people who sign in to it. */
-export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", root) }) {
+/**
+ * One EmDash store with the built plugin in the sandbox, and people who sign in to it. `mount` is what a store that
+ * mounts the package itself changes in its descriptor (id, allowedHosts, settingsSchema); `shipAt` is where its Ship answers.
+ */
+export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", root), mount = {}, shipAt = SHIP }) {
   const manifest = JSON.parse(readFileSync(new URL("manifest.json", build), "utf8")), url = `file:${join(dir, "store.db")}`;
-  const realFetch = globalThis.fetch;
+  const plugin = mount.id ?? manifest.id, realFetch = globalThis.fetch, outside = [];
   const previousSandboxHttp = sandboxHttp.current;
   globalThis.fetch = async (input, init) => {
     const address = new URL(input instanceof Request ? input.url : String(input));
     if (address.hostname === "127.0.0.1") return realFetch(input, init);
-    if (address.origin === SHIP) return ship.fetch(address.href, init);
+    outside.push(address.origin);
+    if (address.origin === shipAt) return ship.fetch(address.href, init);
     if (address.href === "https://dinkuskit.com/api/store-passes") return issuer.passes(init);
     // EmDash checks that the plugin's hosts are public before each call; the rest of DinkusKit.com has nothing to say here.
     if (address.hostname === "cloudflare-dns.com") return Response.json({ Status: 0, Answer: address.searchParams.get("type") === "A" ? [{ type: 1, data: "104.16.0.1" }] : [] });
@@ -234,8 +264,8 @@ export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", 
     siteInfo: { name: "Demo Shop", url: ORIGIN }, plugins: [], createDialect: () => createDialect({ url }), createStorage: null, createScheduler: null,
     sandboxEnabled: true, createSandboxRunner: options => new WorkerdSandboxRunner({ ...options, httpFetch: (...args) => sandboxHttp.current(...args) }),
     sandboxedPluginEntries: [{
-      id: manifest.id, version: manifest.version, code: readFileSync(new URL("plugin.mjs", build), "utf8"), capabilities: manifest.capabilities, allowedHosts: manifest.allowedHosts,
-      storage: manifest.storage, hooks: manifest.hooks, routes: manifest.routes, adminPages: manifest.admin.pages, settingsSchema: manifest.admin.settingsSchema,
+      id: plugin, version: manifest.version, code: readFileSync(new URL("plugin.mjs", build), "utf8"), capabilities: manifest.capabilities, allowedHosts: mount.allowedHosts ?? manifest.allowedHosts,
+      storage: manifest.storage, hooks: manifest.hooks, routes: manifest.routes, adminPages: manifest.admin.pages, settingsSchema: mount.settingsSchema ?? manifest.admin.settingsSchema,
     }],
   }).catch(error => { sandboxHttp.current = previousSandboxHttp; globalThis.fetch = realFetch; throw error; });
   const users = createKyselyAdapter(runtime.db), sessions = new Map();
@@ -253,6 +283,8 @@ export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", 
   const base = `http://127.0.0.1:${server.address().port}/_emdash/api`;
   const store = {
     runtime,
+    /** The origin of every address the store called, allowed or not. */
+    outside,
     /** An HTTP request to the store: `who` is a signIn() or apiToken() answer, or nothing for an anonymous one. */
     async http(method, path, body, who = {}, headers = { "X-EmDash-Request": "1" }) {
       const answer = await realFetch(`${base}${path}`, { method, headers: { "Content-Type": "application/json", ...headers, ...who }, body: JSON.stringify(body) });
@@ -270,20 +302,22 @@ export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", 
       if (made.status !== 201) throw new Error(`no API token: ${JSON.stringify(made)}`);
       return { Authorization: `Bearer ${made.body.data.token}` };
     },
+    /** A save on EmDash's own settings form for the plugin. */
+    saveSettings: (admin, values) => store.http("PUT", `/admin/plugins/${plugin}/settings`, { values }, admin),
     /** Saves the plugin's encrypted connection setting, as a finished Connect leaves it; null clears it. */
     async connect(admin, connection) {
-      const saved = await store.http("PUT", `/admin/plugins/${PLUGIN}/settings`, { values: { connection } }, admin);
+      const saved = await store.saveSettings(admin, { connection });
       if (saved.status !== 200) throw new Error(`connection not saved: ${JSON.stringify(saved)}`);
     },
     /** The store's host Worker: EmDash's in-process dispatch, with nobody signed in. */
     async sync(input) {
-      const answer = await runtime.handlePluginApiRoute(PLUGIN, "POST", "/sync",
-        new Request(`${ORIGIN}/_emdash/api/plugins/${PLUGIN}/sync`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) }));
+      const answer = await runtime.handlePluginApiRoute(plugin, "POST", "/sync",
+        new Request(`${ORIGIN}/_emdash/api/plugins/${plugin}/sync`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) }));
       if (!answer.success) throw new Error(JSON.stringify(answer.error));
       return answer.data;
     },
     /** A press on the plugin's Shipments page. */
-    press: (who, input) => store.http("POST", `/plugins/${PLUGIN}/admin`, { page: "/shipping", ...input }, who),
+    press: (who, input) => store.http("POST", `/plugins/${plugin}/admin`, { page: "/shipping", ...input }, who),
     async stop() {
       server.closeAllConnections();
       await new Promise(resolve => { server.close(resolve); });

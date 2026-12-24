@@ -21,7 +21,8 @@ Two parts live here:
   cancels labels, and serves the owner's own pages
   (Sign in with DinkusKit.com): Settings, the owner's Pitney Bowes postage
   account, refunds and label history. It is the full path and the fallback
-  when the plugin is not installed.
+  when the plugin is not installed. A developer can also run it on their own
+  Cloudflare account ([steps](docs/self-hosting.md)).
 
 ## Kit direction
 
@@ -116,6 +117,7 @@ proofs stay under `proof/` as history.
 
 - [Ship plugin in the store admin](docs/decisions/ship-registry-plugin.md)
 - [Charter](docs/CHARTER.md)
+- [Run Ship on your own Cloudflare account](docs/self-hosting.md)
 - [Feature map](FEATURE_MAP.md)
 - [USPS feasibility research, 2026-09-30](docs/research/usps-feasibility-20260930.md)
 - [Minimal Commerce–Ship contract](docs/contracts/commerce-ship-v1.md)

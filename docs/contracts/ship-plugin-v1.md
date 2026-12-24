@@ -6,6 +6,12 @@ this repository's root) and the hosted Ship service at `https://ship.dinkuskit.c
 (`service/`). The plugin keeps no label data: every click reads from, or buys
 through, Ship.
 
+A store that mounts the plugin itself can name its own Ship service in the
+`serviceOrigin` setting ([how](../self-hosting.md)); every Ship route and print link
+below is then on that address. The Registry listing does not declare the setting, and
+the DinkusKit.com addresses are the same for every store. A Ship that lists its stores
+(`SHIP_STORE_IDS`) answers `403 STORE_NOT_SERVED` to every other store's pass.
+
 ## Who talks to whom
 
 ```

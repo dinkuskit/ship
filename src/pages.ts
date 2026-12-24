@@ -1,6 +1,6 @@
 import type { Block, BlockResponse, FormField, LinkElement } from "@emdash-cms/blocks/server";
 import type { ConnectedTo } from "./connect.js";
-import { type Delivery, shipPages, type Box, type HistoryLabel, type Label, type LabelHistory, type Prices, type ServiceCode, type ShipOrder, type ShipOrderRow, type ShipSettings } from "./ship.js";
+import type { Delivery, Box, HistoryLabel, Label, LabelHistory, Prices, ServiceCode, ShipOrder, ShipOrderRow, ShipPages, ShipSettings } from "./ship.js";
 
 /** The Shipping pages, drawn fresh from hosted Ship's answers; nothing here is kept. */
 export const SERVICES: Record<ServiceCode, string> = { GA: "USPS Ground Advantage", PM: "USPS Priority Mail", EM: "USPS Priority Mail Express" };
@@ -17,7 +17,7 @@ export interface QuotedBuy { allowed: ServiceCode[]; boxId: string; weightOz: nu
 
 export type Toast = BlockResponse["toast"];
 export interface OrderView {
-  order: ShipOrder; settings: ShipSettings; siteId: string;
+  order: ShipOrder; settings: ShipSettings; pages: ShipPages | null;
   /** Prices Ship quoted for the typed box and weight, when "See prices" was pressed. */
   prices?: Prices;
   /** Quoted package and services preserved across a missing-purchase confirmation refusal. */
@@ -178,11 +178,11 @@ export function unconfirmedPage(isAdmin: boolean, checked = false): BlockRespons
   ] };
 }
 
-/** Ship could not be used for this click; the owner sees why, and Ship's own page stays one click away. */
-export function problemPage(siteId: string, title: string, message: string): BlockResponse {
+/** Ship could not be used for this click; the owner sees why, and Ship's own page, where there is one, stays one click away. */
+export function problemPage(pages: ShipPages | null, title: string, message: string): BlockResponse {
   return { blocks: [header("Shipments"), banner("error", title, message), { type: "actions", elements: [
     { type: "button", label: "Try again", action_id: "list" },
-    link("Open Ship", shipPages(siteId).orders),
+    ...(pages ? [link("Open Ship", pages.orders)] : []),
   ] }] };
 }
 
@@ -206,8 +206,7 @@ const toShip = (order: ShipOrderRow) => order.status === "processing" && order.l
  * The orders Ship has, laid out like Shopify's and WooCommerce's order lists: counts first, then one
  * short row per order with its status and the next step. Fifty a page, as hosted Ship sends up to 200.
  */
-export function listPage(siteId: string, orders: ShipOrderRow[], settings: ShipSettings, toast?: Toast, from = 0, shared: ConnectedTo | null = null): BlockResponse {
-  const pages = shipPages(siteId);
+export function listPage(pages: ShipPages | null, orders: ShipOrderRow[], settings: ShipSettings, toast?: Toast, from = 0, shared: ConnectedTo | null = null): BlockResponse {
   const start = from < orders.length ? from : 0;
   const shown = orders.slice(start, start + ORDERS_PER_PAGE);
   const next = start + ORDERS_PER_PAGE < orders.length ? String(start + ORDERS_PER_PAGE) : undefined;
@@ -238,7 +237,7 @@ export function listPage(siteId: string, orders: ShipOrderRow[], settings: ShipS
   if (shared && shared.plugins.length) blocks.push(context(connectedToLine(shared)));
   blocks.push({ type: "actions", elements: [
     { type: "button", label: "Refresh", action_id: "list" }, { type: "button", label: "Label history", action_id: "history" },
-    pageLink("Shipping settings", SETTINGS_PATH), link("Open Ship", pages.orders),
+    pageLink("Shipping settings", SETTINGS_PATH), ...(pages ? [link("Open Ship", pages.orders)] : []),
   ] });
   return { blocks, ...(toast ? { toast } : {}) };
 }
@@ -366,8 +365,8 @@ function labelForm(view: OrderView): Block[] {
  * the package or label, the label's next step, the items to pack, then every label Ship made.
  */
 export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
-  const { order, settings, siteId } = view;
-  const pages = shipPages(siteId), label = order.label;
+  const { order, settings, pages } = view;
+  const label = order.label;
   const pendingCancels = order.labels.filter(item => item.status === "cancel_pending");
   const quantity = order.lines.reduce((sum, line) => sum + line.quantity, 0);
   const missing = order.lines.filter(line => line.weightOz === null).length;
@@ -451,7 +450,7 @@ export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
     }
   }
   if (order.labels.length) blocks.push(header("Labels"), labelsTable(order.labels), ...more(order.labels.length, "label", "labels"));
-  blocks.push({ type: "actions", elements: [link("Open in Ship", pages.order(order.orderId)), pageLink("Shipping settings", SETTINGS_PATH)] });
+  blocks.push({ type: "actions", elements: [...(pages ? [link("Open in Ship", pages.order(order.orderId))] : []), pageLink("Shipping settings", SETTINGS_PATH)] });
   return { blocks, ...(toast ? { toast } : {}) };
 }
 
@@ -463,7 +462,7 @@ const historyOrder = (label: HistoryLabel) => (label.number === null ? label.ord
  * Shopify's and WooCommerce Shipping's label lists: when, which order, the service and postage,
  * tracking and where it is now. The order number opens the order.
  */
-export function labelHistoryPage(siteId: string, history: LabelHistory, cursor: string | null): BlockResponse {
+export function labelHistoryPage(pages: ShipPages | null, history: LabelHistory, cursor: string | null): BlockResponse {
   const blocks: Block[] = [header("Shipments"), { type: "actions", elements: [{ type: "button", label: "Back to Shipments", action_id: "list" }] },
     header("Label history"), { type: "table", page_action_id: "history", empty_text: "No labels yet. Labels you buy, print or cancel show here.",
       columns: [
@@ -476,6 +475,6 @@ export function labelHistoryPage(siteId: string, history: LabelHistory, cursor: 
         service: `${SERVICES[label.service] ?? label.service}, ${postage(label)}`, tracking: grouped(label), status: dotted(labelStatus(label)),
       })) }];
   if (cursor !== null) blocks.push(context("Older labels. Refresh goes back to the newest."));
-  blocks.push({ type: "actions", elements: [{ type: "button", label: "Refresh", action_id: "history" }, link("Open Ship", shipPages(siteId).orders)] });
+  blocks.push({ type: "actions", elements: [{ type: "button", label: "Refresh", action_id: "history" }, ...(pages ? [link("Open Ship", pages.orders)] : [])] });
   return { blocks };
 }

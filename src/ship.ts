@@ -3,7 +3,8 @@ import type { PluginContext } from "emdash/plugin";
 /**
  * The plugin's side of the Ship contract (docs/contracts/ship-plugin-v1.md).
  * The store key goes only to DinkusKit.com's fixed store-passes address, never to
- * Ship or anywhere named in settings (ship-registry-plugin-001, store-key rules).
+ * Ship or anywhere named in settings (ship-registry-plugin-001, store-key rules). A store that
+ * runs its own Ship names that service's address in settings (ship#74); only the pass goes there.
  * The key is traded for a 5-minute pass for one scope (ship:admin for the pages, ship:orders for the handoff), which is kept in the plugin's KV and
  * reused by later clicks for up to a minute after it was traded, so a burst of clicks shares
  * one trade and a key replaced or a Ship turned off at DinkusKit.com stops clicks within a minute.
@@ -11,6 +12,11 @@ import type { PluginContext } from "emdash/plugin";
 export const STORE_PASSES_URL = "https://dinkuskit.com/api/store-passes";
 export const ISSUER = "https://dinkuskit.com/account";
 export const SHIP_ORIGIN = "https://ship.dinkuskit.com";
+/**
+ * The address of the store's own Ship service. Only a store that mounts this package itself declares this
+ * setting (docs/self-hosting.md): the Registry listing does not, and its signed hosts allow no other Ship.
+ */
+export const SHIP_ORIGIN_SETTING = "serviceOrigin";
 export const AUDIENCE = "dinkus-ship";
 export const SCOPE = "ship:admin";
 /** The scope the store's own handoff uses (src/sync.ts); hosted Ship refuses it on the admin routes and `ship:admin` on the handoff's. */
@@ -97,6 +103,20 @@ export class ShipError extends Error {
   }
 }
 
+/**
+ * Where this store's Ship is: hosted Ship unless the store names its own. A name that is not a bare https
+ * address is refused rather than ignored, so orders never go to hosted Ship by a typing mistake.
+ */
+export async function shipOrigin(ctx: PluginContext): Promise<string> {
+  const named = await ctx.settings.get<unknown>(SHIP_ORIGIN_SETTING);
+  if (named === null || named === undefined || named === "") return SHIP_ORIGIN;
+  if (typeof named === "string" && URL.canParse(named)) {
+    const url = new URL(named);
+    if (url.protocol === "https:" && url.href === `${url.origin}/`) return url.origin;
+  }
+  throw new ShipError("SERVICE_ADDRESS", "The Ship service address in this plugin's settings must be a plain https address, such as https://ship.example.com. An Administrator can correct it there.");
+}
+
 async function readJson(response: Response): Promise<unknown> {
   const text = await response.text();
   if (text.length > MAX_ANSWER_BYTES) throw new ShipError("ANSWER", "Ship sent an answer too large to read.");
@@ -168,8 +188,10 @@ export async function tradeStoreKey(ctx: PluginContext, siteId: string, key: str
   return admitPass((body as { access_token?: unknown } | null)?.access_token, siteId, false, scope);
 }
 
+/** Links to Ship's own pages for one store. */
+export interface ShipPages { orders: string; order(orderId: string): string; settings: string }
 export interface Ship {
-  siteId: string;
+  pages: ShipPages | null;
   orders(): Promise<ShipList>;
   order(orderId: string): Promise<{ order: ShipOrder; settings: ShipSettings }>;
   prices(orderId: string, request: LabelRequest): Promise<Prices>;
@@ -218,21 +240,21 @@ export function adminPageFrom(requestUrl: string | undefined): string | null {
  * Pass trades in flight in this process, keyed by the cache slot and the fingerprint of the key traded
  * with. Separate page loads start separate `ship` hosts that share only the KV; without this, page loads
  * at once would each miss the KV and trade the key twice. Entries live only while a trade is in flight,
- * so nothing stale is ever shared and nothing crosses stores, keys, or Ship origins (the pass URLs are
- * this module's own constants).
+ * so nothing stale is ever shared and nothing crosses stores or keys. Which Ship the pass is for does not
+ * matter here: the trade is the same, at this module's own constant address.
  */
 const flights = new Map<string, Promise<Credential>>();
 
-/** One call to hosted Ship: the parsed answer, or a ShipError with Ship's code and status. */
+/** One call to the store's Ship: the parsed answer, or a ShipError with Ship's code and status. */
 export type HostedCall = (method: "GET" | "POST", path: string, body?: unknown) => Promise<unknown>;
 
 /**
- * Calls to hosted Ship for this store under one scope. A pass kept in the plugin's KV is reused while it is under a minute
+ * Calls to Ship at `origin` (shipOrigin) for this store under one scope. A pass kept in the plugin's KV is reused while it is under a minute
  * old and was traded with the key now in the settings; otherwise the key is traded for a fresh one,
  * which is kept for the next click. A kept pass Ship no longer accepts (401) is dropped and the
  * call retried once on a fresh pass.
  */
-export function hostedShip(ctx: PluginContext, siteId: string, key: string, scope: Scope, headers: Record<string, string> = {}): HostedCall {
+export function hostedShip(ctx: PluginContext, origin: string, siteId: string, key: string, scope: Scope, headers: Record<string, string> = {}): HostedCall {
   const cacheKey = passCacheKey(siteId, scope);
   let pass: Promise<Credential> | undefined;
   // The KV is a convenience: a click never fails because the pass could not be kept or read.
@@ -306,7 +328,7 @@ export function hostedShip(ctx: PluginContext, siteId: string, key: string, scop
     admitPass(token, siteId, false, scope);
     let response: Response;
     try {
-      response = await ctx.http!.fetch(`${SHIP_ORIGIN}${path}`, {
+      response = await ctx.http!.fetch(`${origin}${path}`, {
         method, cache: "no-store", redirect: "error",
         headers: {
           accept: "application/json", authorization: `Bearer ${token}`, ...headers,
@@ -339,15 +361,15 @@ export function hostedShip(ctx: PluginContext, siteId: string, key: string, scop
   return call;
 }
 
-/** Hosted Ship for the store admin's pages (scope `ship:admin`). */
-export function ship(ctx: PluginContext, siteId: string, key: string, adminPage: string | null = null, adminUser: string | null = null): Ship {
-  const call = hostedShip(ctx, siteId, key, SCOPE, {
+/** Ship at `origin` (shipOrigin) for the store admin's pages (scope `ship:admin`). */
+export function ship(ctx: PluginContext, origin: string, siteId: string, key: string, adminPage: string | null = null, adminUser: string | null = null): Ship {
+  const call = hostedShip(ctx, origin, siteId, key, SCOPE, {
     ...(adminPage === null ? {} : { [ADMIN_PAGE_HEADER]: adminPage }),
     ...(adminUser === null ? {} : { [ADMIN_USER_HEADER]: adminUser }),
   });
   const segment = (id: string) => encodeURIComponent(id);
   return {
-    siteId,
+    pages: shipPages(origin, siteId),
     orders: async () => {
       const list = (await call("GET", "/v1/admin/orders")) as { orders: ShipOrderRow[]; settings: ShipSettings; open?: unknown };
       return { orders: list.orders, settings: list.settings, open: typeof list.open === "string" && list.open ? list.open : null };
@@ -368,10 +390,11 @@ export function ship(ctx: PluginContext, siteId: string, key: string, adminPage:
 /**
  * Ship's own pages for this store: the full path and the fallback. An order link asks for the
  * full version (?view=full), since Ship otherwise forwards that page back to the Shipping page
- * once this plugin has called it.
+ * once this plugin has called it. Null for a store's own Ship: DinkusKit.com signs owners in to
+ * hosted Ship's pages only, so there the store admin's pages are the only ones and nothing links out.
  */
-export const shipPages = (siteId: string) => ({
-  orders: `${SHIP_ORIGIN}/stores/${encodeURIComponent(siteId)}/orders`,
-  order: (orderId: string) => `${SHIP_ORIGIN}/stores/${encodeURIComponent(siteId)}/orders/${encodeURIComponent(orderId)}?view=full`,
-  settings: `${SHIP_ORIGIN}/stores/${encodeURIComponent(siteId)}/settings`,
-});
+export function shipPages(origin: string, siteId: string): ShipPages | null {
+  if (origin !== SHIP_ORIGIN) return null;
+  const store = `${SHIP_ORIGIN}/stores/${encodeURIComponent(siteId)}`;
+  return { orders: `${store}/orders`, order: orderId => `${store}/orders/${encodeURIComponent(orderId)}?view=full`, settings: `${store}/settings` };
+}

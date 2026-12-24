@@ -24,6 +24,8 @@ Ship has two parts that work together:
 
 The plugin keeps no label data and no settings. Every click reads from, saves to, or buys through the hosted service, so the plugin's pages and Ship's own pages always agree. Ship's own pages are the full path, and the fallback when the plugin is not installed.
 
+A developer who builds and deploys the store can run the Ship service on their own Cloudflare account instead, by mounting the same plugin from npm in the store's code. The [self-hosting steps](https://github.com/dinkuskit/ship/blob/v{{version}}/docs/self-hosting.md) cover it. A Ship installed from the Registry always uses ship.dinkuskit.com, and a self-hosted Ship has only the store admin's pages, not Ship's own.
+
 ## Set up the plugin
 
 Install **DinkusKit Ship** from the plugin Registry. No other plugin has to connect first: Ship connects to DinkusKit.com on its own. An Administrator opens **Store > Shipments** in the store admin and presses **Connect**, and the business owner presses **Approve** at DinkusKit.com. Nothing is pasted: DinkusKit.com gives Ship its own store key, which the plugin keeps, with the Store ID, in its encrypted DinkusKit connection setting. Connect needs the store on its https web address with Ship installed from the Registry. Connecting also turns Ship on for the store; there is no separate switch at DinkusKit.com.
@@ -118,4 +120,5 @@ This article lives in the Ship repository, is reviewed with the code it describe
 - [Repository overview](https://github.com/dinkuskit/ship/blob/v{{version}}/README.md) and [plugin manifest](https://github.com/dinkuskit/ship/blob/v{{version}}/emdash-plugin.jsonc)
 - [What the Ship plugin calls](https://github.com/dinkuskit/ship/blob/v{{version}}/docs/contracts/ship-plugin-v1.md)
 - [The order handoff](https://github.com/dinkuskit/ship/blob/v{{version}}/docs/contracts/ship-sync-v1.md)
+- [Run Ship on your own Cloudflare account](https://github.com/dinkuskit/ship/blob/v{{version}}/docs/self-hosting.md)
 - [Hosted service contract](https://github.com/dinkuskit/ship/blob/v{{version}}/service/README.md)

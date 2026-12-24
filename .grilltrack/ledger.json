@@ -2781,6 +2781,49 @@
       "superseded_by": null,
       "updated_at": "2026-10-21T01:12:38+00:00",
       "verification_ref": null
+    },
+    {
+      "baseline_ref": null,
+      "candidate_refs": [],
+      "choice": "Admit two optional integrator-only settings for self-hosted Cloudflare deployments (issue #74): the plugin setting serviceOrigin (optional; unset uses https://ship.dinkuskit.com; plain https:// only, never falls back) and the Worker allowlist env var SHIP_STORE_IDS (optional; unset preserves hosted Ship; empty in service/wrangler.self-host.jsonc serves no store; enforced on HTTP requests, alarm(), syncLabelPdfs(), immediately before downloadPdf(), and checkIsolation()). emdash-plugin.jsonc and the merchant-facing Registry listing are unchanged.",
+      "context_ref": "docs/self-hosting.md",
+      "created_at": "2026-12-24T15:19:56+00:00",
+      "deferred_reason": null,
+      "delivery_ref": "https://github.com/dinkuskit/ship/pull/139",
+      "dependencies": [
+        "ship-plugin-contract-001"
+      ],
+      "domain": "Self-hosted Ship Cloudflare Worker and npm plugin mount",
+      "history": [
+        {
+          "at": "2026-12-24T15:19:56+00:00",
+          "choice": "Admit two optional integrator-only settings for self-hosted Cloudflare deployments (issue #74): the plugin setting serviceOrigin (optional; unset uses https://ship.dinkuskit.com; plain https:// only, never falls back) and the Worker allowlist env var SHIP_STORE_IDS (optional; unset preserves hosted Ship; empty in service/wrangler.self-host.jsonc serves no store; enforced on HTTP requests, alarm(), syncLabelPdfs(), immediately before downloadPdf(), and checkIsolation()). emdash-plugin.jsonc and the merchant-facing Registry listing are unchanged.",
+          "from": "proposed",
+          "implementation_ref": "fdb043129ed069579792738bc24012ecc0368c77",
+          "note": "owner explicitly approved admitting serviceOrigin and SHIP_STORE_IDS per docs/CHARTER.md (2026-12-24)",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": "https://github.com/dinkuskit/ship/pull/139",
+          "review_result": "approved",
+          "review_source_identity": "fdb043129ed069579792738bc24012ecc0368c77",
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
+      "id": "ship-self-host-config-001",
+      "implementation_ref": "fdb043129ed069579792738bc24012ecc0368c77",
+      "question": "Should Ship admit the optional integrator-only settings serviceOrigin (plugin) and SHIP_STORE_IDS (Worker allowlist) for self-hosted Cloudflare deployments?",
+      "rationale": "Owner explicitly approved admitting both config knobs (serviceOrigin and SHIP_STORE_IDS) on 2026-12-24 per docs/CHARTER.md Narrow WHAT / Unconstrained HOW 5-check gate: (1) evidence of need in #74, (2) subtract-first proven (emdash-plugin.jsonc unchanged; Registry listing cannot override host), (3) zero new required settings and hosted defaults unchanged, (4) bounded states tested in service specs and workerd handoff tests across cold alarm/removal/re-admission, (5) explicit maintainer admission recorded here.",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "locked",
+      "superseded_by": null,
+      "updated_at": "2026-12-24T15:19:56+00:00",
+      "verification_ref": null
     }
   ],
   "last_activation": {
@@ -2808,5 +2851,5 @@
   "status": "active",
   "title": "Ship PR4 reconciliation",
   "track_id": "gt-join-ace25278ce8c819c1b7bafd74119b3b0",
-  "updated_at": "2026-11-01T04:28:00+00:00"
+  "updated_at": "2026-12-24T15:19:56+00:00"
 }

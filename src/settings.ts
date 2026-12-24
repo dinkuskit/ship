@@ -3,7 +3,7 @@ import type { PluginContext, SandboxedRouteContext } from "emdash/plugin";
 import type { Interaction } from "./admin.js";
 import { connectionState, type ConnectView } from "./connect.js";
 import { banner, context, day, header, link, pageLink, section, SHIPMENTS_PATH, weight, type Toast } from "./pages.js";
-import { adminPageFrom, adminUserFrom, ship, ShipError, shipPages, type SettingsForm, type ShipSettingsPage } from "./ship.js";
+import { adminPageFrom, adminUserFrom, ship, ShipError, shipOrigin, type Ship, type SettingsForm, type ShipPages, type ShipSettingsPage } from "./ship.js";
 
 /**
  * The Shipping settings page (ship-settings-in-admin-129, Store folder, Administrators only): Ship's
@@ -54,7 +54,7 @@ function postageBlocks(settings: ShipSettingsPage, failure: Block[]): Block[] {
  * the ship-from address, the Pitney Bowes postage account, the shipped email's reply-to, then box sizes.
  * Every save goes straight to hosted Ship, which keeps them for every order; nothing is kept here.
  */
-export function settingsPage(siteId: string, settings: ShipSettingsPage, view: SettingsView = {}, toast?: Toast): BlockResponse {
+export function settingsPage(pages: ShipPages | null, settings: ShipSettingsPage, view: SettingsView = {}, toast?: Toast): BlockResponse {
   const from = settings.shipFrom, typed = view.typed ?? {};
   const blocks: Block[] = [header("Shipping settings")];
   // Keep the reason beside the submitted form, including on a long mobile page.
@@ -80,14 +80,14 @@ export function settingsPage(siteId: string, settings: ShipSettingsPage, view: S
       field("name", "Box name", typed.name, "Small mailer"), field("lengthIn", "Length (in)", typed.lengthIn), field("widthIn", "Width (in)", typed.widthIn),
       field("heightIn", "Height (in)", typed.heightIn), field("weightOz", "Empty weight (oz)", typed.weightOz ?? "0"),
     ], submit: { label: "Add box size", action_id: "save:boxes" } }, ...failureFor("boxes"));
-  blocks.push({ type: "actions", elements: [pageLink("Shipments", SHIPMENTS_PATH), link("Ship's own Settings", shipPages(siteId).settings)] });
+  blocks.push({ type: "actions", elements: [pageLink("Shipments", SHIPMENTS_PATH), ...(pages ? [link("Ship's own Settings", pages.settings)] : [])] });
   return { blocks, ...(toast ? { toast } : {}) };
 }
 
 /** The Shipping settings page for a role, a connection or a Ship that cannot show settings here. */
-export function settingsNotice(title: string, description: string, siteId: string | null = null, variant: "default" | "alert" | "error" = "default"): BlockResponse {
+export function settingsNotice(title: string, description: string, pages: ShipPages | null = null, variant: "default" | "alert" | "error" = "default"): BlockResponse {
   return { blocks: [header("Shipping settings"), banner(variant, title, description), { type: "actions", elements: [
-    pageLink("Shipments", SHIPMENTS_PATH), ...(siteId ? [link("Ship's own Settings", shipPages(siteId).settings)] : []),
+    pageLink("Shipments", SHIPMENTS_PATH), ...(pages ? [link("Ship's own Settings", pages.settings)] : []),
   ] }] };
 }
 
@@ -128,8 +128,14 @@ export async function settingsAdmin(input: Interaction, isAdmin: boolean, route:
     return settingsNotice("Ship could not be used", "Try again in a moment.", null, "error");
   }
   if (connection.state !== "connected") return settingsNotice("Connect Ship first", "Connect this plugin to DinkusKit.com on the Shipments page; its settings show here once it is connected.", null, "alert");
-  const hosted = ship(ctx, connection.siteId, connection.key, adminPageFrom(route.request?.url), adminUserFrom(route.user?.email));
-  const shown = async (pending: Promise<ShipSettingsPage>, toast?: Toast) => settingsPage(hosted.siteId, await pending, {}, toast);
+  let hosted: Ship;
+  try {
+    hosted = ship(ctx, await shipOrigin(ctx), connection.siteId, connection.key, adminPageFrom(route.request?.url), adminUserFrom(route.user?.email));
+  } catch (error) {
+    if (!(error instanceof ShipError)) ctx.log.error("Ship address not read", { message: error instanceof Error ? error.message : String(error) });
+    return settingsNotice("Ship could not be used", error instanceof ShipError ? error.message : "Try again in a moment.", null, "error");
+  }
+  const shown = async (pending: Promise<ShipSettingsPage>, toast?: Toast) => settingsPage(hosted.pages, await pending, {}, toast);
   try {
     if (input.type === "form_submit" && input.action_id.startsWith("save:")) {
       const form = input.action_id.slice("save:".length) as SettingsForm;
@@ -141,7 +147,7 @@ export async function settingsAdmin(input: Interaction, isAdmin: boolean, route:
         if (!(error instanceof ShipError) || error.code === "RECONNECT" || error.status === 404 || error.status === 0 || error.status >= 500) throw error;
         // Ship said what is wrong; the page keeps the box being added, never the password.
         const view: SettingsView = { failure: { form, message: error.message }, ...(form === "boxes" ? { typed: values } : {}) };
-        return settingsPage(hosted.siteId, await hosted.settings(), view);
+        return settingsPage(hosted.pages, await hosted.settings(), view);
       }
     }
     if (input.type === "block_action" && input.action_id === "remove_box" && typeof input.value === "string") {
@@ -155,10 +161,10 @@ export async function settingsAdmin(input: Interaction, isAdmin: boolean, route:
     if (error instanceof ShipError) {
       if (error.code === "RECONNECT") return settingsNotice("Connect Ship again", `${error.message} Connect is on the Shipments page.`, null, "error");
       // Until ship.dinkuskit.com has these routes, Ship's own Settings page is where they are changed.
-      if (error.status === 404) return settingsNotice("Shipping settings are on Ship's page for now", "Ship has not been updated to show its settings here yet. Change them on Ship's own Settings page.", hosted.siteId);
-      return settingsNotice(error.code === "NETWORK" ? "Ship could not be reached" : "Ship could not be used", error.message, hosted.siteId, "error");
+      if (error.status === 404) return settingsNotice("Shipping settings are on Ship's page for now", "Ship has not been updated to show its settings here yet. Change them on Ship's own Settings page.", hosted.pages);
+      return settingsNotice(error.code === "NETWORK" ? "Ship could not be reached" : "Ship could not be used", error.message, hosted.pages, "error");
     }
     ctx.log.error("Shipping settings failed", { message: error instanceof Error ? error.message : String(error) });
-    return settingsNotice("Something went wrong", "The Shipping settings page could not finish that. Try again, or open Ship's own Settings.", hosted.siteId, "error");
+    return settingsNotice("Something went wrong", "The Shipping settings page could not finish that. Try again, or open Ship's own Settings.", hosted.pages, "error");
   }
 }

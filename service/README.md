@@ -29,7 +29,7 @@ The store is the pass's `site_id`, never anything in the request.
 Other failures:
 
 - `401` for a missing or invalid pass;
-- `403` for a pass without `ship:orders` or a usable `site_id`;
+- `403` for a pass without `ship:orders` or a usable `site_id`, or (`STORE_NOT_SERVED`) for a store a self-hosted Ship does not list in `SHIP_STORE_IDS`;
 - `413` for a body over 256 KiB;
 - `503` until the three `ACCOUNT_*` settings are set.
 
@@ -109,6 +109,12 @@ value. The vars below live in the Cloudflare dashboard and survive every deploy.
 - **Pitney Bowes (sandbox):** var `PB_ENVIRONMENT=sandbox`, and secrets `PB_API_KEY`, `PB_API_SECRET` (DinkusKit's PB developer keys) and `PB_SHIPPER_ID` (the sandbox's test merchant), set by Ronald with `wrangler secret put`. They never go in this repository. Until all four are set, real orders cannot get labels and TEST orders get practice labels. Var `PB_DEVELOPER_ID` (DinkusKit's PB developer id, from PB Developer Hub > Profile) turns on owners' sign-up link and connect form. Live postage is not built: it needs Ronald's word and PB's live keys, and PB may charge owners a subscription fee (asked, not yet answered).
 
 - **Tracking updates (ship-tracking-001):** secrets `PB_TRACKING_USER` and `PB_TRACKING_PASSWORD`, the username and password Ronald gives Pitney Bowes for its webhook (see docs/pitney-tracking-webhook.md), set with `wrangler secret put`. `POST /v1/tracking/pitney` answers 503 until both are set. The deploy also applies Durable Object migration `v2` (the `TrackingIndex` class) and the daily cron `0 14 * * *` from `wrangler.jsonc`; `--keep-vars` does not affect either. Tracking only ever reports on live labels, so nothing shows until a store buys production postage.
+
+## On your own Cloudflare account
+
+[docs/self-hosting.md](../docs/self-hosting.md) has the steps, with `wrangler.self-host.jsonc`
+(`npm run build:self-host` is its dry build). Hosted Ship never sets that config's
+`SHIP_STORE_IDS`: unset, Ship serves every store DinkusKit.com signs a pass for.
 
 ## Isolated TEST recipient preparation
 

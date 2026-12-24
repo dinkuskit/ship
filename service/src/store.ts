@@ -1,4 +1,4 @@
-import { assertOrder, assertTuple, isolation, tuple } from "./isolation.js";
+import { assertOrder, assertSite, assertTuple, isolation, servesStore, tuple } from "./isolation.js";
 import { DurableObject } from "cloudflare:workers";
 import { ok, ServiceError, toOutcome, type Outcome } from "./errors.js";
 import { labelAddress, type LabelAddress } from "./address.js";
@@ -1135,15 +1135,43 @@ export class StoreShipping extends DurableObject<Env> {
     }
   }
 
+  private storeSiteId(): string | null {
+    if (this.ctx.id.name) return this.ctx.id.name;
+    const saved = this.meta("site_id");
+    if (saved) return saved;
+    const kept = this.meta("isolation_tuple");
+    if (!kept) return null;
+    try {
+      const parsed = JSON.parse(kept) as { site?: unknown };
+      return typeof parsed.site === "string" && parsed.site ? parsed.site : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private rememberStoreSiteId(): void {
+    if (this.env.SHIP_STORE_IDS !== undefined && this.ctx.id.name && !isolation(this.env) && this.meta("site_id") !== this.ctx.id.name) {
+      this.setMeta("site_id", this.ctx.id.name);
+    }
+  }
+
   private checkIsolation(): void {
     const config = isolation(this.env), kept = this.meta("isolation_tuple");
-    if (!config) { if (kept) throw new ServiceError(403, "FORBIDDEN", "isolated storage cannot serve legacy requests"); return; }
+    if (!config) {
+      if (kept) throw new ServiceError(403, "FORBIDDEN", "isolated storage cannot serve legacy requests");
+      if (this.env.SHIP_STORE_IDS !== undefined) {
+        assertSite(this.env, this.storeSiteId() ?? "");
+        this.rememberStoreSiteId();
+      }
+      return;
+    }
     const expected = JSON.stringify({ recipient: config.recipient, generation: config.generation, site: config.site });
     if (kept && kept !== expected) throw new ServiceError(403, "FORBIDDEN", "storage generation does not match");
     if (!kept) {
       if (this.sql.exec<{ n: number }>("SELECT (SELECT COUNT(*) FROM orders) + (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM labels) + (SELECT COUNT(*) FROM label_events) + (SELECT COUNT(*) FROM purchases) + (SELECT COUNT(*) FROM boxes) + (SELECT COUNT(*) FROM store_meta) + (SELECT COUNT(*) FROM shipped_emails) + (SELECT COUNT(*) FROM tracking_work) + (SELECT COUNT(*) FROM label_pdf_work) AS n").one().n) throw new ServiceError(403, "FORBIDDEN", "isolated storage must start empty");
       this.setMeta("isolation_tuple", expected);
     }
+    assertSite(this.env, config.site);
   }
   private admitStoredOrder(order: ShipOrder): void {
     this.checkIsolation();
@@ -2068,6 +2096,7 @@ export class StoreShipping extends DurableObject<Env> {
    * earlier one still waiting (a cancel after a buy leaves nothing to add).
    */
   private async queueTracking(labelId: string, tracking: string, action: "add" | "remove"): Promise<void> {
+    this.rememberStoreSiteId();
     const now = Date.now();
     this.sql.exec("INSERT OR REPLACE INTO tracking_work (label_id, tracking, action, attempts, next_at, created_at) VALUES (?, ?, ?, 0, ?, ?)",
       labelId, tracking, action, now, now);
@@ -2082,7 +2111,7 @@ export class StoreShipping extends DurableObject<Env> {
     for (const row of due) {
       try {
         const index = trackingIndex(this.env);
-        if (row.action === "add") await index.add({ tracking: row.tracking, site: this.ctx.id.name ?? "", labelId: row.label_id });
+        if (row.action === "add") await index.add({ tracking: row.tracking, site: this.storeSiteId() ?? "", labelId: row.label_id });
         else await index.remove(row.tracking);
         this.sql.exec("DELETE FROM tracking_work WHERE label_id = ? AND action = ?", row.label_id, row.action);
       } catch (error) {
@@ -2108,6 +2137,7 @@ export class StoreShipping extends DurableObject<Env> {
   private async queueLabelPdf(labelId: string, expiresAt: number): Promise<void> {
     const now = Date.now();
     if (now >= expiresAt) return;
+    this.rememberStoreSiteId();
     this.sql.exec("INSERT OR IGNORE INTO label_pdf_work (label_id, attempts, next_at, expires_at, created_at) VALUES (?, 0, ?, ?, ?)",
       labelId, now + PDF_RETRY_MS[0]!, expiresAt, now);
     await this.wakeForLabelPdfs();
@@ -2130,6 +2160,7 @@ export class StoreShipping extends DurableObject<Env> {
 
   /** Tries the PDF downloads that are due; what fails waits for the alarm, and nothing is tried after its link expires. */
   private async syncLabelPdfs(): Promise<void> {
+    if (!servesStore(this.env, this.storeSiteId() ?? "")) return;
     const due = this.sql.exec<{ label_id: string; attempts: number; expires_at: number; pdf_url: string | null; status: string | null; created_at: string | null; pdf_expires_at: number | null; pdf_len: number | null }>(
       `SELECT w.label_id, w.attempts, w.expires_at, l.pdf_url, l.status, l.created_at, l.pdf_expires_at, length(l.pdf) AS pdf_len
          FROM label_pdf_work w LEFT JOIN labels l ON l.label_id = w.label_id
@@ -2150,6 +2181,8 @@ export class StoreShipping extends DurableObject<Env> {
       const labelExpiry = pdfExpiryMs(row.created_at, row.pdf_expires_at);
       const expiresAt = labelExpiry === null ? row.expires_at : Math.min(row.expires_at, labelExpiry);
       if (Date.now() >= expiresAt) { done(); continue; }
+      // Re-check store admission right before network I/O; keep queued work intact if removed.
+      if (!servesStore(this.env, this.storeSiteId() ?? "")) return;
       try {
         const pdf = await downloadPdf(row.pdf_url);
         this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status = 'bought'", pdf, row.label_id);
@@ -2515,6 +2548,7 @@ export class StoreShipping extends DurableObject<Env> {
     const completedAt = Date.parse(order.completed.at);
     const connectedAt = Date.parse(this.meta("connected_at") ?? "");
     if (!Number.isFinite(completedAt) || completedAt < connectedAt - BEFORE_CONNECT_MS) return;
+    this.rememberStoreSiteId();
     const now = Date.now();
     this.sql.exec(`INSERT OR IGNORE INTO shipped_emails (order_id, completed_at, state, next_at, created_at) VALUES (?, ?, ?, ?, ?)`,
       order.orderId, order.completed.at, order.email === null ? "no_recipient" : "pending", now, now);
@@ -2549,6 +2583,7 @@ export class StoreShipping extends DurableObject<Env> {
    * failed ones again later. A failed email never changes an order.
    */
   override async alarm(): Promise<void> {
+    if (!servesStore(this.env, this.storeSiteId() ?? "")) return;
     this.checkIsolation();
     await this.advanceBackfill();
     await this.syncTracking();

@@ -6,3 +6,4 @@ dist/
 runs/
 service/dist/
 service/dist-sandbox/
+service/dist-self-host/

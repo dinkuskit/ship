@@ -6,7 +6,7 @@ import {
 } from "./pages.js";
 import { settingsAdmin } from "./settings.js";
 import { cancelConnect, connectedTo, connectionState, finishSetup, startConnect, type ConnectView } from "./connect.js";
-import { adminPageFrom, adminUserFrom, ship, ShipError, type LabelRequest, type Ship, type ShipOrder } from "./ship.js";
+import { adminPageFrom, adminUserFrom, ship, ShipError, shipOrigin, type LabelRequest, type Ship, type ShipOrder } from "./ship.js";
 
 /** EmDash's Editor role; Administrators are above it. Lower roles never see Shipping. */
 const EDITOR = 40;
@@ -133,7 +133,7 @@ async function openOrder(hosted: Ship, orderId: string, extra: Partial<OrderView
           } else {
             // Do not fabricate label: null after LABEL_CANCELLED when the refresh fails — an
             // older unresolved label on the order could still be active on hosted Ship.
-            return problemPage(hosted.siteId, "Order changed while opening",
+            return problemPage(hosted.pages, "Order changed while opening",
               refreshError instanceof ShipError ? refreshError.message : "This label was cancelled, and Ship could not reload the order. Try again to see the latest labels.");
           }
         }
@@ -151,7 +151,7 @@ async function openOrder(hosted: Ship, orderId: string, extra: Partial<OrderView
                 labels: order.labels.map(item => item.labelId === refreshedLabel.labelId ? { ...item, status: "cancel_pending" } : item),
               };
             } else if (retryError instanceof ShipError && retryError.code === "LABEL_CANCELLED") {
-              return problemPage(hosted.siteId, "Order changed while opening",
+              return problemPage(hosted.pages, "Order changed while opening",
                 "This label was cancelled while the order was opening. Try again to see the latest labels.");
             }
           }
@@ -159,20 +159,20 @@ async function openOrder(hosted: Ship, orderId: string, extra: Partial<OrderView
       }
     }
   }
-  return orderPage({ order, settings, siteId: hosted.siteId, printUrl, ...extra }, toast);
+  return orderPage({ order, settings, pages: hosted.pages, printUrl, ...extra }, toast);
 }
 
 /** A refusal while on an order's page keeps the page, with Ship's reason and what was typed. */
 async function refused(hosted: Ship, orderId: string, error: ShipError, typed: OrderView["typed"], historyFrom: OrderView["historyFrom"], labelInputError?: OrderView["labelInputError"], version?: number, quoted?: QuotedBuy): Promise<BlockResponse> {
   if (error.code === "RECONNECT") throw error;
-  if (error.code === "NOT_FOUND") return problemPage(hosted.siteId, "Order not at Ship", error.message);
+  if (error.code === "NOT_FOUND") return problemPage(hosted.pages, "Order not at Ship", error.message);
   try {
     const replacement = error.retryTransactionId && version !== undefined ? { transactionId: error.retryTransactionId, version } : undefined;
     const failure = error.code === "CHECK_PITNEY_BOWES" && !replacement
       ? "Open in Ship to check the last label and confirm a replacement there." : error.message;
     return await openOrder(hosted, orderId, { failure, typed, labelInputError, replacement, ...(replacement && quoted ? { quoted } : {}), historyFrom });
   } catch (again) {
-    return problemPage(hosted.siteId, "Ship could not be used", again instanceof ShipError ? again.message : error.message);
+    return problemPage(hosted.pages, "Ship could not be used", again instanceof ShipError ? again.message : error.message);
   }
 }
 
@@ -212,7 +212,13 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
   if (settings.state === "finish_unconfirmed") return unconfirmedPage(isAdmin, settings.checked);
   if (settings.state === "disconnected") return connectPage(isAdmin, settings.failure);
   if (settings.state === "finish_setup") return finishPage(isAdmin, settings.retry);
-  const hosted = ship(ctx, settings.siteId, settings.key, adminPageFrom(route.request?.url), adminUserFrom(user.email));
+  let hosted: Ship;
+  try {
+    hosted = ship(ctx, await shipOrigin(ctx), settings.siteId, settings.key, adminPageFrom(route.request?.url), adminUserFrom(user.email));
+  } catch (error) {
+    if (!(error instanceof ShipError)) ctx.log.error("Ship address not read", { message: error instanceof Error ? error.message : String(error) });
+    return problemPage(null, "Ship could not be used", error instanceof ShipError ? error.message : "Try again in a moment.");
+  }
   const by = typeof user.email === "string" && user.email ? user.email : user.id;
   try {
     if (input.type === "block_action" && input.action_id === "open" && typeof input.value === "string") return await openOrder(hosted, input.value, { historyFrom });
@@ -225,10 +231,10 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
     if (input.type === "block_action" && input.action_id === "history") {
       const before = historyCursor(input.value);
       try {
-        return labelHistoryPage(hosted.siteId, await hosted.labels(before), before);
+        return labelHistoryPage(hosted.pages, await hosted.labels(before), before);
       } catch (error) {
         // Until ship.dinkuskit.com has the label history route, Ship's own page lists them.
-        if (error instanceof ShipError && error.status === 404) return problemPage(hosted.siteId, "Label history is on Ship's page for now", "Ship has not been updated to list labels here yet. Open Ship to see every label.");
+        if (error instanceof ShipError && error.status === 404) return problemPage(hosted.pages, "Label history is on Ship's page for now", "Ship has not been updated to list labels here yet. Open Ship to see every label.");
         throw error;
       }
     }
@@ -305,16 +311,16 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
     // Commerce's "Create shipping label" button went to Ship's own order page, which sent the owner here: open that order.
     if (list.open) return await openOrder(hosted, list.open);
     const from = input.type === "block_action" && input.action_id === "list" ? pageStart(input.value) : 0;
-    return listPage(hosted.siteId, list.orders, list.settings, undefined, from, shared);
+    return listPage(hosted.pages, list.orders, list.settings, undefined, from, shared);
   } catch (error) {
     if (error instanceof ShipError) {
       if (error.code === "RECONNECT") return connectPage(isAdmin, error.message);
       return error.code === "PASS" || error.code === "NETWORK"
-        ? problemPage(hosted.siteId, error.code === "PASS" ? "DinkusKit.com did not sign a pass" : "Ship could not be reached", error.message)
-        : problemPage(hosted.siteId, "Ship could not be used", error.message);
+        ? problemPage(hosted.pages, error.code === "PASS" ? "DinkusKit.com did not sign a pass" : "Ship could not be reached", error.message)
+        : problemPage(hosted.pages, "Ship could not be used", error.message);
     }
     ctx.log.error("Shipping page failed", { message: error instanceof Error ? error.message : String(error) });
-    return problemPage(hosted.siteId, "Something went wrong", "The Shipping page could not finish that. Try again, or open Ship's own page.");
+    return problemPage(hosted.pages, "Something went wrong", "The Shipping page could not finish that. Try again, or open Ship's own page.");
   }
 }
 
