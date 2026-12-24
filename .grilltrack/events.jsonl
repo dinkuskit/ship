@@ -124,3 +124,5 @@
 {"action": "decision_superseded", "at": "2026-11-01T04:28:00+00:00", "data": {"affected": [], "decision_id": "docs-only-slice", "replacement_id": "ship-registry-plugin-001"}, "event_id": "d54f7021-4340-4bb3-8f24-86a1d919ffb2"}
 {"action": "decision_superseded", "at": "2026-11-01T04:28:00+00:00", "data": {"affected": [], "decision_id": "pb-sandbox-contract-001", "replacement_id": "ship-registry-plugin-001"}, "event_id": "0821ce27-3d9b-4d82-a6c6-d01393ad4d32"}
 {"action": "decision_superseded", "at": "2026-11-01T04:28:00+00:00", "data": {"affected": [], "decision_id": "ship-order-sandbox-quotes-001", "replacement_id": "ship-registry-plugin-001"}, "event_id": "2ad8b3fb-e8eb-4a20-ada7-b98d822c2de7"}
+{"action": "decision_proposed", "at": "2026-12-24T15:19:56+00:00", "data": {"decision_id": "ship-self-host-config-001"}, "event_id": "20469d0c-96d7-4416-a147-4ea2624ba793"}
+{"action": "decision_locked", "at": "2026-12-24T15:19:56+00:00", "data": {"decision_id": "ship-self-host-config-001"}, "event_id": "df6aca71-c370-4fcc-b157-888ad94c36a4"}
