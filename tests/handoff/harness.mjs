@@ -206,12 +206,21 @@ export function emailsDue(dir) {
 }
 
 /**
+ * EmDash 1.8+ routes a sandboxed plugin's outbound fetch through the runner's
+ * `httpFetch` option (default: a direct SSRF-safe fetch that bypasses globalThis.fetch,
+ * so the fake below would never see the plugin's calls). The runner is a module-level
+ * singleton shared across stores, so hand it a delegate to the current store's fake.
+ */
+const sandboxHttp = { current: undefined };
+
+/**
  * One EmDash store with the built plugin in the sandbox, and people who sign in to it. `mount` is what a store that
  * mounts the package itself changes in its descriptor (id, allowedHosts, settingsSchema); `shipAt` is where its Ship answers.
  */
 export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", root), mount = {}, shipAt = SHIP }) {
   const manifest = JSON.parse(readFileSync(new URL("manifest.json", build), "utf8")), url = `file:${join(dir, "store.db")}`;
   const plugin = mount.id ?? manifest.id, realFetch = globalThis.fetch, outside = [];
+  const previousSandboxHttp = sandboxHttp.current;
   globalThis.fetch = async (input, init) => {
     const address = new URL(input instanceof Request ? input.url : String(input));
     if (address.hostname === "127.0.0.1") return realFetch(input, init);
@@ -223,15 +232,16 @@ export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", 
     if (address.origin === "https://dinkuskit.com") return await issuer.connect?.(address.pathname, init) ?? Response.json({ error: "not_found" }, { status: 404 });
     throw new Error(`the store reached ${address.href}`);
   };
+  sandboxHttp.current = globalThis.fetch;
   const runtime = await EmDashRuntime.create({
     config: { database: { entrypoint: `handoff-${randomBytes(4).toString("hex")}`, type: "sqlite", config: { url } } },
     siteInfo: { name: "Demo Shop", url: ORIGIN }, plugins: [], createDialect: () => createDialect({ url }), createStorage: null, createScheduler: null,
-    sandboxEnabled: true, createSandboxRunner: options => new WorkerdSandboxRunner(options),
+    sandboxEnabled: true, createSandboxRunner: options => new WorkerdSandboxRunner({ ...options, httpFetch: (...args) => sandboxHttp.current(...args) }),
     sandboxedPluginEntries: [{
       id: plugin, version: manifest.version, code: readFileSync(new URL("plugin.mjs", build), "utf8"), capabilities: manifest.capabilities, allowedHosts: mount.allowedHosts ?? manifest.allowedHosts,
       storage: manifest.storage, hooks: manifest.hooks, routes: manifest.routes, adminPages: manifest.admin.pages, settingsSchema: mount.settingsSchema ?? manifest.admin.settingsSchema,
     }],
-  }).catch(error => { globalThis.fetch = realFetch; throw error; });
+  }).catch(error => { sandboxHttp.current = previousSandboxHttp; globalThis.fetch = realFetch; throw error; });
   const users = createKyselyAdapter(runtime.db), sessions = new Map();
   const server = createServer(async (incoming, outgoing) => {
     const chunks = [];
@@ -288,6 +298,7 @@ export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", 
       await runtime.shutdown?.();
       await runtime.getSandboxRunner()?.terminateAll();
       try { await runtime.db.destroy(); } catch { /* already closed */ }
+      sandboxHttp.current = previousSandboxHttp;
       globalThis.fetch = realFetch;
     },
   };
