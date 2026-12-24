@@ -372,108 +372,68 @@ export function initializeStoreSchema(sql: SqlStorage): void {
   const normOldTracking = `TRIM(OLD.tracking, ${SQL_JS_WS})`;
   const normColCarrier = `UPPER(TRIM(carrier, ${SQL_JS_WS}))`;
   const normColTracking = `TRIM(tracking, ${SQL_JS_WS})`;
-  const mergeNewSpansSql = `
-    INSERT OR REPLACE INTO track_cancelled_spans (order_id, carrier, tracking, start_at, end_at)
+  // The two span tables differ only in the version column, so one template writes the SQL for both.
+  const spanTables = [{ table: "track_cancelled_spans", versioned: false }, { table: "ver_cancelled_spans", versioned: true }];
+  const mergeNewSpansSql = spanTables.map(({ table, versioned }) => {
+    const sameSpan = `order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}${versioned ? " AND version = NEW.version" : ""}`;
+    return `
+    INSERT OR REPLACE INTO ${table} (order_id, carrier, tracking, ${versioned ? "version, " : ""}start_at, end_at)
     VALUES (
-      NEW.order_id, ${normNewCarrier}, ${normNewTracking},
+      NEW.order_id, ${normNewCarrier}, ${normNewTracking},${versioned ? " NEW.version," : ""}
       COALESCE(
         (SELECT CASE WHEN end_at IS NULL OR end_at >= NEW.created_at THEN start_at ELSE NEW.created_at END
-          FROM track_cancelled_spans
-          WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+          FROM ${table}
+          WHERE ${sameSpan}
             AND start_at <= NEW.created_at
           ORDER BY start_at DESC LIMIT 1),
         NEW.created_at
       ),
       CASE
         WHEN NEW.cancelled_at IS NULL THEN NULL
-        WHEN (SELECT CASE WHEN end_at IS NULL THEN 1 ELSE 0 END FROM track_cancelled_spans
-               WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+        WHEN (SELECT CASE WHEN end_at IS NULL THEN 1 ELSE 0 END FROM ${table}
+               WHERE ${sameSpan}
                  AND start_at <= NEW.cancelled_at
                ORDER BY start_at DESC LIMIT 1) = 1 THEN NULL
         ELSE COALESCE(
-          (SELECT CASE WHEN end_at > NEW.cancelled_at THEN end_at ELSE NEW.cancelled_at END FROM track_cancelled_spans
-            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+          (SELECT CASE WHEN end_at > NEW.cancelled_at THEN end_at ELSE NEW.cancelled_at END FROM ${table}
+            WHERE ${sameSpan}
               AND start_at <= NEW.cancelled_at
             ORDER BY start_at DESC LIMIT 1),
           NEW.cancelled_at
         )
       END
     );
-    DELETE FROM track_cancelled_spans
-    WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+    DELETE FROM ${table}
+    WHERE ${sameSpan}
       AND start_at > (
-        SELECT start_at FROM track_cancelled_spans
-          WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+        SELECT start_at FROM ${table}
+          WHERE ${sameSpan}
             AND start_at <= NEW.created_at
           ORDER BY start_at DESC LIMIT 1
       )
       AND (
-        (SELECT end_at FROM track_cancelled_spans
-          WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+        (SELECT end_at FROM ${table}
+          WHERE ${sameSpan}
             AND start_at <= NEW.created_at
           ORDER BY start_at DESC LIMIT 1) IS NULL
         OR start_at <= (
-          SELECT end_at FROM track_cancelled_spans
-            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking}
+          SELECT end_at FROM ${table}
+            WHERE ${sameSpan}
               AND start_at <= NEW.created_at
             ORDER BY start_at DESC LIMIT 1
         )
-      );
-    INSERT OR REPLACE INTO ver_cancelled_spans (order_id, carrier, tracking, version, start_at, end_at)
-    VALUES (
-      NEW.order_id, ${normNewCarrier}, ${normNewTracking}, NEW.version,
-      COALESCE(
-        (SELECT CASE WHEN end_at IS NULL OR end_at >= NEW.created_at THEN start_at ELSE NEW.created_at END
-          FROM ver_cancelled_spans
-          WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-            AND start_at <= NEW.created_at
-          ORDER BY start_at DESC LIMIT 1),
-        NEW.created_at
-      ),
-      CASE
-        WHEN NEW.cancelled_at IS NULL THEN NULL
-        WHEN (SELECT CASE WHEN end_at IS NULL THEN 1 ELSE 0 END FROM ver_cancelled_spans
-               WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-                 AND start_at <= NEW.cancelled_at
-               ORDER BY start_at DESC LIMIT 1) = 1 THEN NULL
-        ELSE COALESCE(
-          (SELECT CASE WHEN end_at > NEW.cancelled_at THEN end_at ELSE NEW.cancelled_at END FROM ver_cancelled_spans
-            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-              AND start_at <= NEW.cancelled_at
-            ORDER BY start_at DESC LIMIT 1),
-          NEW.cancelled_at
-        )
-      END
-    );
-    DELETE FROM ver_cancelled_spans
-    WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-      AND start_at > (
-        SELECT start_at FROM ver_cancelled_spans
-          WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-            AND start_at <= NEW.created_at
-          ORDER BY start_at DESC LIMIT 1
-      )
-      AND (
-        (SELECT end_at FROM ver_cancelled_spans
-          WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-            AND start_at <= NEW.created_at
-          ORDER BY start_at DESC LIMIT 1) IS NULL
-        OR start_at <= (
-          SELECT end_at FROM ver_cancelled_spans
-            WHERE order_id = NEW.order_id AND carrier = ${normNewCarrier} AND tracking = ${normNewTracking} AND version = NEW.version
-              AND start_at <= NEW.created_at
-            ORDER BY start_at DESC LIMIT 1
-        )
-      );
-  `;
+      );`;
+  }).join("");
   const rebuildSpansForSql = (ref: "OLD" | "NEW") => {
     const cExpr = ref === "OLD" ? normOldCarrier : normNewCarrier;
     const tExpr = ref === "OLD" ? normOldTracking : normNewTracking;
-    return `
-      DELETE FROM track_cancelled_spans
-        WHERE order_id = ${ref}.order_id AND carrier = ${cExpr} AND tracking = ${tExpr};
-      INSERT INTO track_cancelled_spans (order_id, carrier, tracking, start_at, end_at)
-      SELECT ${ref}.order_id, ${cExpr}, ${tExpr},
+    return spanTables.map(({ table, versioned }) => {
+      const sameVersion = versioned ? ` AND version = ${ref}.version` : "";
+      return `
+      DELETE FROM ${table}
+        WHERE order_id = ${ref}.order_id AND carrier = ${cExpr} AND tracking = ${tExpr}${sameVersion};
+      INSERT INTO ${table} (order_id, carrier, tracking, ${versioned ? "version, " : ""}start_at, end_at)
+      SELECT ${ref}.order_id, ${cExpr}, ${tExpr},${versioned ? ` ${ref}.version,` : ""}
         MIN(s), CASE WHEN MAX(e) = char(1114111) THEN NULL ELSE MAX(e) END
       FROM (
         SELECT s, e,
@@ -485,55 +445,28 @@ export function initializeStoreSchema(sql: SqlStorage): void {
           FROM (
             SELECT created_at AS s, COALESCE(cancelled_at, char(1114111)) AS e
             FROM labels
-            WHERE order_id = ${ref}.order_id AND ${normColCarrier} = ${cExpr} AND ${normColTracking} = ${tExpr}
+            WHERE order_id = ${ref}.order_id AND ${normColCarrier} = ${cExpr} AND ${normColTracking} = ${tExpr}${sameVersion}
               AND status = 'cancelled' AND (cancelled_at IS NULL OR cancelled_at >= created_at)
           )
         )
       )
-      GROUP BY grp;
-      DELETE FROM ver_cancelled_spans
-        WHERE order_id = ${ref}.order_id AND carrier = ${cExpr} AND tracking = ${tExpr} AND version = ${ref}.version;
-      INSERT INTO ver_cancelled_spans (order_id, carrier, tracking, version, start_at, end_at)
-      SELECT ${ref}.order_id, ${cExpr}, ${tExpr}, ${ref}.version,
-        MIN(s), CASE WHEN MAX(e) = char(1114111) THEN NULL ELSE MAX(e) END
-      FROM (
-        SELECT s, e,
-          SUM(CASE WHEN prev_max_e IS NULL OR s > prev_max_e THEN 1 ELSE 0 END)
-            OVER (ORDER BY s ASC, e DESC ROWS UNBOUNDED PRECEDING) AS grp
-        FROM (
-          SELECT s, e,
-            MAX(e) OVER (ORDER BY s ASC, e DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_max_e
-          FROM (
-            SELECT created_at AS s, COALESCE(cancelled_at, char(1114111)) AS e
-            FROM labels
-            WHERE order_id = ${ref}.order_id AND ${normColCarrier} = ${cExpr} AND ${normColTracking} = ${tExpr}
-              AND version = ${ref}.version AND status = 'cancelled' AND (cancelled_at IS NULL OR cancelled_at >= created_at)
-          )
-        )
-      )
-      GROUP BY grp;
-    `;
+      GROUP BY grp;`;
+    }).join("");
   };
 
-  sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_ai_track AFTER INSERT ON labels BEGIN
-    INSERT OR REPLACE INTO track_labels (label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at)
+  const trackLabelSql = `    INSERT OR REPLACE INTO track_labels (label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at)
     VALUES (NEW.label_id, NEW.order_id, ${normNewCarrier}, ${normNewTracking}, NEW.status, NEW.version, NEW.created_at, NEW.cancelled_at);
     UPDATE bound_label_events
       SET deliverable = CASE
         WHEN NEW.status = 'bought'
           AND EXISTS (SELECT 1 FROM label_events WHERE event_id = bound_label_events.event_id AND acked_at IS NULL AND retired = 0 AND held = 0)
         THEN 1 ELSE 0 END
-      WHERE label_id = NEW.label_id;
+      WHERE label_id = NEW.label_id;`;
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_ai_track AFTER INSERT ON labels BEGIN
+${trackLabelSql}
   END`);
   sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_au_track AFTER UPDATE OF status, cancelled_at, carrier, tracking, version, created_at ON labels BEGIN
-    INSERT OR REPLACE INTO track_labels (label_id, order_id, carrier, tracking, status, version, created_at, cancelled_at)
-    VALUES (NEW.label_id, NEW.order_id, ${normNewCarrier}, ${normNewTracking}, NEW.status, NEW.version, NEW.created_at, NEW.cancelled_at);
-    UPDATE bound_label_events
-      SET deliverable = CASE
-        WHEN NEW.status = 'bought'
-          AND EXISTS (SELECT 1 FROM label_events WHERE event_id = bound_label_events.event_id AND acked_at IS NULL AND retired = 0 AND held = 0)
-        THEN 1 ELSE 0 END
-      WHERE label_id = NEW.label_id;
+${trackLabelSql}
   END`);
   sql.exec(`CREATE TRIGGER IF NOT EXISTS labels_ad_track AFTER DELETE ON labels BEGIN
     DELETE FROM track_labels WHERE label_id = OLD.label_id;
@@ -560,27 +493,21 @@ export function initializeStoreSchema(sql: SqlStorage): void {
   sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_order AFTER INSERT ON label_events BEGIN
     INSERT OR IGNORE INTO order_event_index (order_id, seq) VALUES (NEW.order_id, NEW.seq);
   END`);
-  sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_bound AFTER INSERT ON label_events
-    WHEN NEW.label_id IS NOT NULL AND substr(NEW.label_id, 1, 7) != 'record_' BEGIN
-    INSERT OR REPLACE INTO bound_label_events (label_id, event_id, seq, acked, deliverable)
+  const boundEventSql = `    INSERT OR REPLACE INTO bound_label_events (label_id, event_id, seq, acked, deliverable)
     VALUES (
       NEW.label_id, NEW.event_id, NEW.seq,
       CASE WHEN NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired') THEN 1 ELSE 0 END,
       CASE WHEN NEW.acked_at IS NULL AND NEW.retired = 0 AND NEW.held = 0
              AND EXISTS (SELECT 1 FROM labels WHERE label_id = NEW.label_id AND status = 'bought')
            THEN 1 ELSE 0 END
-    );
+    );`;
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_bound AFTER INSERT ON label_events
+    WHEN NEW.label_id IS NOT NULL AND substr(NEW.label_id, 1, 7) != 'record_' BEGIN
+${boundEventSql}
   END`);
   sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_au_bound AFTER UPDATE OF acked_at, retired, held, label_id ON label_events
     WHEN NEW.label_id IS NOT NULL AND substr(NEW.label_id, 1, 7) != 'record_' BEGIN
-    INSERT OR REPLACE INTO bound_label_events (label_id, event_id, seq, acked, deliverable)
-    VALUES (
-      NEW.label_id, NEW.event_id, NEW.seq,
-      CASE WHEN NEW.acked_at IS NOT NULL AND NEW.acked_at NOT IN ('held', 'retired') THEN 1 ELSE 0 END,
-      CASE WHEN NEW.acked_at IS NULL AND NEW.retired = 0 AND NEW.held = 0
-             AND EXISTS (SELECT 1 FROM labels WHERE label_id = NEW.label_id AND status = 'bought')
-           THEN 1 ELSE 0 END
-    );
+${boundEventSql}
   END`);
   sql.exec(`CREATE TRIGGER IF NOT EXISTS label_events_ai_unbound_acked AFTER INSERT ON label_events
     WHEN (NEW.label_id IS NULL OR substr(NEW.label_id, 1, 7) = 'record_')
