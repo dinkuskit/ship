@@ -6,7 +6,7 @@ import {
 } from "./pages.js";
 import { settingsAdmin } from "./settings.js";
 import { cancelConnect, connectedTo, connectionState, finishSetup, startConnect, type ConnectView } from "./connect.js";
-import { adminPageFrom, adminUserFrom, ship, ShipError, shipOrigin, type LabelRequest, type Ship, type ShipOrder } from "./ship.js";
+import { adminPageFrom, adminUserFrom, errorText, ship, ShipError, shipOrigin, type LabelRequest, type Ship, type ShipOrder } from "./ship.js";
 
 /** EmDash's Editor role; Administrators are above it. Lower roles never see Shipping. */
 const EDITOR = 40;
@@ -206,7 +206,7 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
       : connect === "cancel_connect" && isAdmin ? await cancelConnect(ctx)
       : await connectionState(ctx, connect === "check");
   } catch (error) {
-    ctx.log.error("Connect failed", { message: error instanceof Error ? error.message : String(error) });
+    ctx.log.error("Connect failed", { message: errorText(error) });
     return connectPage(isAdmin, "Connect could not finish. Try again in a moment.");
   }
   if (settings.state === "pending") return pendingPage(settings.verificationUri, settings.checked);
@@ -217,7 +217,7 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
   try {
     hosted = ship(ctx, await shipOrigin(ctx), settings.siteId, settings.key, adminPageFrom(route.request?.url), adminUserFrom(user.email));
   } catch (error) {
-    if (!(error instanceof ShipError)) ctx.log.error("Ship address not read", { message: error instanceof Error ? error.message : String(error) });
+    if (!(error instanceof ShipError)) ctx.log.error("Ship address not read", { message: errorText(error) });
     return problemPage(null, "Ship could not be used", error instanceof ShipError ? error.message : "Try again in a moment.");
   }
   const by = typeof user.email === "string" && user.email ? user.email : user.id;
@@ -320,7 +320,7 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
         ? problemPage(hosted.pages, error.code === "PASS" ? "DinkusKit.com did not sign a pass" : "Ship could not be reached", error.message)
         : problemPage(hosted.pages, "Ship could not be used", error.message);
     }
-    ctx.log.error("Shipping page failed", { message: error instanceof Error ? error.message : String(error) });
+    ctx.log.error("Shipping page failed", { message: errorText(error) });
     return problemPage(hosted.pages, "Something went wrong", "The Shipping page could not finish that. Try again, or open Ship's own page.");
   }
 }

@@ -1,4 +1,5 @@
 import { pluginResponse, type PluginContext, type PluginResponse } from "emdash/plugin";
+import { jsonPost } from "./ship.js";
 
 /**
  * Connect to DinkusKit (store-connect-per-plugin-key-080, store-connect-flow-081): an Administrator
@@ -133,9 +134,7 @@ export async function connectionState(ctx: PluginContext, press = false): Promis
   if (!press && Date.now() < control.nextPollAt) return waiting();
   let response: Response, body: Record<string, unknown>;
   try {
-    response = await ctx.http!.fetch(`${CONNECT_URL}/token`, { method: "POST", cache: "no-store", redirect: "error",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({ client_id: CLIENT_ID, connection_id: control.receipt.connection_id, code_verifier: value.flow.verifier }) });
+    response = await ctx.http!.fetch(`${CONNECT_URL}/token`, jsonPost({ client_id: CLIENT_ID, connection_id: control.receipt.connection_id, code_verifier: value.flow.verifier }));
     body = await response.json() as Record<string, unknown>;
   } catch {
     return waiting(press && value.flow.finishing === true);
@@ -165,9 +164,7 @@ async function joinable(ctx: PluginContext): Promise<boolean> {
   const origin = siteOrigin(ctx), id = installedId(ctx);
   if (!origin || !id || !ctx.http) return false;
   try {
-    const response = await ctx.http.fetch(LOOKUP_URL, { method: "POST", cache: "no-store", redirect: "error",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({ protocol_version: 2, client_id: CLIENT_ID, service: SERVICE, site_origin: origin, callback_uri: callbackUri(origin, id) }) });
+    const response = await ctx.http.fetch(LOOKUP_URL, jsonPost({ protocol_version: 2, client_id: CLIENT_ID, service: SERVICE, site_origin: origin, callback_uri: callbackUri(origin, id) }));
     return response.ok && (await response.json() as { finish_setup?: unknown })?.finish_setup === true;
   } catch {
     return false;
@@ -192,9 +189,7 @@ export async function finishSetup(ctx: PluginContext): Promise<ConnectView> {
   const { flowId, verifier, receipt } = begun;
   let response: Response, body: Record<string, unknown>;
   try {
-    response = await ctx.http!.fetch(FINISH_URL, { method: "POST", cache: "no-store", redirect: "error",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({ client_id: CLIENT_ID, connection_id: receipt.connection_id, code_verifier: verifier }) });
+    response = await ctx.http!.fetch(FINISH_URL, jsonPost({ client_id: CLIENT_ID, connection_id: receipt.connection_id, code_verifier: verifier }));
     body = await response.json() as Record<string, unknown>;
   } catch {
     // Keep the waiting attempt: a lost reply says nothing about whether the owner needs to approve.
@@ -232,10 +227,8 @@ async function begin(ctx: PluginContext, finishing = false): Promise<ConnectView
   const verifier = base64url(crypto.getRandomValues(new Uint8Array(32))), challenge = await sha256(verifier), callback = callbackUri(origin, id);
   let response: Response, body: Record<string, unknown>;
   try {
-    response = await ctx.http.fetch(CONNECT_URL, { method: "POST", cache: "no-store", redirect: "error",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({ protocol_version: 2, client_id: CLIENT_ID, service: SERVICE, site_origin: origin,
-        callback_uri: callback, code_challenge: challenge, code_challenge_method: "S256" }) });
+    response = await ctx.http.fetch(CONNECT_URL, jsonPost({ protocol_version: 2, client_id: CLIENT_ID, service: SERVICE, site_origin: origin,
+      callback_uri: callback, code_challenge: challenge, code_challenge_method: "S256" }));
     body = await response.json() as Record<string, unknown>;
   } catch {
     return { state: "disconnected", failure: "DinkusKit.com could not be reached. Try again in a moment." };
@@ -274,9 +267,7 @@ async function begin(ctx: PluginContext, finishing = false): Promise<ConnectView
 export async function connectedTo(ctx: PluginContext, siteId: string, key: string): Promise<ConnectedTo | null> {
   if (!ctx.http) return null;
   try {
-    const traded = await ctx.http.fetch(PASSES_URL, { method: "POST", cache: "no-store", redirect: "error",
-      headers: { accept: "application/json", authorization: `Bearer ${key}`, "content-type": "application/json" },
-      body: JSON.stringify({ site_id: siteId, scope: "store:connection", audience: "dinkuskit" }) });
+    const traded = await ctx.http.fetch(PASSES_URL, jsonPost({ site_id: siteId, scope: "store:connection", audience: "dinkuskit" }, key));
     const pass = traded.ok ? (await traded.json() as { access_token?: unknown })?.access_token : undefined;
     if (!safe(pass, 16384)) return null;
     const read = await ctx.http.fetch(STORE_CONNECTION_URL, { method: "GET", cache: "no-store", redirect: "error",
@@ -299,9 +290,7 @@ export async function cancelKey(ctx: PluginContext): Promise<boolean> {
   const connected = connectedIn((await saved(ctx)).value);
   if (connected?.state !== "connected" || !ctx.http) return false;
   try {
-    const response = await ctx.http.fetch(KEY_CANCEL_URL, { method: "POST", cache: "no-store", redirect: "error",
-      headers: { accept: "application/json", authorization: `Bearer ${connected.key}`, "content-type": "application/json" },
-      body: JSON.stringify({ site_id: connected.siteId }) });
+    const response = await ctx.http.fetch(KEY_CANCEL_URL, jsonPost({ site_id: connected.siteId }, connected.key));
     return response.ok;
   } catch {
     return false;

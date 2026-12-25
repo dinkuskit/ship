@@ -166,16 +166,22 @@ const PASS_REFUSALS: Record<string, string> = {
   rate_limited: "DinkusKit.com is busy with this store's passes. Try again in a minute.",
 };
 
+/** A JSON POST to DinkusKit.com: never cached, never redirected, and signed with `bearer` when the call has one. */
+export const jsonPost = (body: unknown, bearer?: string): RequestInit => ({
+  method: "POST", cache: "no-store", redirect: "error",
+  headers: { accept: "application/json", "content-type": "application/json", ...(bearer === undefined ? {} : { authorization: `Bearer ${bearer}` }) },
+  body: JSON.stringify(body),
+});
+
+/** What a caught value says, for the log. */
+export const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
+
 /** Trades the store key for a fresh pass for one scope at DinkusKit.com's one fixed address. */
 export async function tradeStoreKey(ctx: PluginContext, siteId: string, key: string, scope: Scope = SCOPE): Promise<string> {
   if (!ctx.http) throw new ShipError("NETWORK", "This plugin was installed without network access, so it cannot reach DinkusKit.com.");
   let response: Response;
   try {
-    response = await ctx.http.fetch(STORE_PASSES_URL, {
-      method: "POST", cache: "no-store", redirect: "error",
-      headers: { accept: "application/json", authorization: `Bearer ${key}`, "content-type": "application/json" },
-      body: JSON.stringify({ site_id: siteId, scope, audience: AUDIENCE }),
-    });
+    response = await ctx.http.fetch(STORE_PASSES_URL, jsonPost({ site_id: siteId, scope, audience: AUDIENCE }, key));
   } catch {
     throw new ShipError("NETWORK", "DinkusKit.com could not be reached. Try again in a moment.");
   }

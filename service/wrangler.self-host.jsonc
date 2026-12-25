@@ -10,6 +10,9 @@
   "preview_urls": false,
   // CHANGE: a hostname on a domain in your Cloudflare account.
   "routes": [{ "pattern": "ship.example.com", "custom_domain": true }],
+  // A smaller Worker to upload; the source maps keep names and lines readable in error logs.
+  "minify": true,
+  "upload_source_maps": true,
   "observability": { "enabled": true, "head_sampling_rate": 0.1 },
   "durable_objects": { "bindings": [
     { "name": "SHIP_STORES", "class_name": "StoreShipping" },
