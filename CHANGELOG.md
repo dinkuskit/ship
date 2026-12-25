@@ -1,5 +1,21 @@
 # @dinkuskit/ship
 
+## 0.5.0
+
+### Minor Changes
+
+- [#136](https://github.com/dinkuskit/ship/pull/136) [`86f2497`](https://github.com/dinkuskit/ship/commit/86f2497fd74fbe049f02ef6d5a51d4f692784db9) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Ship connects to DinkusKit.com on its own, with no other plugin connected first, and has a private `sync` route that lets the store's own code hand paid orders to Ship and bought labels back to Commerce with Ship's own store key. Repeated, late and out-of-order handoffs change nothing twice, and Ship being down never stops a sale. The Store emails plugin sends the one shipping email: Ship no longer gets the shopper's email address through the handoff.
+
+- [#139](https://github.com/dinkuskit/ship/pull/139) [`886820a`](https://github.com/dinkuskit/ship/commit/886820ac465ac689857533bdd666d9f078b860ad) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - A store that mounts Ship from npm in its own code can now use a Ship service on its own Cloudflare account, by declaring and saving a `serviceOrigin` setting. Registry installs are unchanged: they have no such setting and always use ship.dinkuskit.com. The steps are in docs/self-hosting.md.
+
+### Patch Changes
+
+- [#140](https://github.com/dinkuskit/ship/pull/140) [`afffa20`](https://github.com/dinkuskit/ship/commit/afffa20b9e25eb0d2fa6d323c604c0299bb27280) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Upgrade EmDash dependencies to 1.8.0.
+
+- [#144](https://github.com/dinkuskit/ship/pull/144) [`6b9fa21`](https://github.com/dinkuskit/ship/commit/6b9fa2125668e633c545eadc064ab63a7ffe59d4) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Reduce the hosted service Worker bundle by 41% (342 KB to 202 KB raw, -26.9% gzip), trim the plugin sandbox bundle by 991 bytes, and speed up `GET /v1/admin/orders` p50 by 18.6% (p95 by 41.4%).
+
+- [#142](https://github.com/dinkuskit/ship/pull/142) [`5e0bdc8`](https://github.com/dinkuskit/ship/commit/5e0bdc8b5fa7fb14f964bc4695c50a2e76d41800) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Three ways a store could pay for a second label are closed in hosted Ship, and the plugin keeps replacement recovery working for unverified purchases past 24 hours. A label USPS shows in transit, out for delivery or delivered can no longer be cancelled. A label Pitney Bowes sold is recorded from its shipment id, tracking number and price even when its PDF link is missing or on a host Ship does not open. Ship looks up a purchase whose answer was lost by itself while Pitney Bowes can still answer (24 hours); after that a missing label counts as unknown (`LAST_LABEL_UNVERIFIED`), and both Ship's order page and the plugin's Shipping page require explicit confirmation that the owner checked their Pitney Bowes transactions before buying again. Replaced transaction ids are kept. Existing stores gain three columns and one table, with no change to saved rows.
+
 ## 0.4.0
 
 ### Minor Changes
