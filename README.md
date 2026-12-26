@@ -13,9 +13,8 @@ Two parts live here:
   tab) and Cancel label. It keeps no label data: every click reads from, or buys
   through, hosted Ship, so the two can never disagree. Its private `sync` route
   is how the store's own code hands paid orders to Ship and bought labels back
-  to Commerce ([the handoff contract](docs/contracts/ship-sync-v1.md)). GrillTrack
-  `ship-registry-plugin-001`, [the decision](docs/decisions/ship-registry-plugin.md),
-  [the wire contract](docs/contracts/ship-plugin-v1.md).
+  to Commerce. See the [handoff contract](docs/contracts/ship-sync-v1.md) and
+  the [plugin wire contract](docs/contracts/ship-plugin-v1.md).
 - **The hosted Ship service** ([`service/`](service/README.md)): the Cloudflare
   Worker behind ship.dinkuskit.com. It takes the store's orders, buys, keeps and
   cancels labels, and serves the owner's own pages
@@ -34,15 +33,24 @@ plugin connected first; its intake accepts Commerce orders, and external order
 intake still needs a focused design and proof. The direction does not
 widen the current provider scope or authorize unattended label purchases.
 
-## Status
+## Status and installation
 
-Released: the Ship plugin `dinkus-ship@0.2.0` on the EmDash Registry, 21 Oct
-2026 ([release](https://github.com/dinkuskit/ship/releases/tag/v0.2.0),
-[changes](CHANGELOG.md)). Its beta, `dinkus-ship-beta@0.2.0-beta.1`, passed all
-eight live test journeys on the beta store, including both ship paths ("Buy a
-label in the store admin" and "Buy and ship" on ship.dinkuskit.com), in
-[run 18](https://github.com/saariuslystoned/SaariusSkills/actions/runs/39533111037)
-on 21 Oct 2026.
+Ship [0.5.0](CHANGELOG.md) is available as `dinkus-ship` in the EmDash Registry
+and `@dinkuskit/ship` on npm. For hosted Ship, install **DinkusKit Ship** from
+the Registry and open **Store > Shipments** to connect.
+
+If you manage the store's EmDash configuration in code, install the package
+instead:
+
+```sh
+npm install @dinkuskit/ship
+# or
+pnpm add @dinkuskit/ship
+```
+
+The package exports a sandboxed plugin descriptor, not the hosted service.
+To use your own service, follow the [self-hosting guide](docs/self-hosting.md)
+to mount the plugin with the correct ID and allowed hosts.
 
 Hosted Ship runs on the Pitney Bowes sandbox: labels are sandbox labels and
 nothing is charged. Live postage is not on yet
@@ -108,10 +116,8 @@ the playground and developer-only test tools. Beta and stable plugin artifacts
 do not include those developer preview controls.
 
 DinkusKit plugins ship as EmDash Registry plugins: sandboxed and installed from
-the plugin Registry. The Registry build is the supported product. The old
-local sandbox test plugin that used to live in this directory was removed when
-the real plugin was built (decision 7 of `ship-registry-plugin-001`); its dated
-proofs stay under `proof/` as history.
+the plugin Registry. An npm installation mounts the same sandboxed plugin
+from the store's configuration. Use one installation method per store.
 
 ## Decisions and history
 
@@ -123,7 +129,6 @@ proofs stay under `proof/` as history.
 - [Minimal Commerce–Ship contract](docs/contracts/commerce-ship-v1.md)
 - [Vendor, account, and funding brief](docs/decisions/vendor-account-funding-brief.md)
 - [Public citations](docs/CITATIONS.md)
-- GrillTrack ledger: [`.grilltrack/ledger.json`](.grilltrack/ledger.json)
 
 Commerce owns merchant-configured checkout shipping charges and manual
 fulfillment. Ship owns labels. Ship cannot depend on Inventory. Paid Commerce
