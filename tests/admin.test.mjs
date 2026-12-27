@@ -594,6 +594,25 @@ test("opening an order shows the form with the items plus box weight, then price
   assert.ok(bought.blocks.some(block => block.type === "form"));
 });
 
+test("prices for the previous order version cannot become a Buy label form for the corrected order", async () => {
+  const h = host({ ship: {
+    "POST /v1/admin/orders/order%3Aabc/prices": body => Response.json({ prices: { GA: body.version === 1 ? 510 : 810, PM: null, EM: null } }),
+    "GET /v1/admin/orders/order%3Aabc": { order: order({ version: 2 }), settings },
+  } });
+  const values = { boxId: "box_small", weightOz: "30.5", kind: "sandbox" };
+  const changed = await h.page({ type: "form_submit", action_id: "prices:1:order%3Aabc", values });
+  const form = changed.blocks.find(block => block.type === "form");
+  assert.equal(form.submit.action_id, "prices:2:order%3Aabc");
+  assert.match(text(changed), /order changed in Commerce/);
+  assert.doesNotMatch(text(changed), /\$5\.10|Buy label/);
+  assert.equal(form.fields.find(field => field.action_id === "weightOz").initial_value, "30.5");
+
+  const fresh = await h.page({ type: "form_submit", action_id: form.submit.action_id, values });
+  assert.match(text(fresh), /\$8\.10/);
+  assert.match(fresh.blocks.find(block => block.type === "form").submit.action_id, /^buy:2:/);
+  assert.ok(!h.calls.some(call => call.url.endsWith("/labels")));
+});
+
 test("a labelled order shows the label with a five-minute print link and a guarded Cancel", async () => {
   const h = host({ ship: {
     "GET /v1/admin/orders/order%3Aabc": { order: order({ label: label(), labels: [label()] }), settings },

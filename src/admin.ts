@@ -285,7 +285,7 @@ export async function shippingAdmin(route: SandboxedRouteContext, ctx: PluginCon
           // A practice label asks Pitney Bowes nothing, so there is nothing to quote: straight to the buy step.
           if (request.kind === "practice") return await openOrder(hosted, found.orderId, { typed, historyFrom });
           const prices = await hosted.prices(found.orderId, request);
-          return await openOrder(hosted, found.orderId, { prices, typed, historyFrom });
+          return await openOrder(hosted, found.orderId, { quote: { version: found.version, prices }, typed, historyFrom });
         }
         if (typed.kind === "sandbox") request.kind = "sandbox";
         if (found.transactionId) {

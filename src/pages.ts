@@ -19,7 +19,7 @@ export type Toast = BlockResponse["toast"];
 export interface OrderView {
   order: ShipOrder; settings: ShipSettings; pages: ShipPages | null;
   /** Prices Ship quoted for the typed box and weight, when "See prices" was pressed. */
-  prices?: Prices;
+  quote?: { version: number; prices: Prices };
   /** Quoted package and services preserved across a missing-purchase confirmation refusal. */
   quoted?: QuotedBuy;
   /** What the owner typed, kept across a refusal or a quote. */
@@ -293,8 +293,8 @@ export function quotedDefault(prices: Prices | undefined, typedService: string |
 function labelForm(view: OrderView): Block[] {
   const { order, settings, typed = {} } = view;
   const selectedBox = settings.boxes.find(candidate => candidate.boxId === typed.boxId);
-  const boxUnavailable = view.prices !== undefined && typed.boxId !== undefined && !selectedBox;
-  const prices = boxUnavailable ? undefined : view.prices;
+  const boxUnavailable = view.quote !== undefined && typed.boxId !== undefined && !selectedBox;
+  const prices = boxUnavailable ? undefined : view.quote?.prices;
   const box = selectedBox ?? settings.boxes[0]!;
   const packed = typed.weightOz ?? Math.round((order.itemsWeightOz + box.weightOz) * 10) / 10;
   const weightValue = Math.max(0.1, Math.min(MAX_WEIGHT_OZ, packed));
@@ -367,6 +367,10 @@ function labelForm(view: OrderView): Block[] {
  */
 export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
   const { order, settings, pages } = view;
+  // The order is read again after See prices. Never attach the old rates to a new Buy label action.
+  if (view.quote && view.quote.version !== order.version) {
+    view = { ...view, quote: undefined, failure: "The order changed in Commerce. Check the updated details and get new prices before buying a label." };
+  }
   const label = order.label;
   const pendingCancels = order.labels.filter(item => item.status === "cancel_pending");
   const quantity = order.lines.reduce((sum, line) => sum + line.quantity, 0);
