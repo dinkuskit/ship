@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { deliveryFromScan, scanTime, TRACKING_NUMBER, type Delivery } from "./delivery.js";
+import { ServiceError } from "./errors.js";
+import { assertSite, servesAnyStore } from "./isolation.js";
 import { pitneyConfig, trackParcel } from "./pitney.js";
 import type { StoreShipping } from "./store.js";
 
@@ -134,10 +136,15 @@ export async function handleTrackingWebhook(request: Request, env: Env): Promise
     try {
       const where = await trackingIndex(env).find(parsed.tracking);
       if (!where) { responses.push({ statusCode: 404, errors: [{ message: "not a label Ship sold" }] }); continue; }
+      assertSite(env, where.site);
       const recorded = parsed.delivery === null ? true : await recordDelivery(env, where, parsed.delivery);
       responses.push(recorded ? { statusCode: 200, errors: [] } : { statusCode: 404, errors: [{ message: "label not found" }] });
-    } catch {
-      responses.push({ statusCode: 500, errors: [{ message: "could not record this event" }] });
+    } catch (error) {
+      if (error instanceof ServiceError) {
+        responses.push({ statusCode: error.status, errors: [{ message: error.message }] });
+      } else {
+        responses.push({ statusCode: 500, errors: [{ message: "could not record this event" }] });
+      }
     }
   }
   return json({ responses }, 200, echo);
@@ -154,8 +161,18 @@ export async function checkDeliveries(env: Env): Promise<{ asked: number; moved:
   const config = pitneyConfig(env);
   const result = { asked: 0, moved: 0, failed: 0 };
   if (!config) return result;
+  try {
+    if (!servesAnyStore(env)) return result;
+  } catch {
+    return result;
+  }
   const index = trackingIndex(env);
   for (const entry of await index.due()) {
+    try {
+      assertSite(env, entry.site);
+    } catch {
+      continue;
+    }
     await index.touch(entry.tracking);
     let delivery: Delivery | null;
     try {

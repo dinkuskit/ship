@@ -24,7 +24,8 @@
   // this file does not mention, so listing them (even empty) would overwrite the
   // live values. The live Worker's vars (ACCOUNT_ISSUER, ACCOUNT_AUDIENCE,
   // ACCOUNT_JWKS_URL, ACCOUNT_SIGNIN_URL, ACCOUNT_TOKEN_URL, PB_ENVIRONMENT,
-  // PB_DEVELOPER_ID, SHIP_EMAIL_FROM) are set in the Cloudflare dashboard; see
+  // PB_DEVELOPER_ID, SHIP_EMAIL_FROM, and SHIP_STORE_IDS="*" on hosted ship.dinkuskit.com
+  // since unset fails closed) are set in the Cloudflare dashboard; see
   // README.md "Deploy settings". Local dev and tests supply their own bindings.
   "send_email": [{ "name": "EMAIL" }],
   // The daily tracking check: Track a Parcel for live labels not yet delivered (ship-tracking-001).

@@ -8,9 +8,12 @@ const audience = "dinkus-ship";
 let site: string;
 let issuer: string;
 let sign: (claims?: { site?: unknown; scope?: string; audience?: string; age?: number }) => Promise<string>;
-const configured = () => ({ ...env, ACCOUNT_ISSUER: issuer, ACCOUNT_AUDIENCE: audience, ACCOUNT_JWKS_URL: `${issuer}/jwks` }) as unknown as Env;
+let prevStoreIds: string | undefined;
+const configured = () => ({ ...env, ACCOUNT_ISSUER: issuer, ACCOUNT_AUDIENCE: audience, ACCOUNT_JWKS_URL: `${issuer}/jwks`, SHIP_STORE_IDS: "*" }) as unknown as Env;
 
 beforeEach(async () => {
+  prevStoreIds = (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = "*";
   site = `site-${crypto.randomUUID()}`;
   // A fresh issuer per test, since the Worker caches each issuer's keys.
   issuer = `https://accounts-${crypto.randomUUID()}.example.invalid`;
@@ -26,7 +29,11 @@ beforeEach(async () => {
       .setSubject("synthetic-business").setIssuedAt(Math.floor(Date.now() / 1000) - age)
       .setExpirationTime(Math.floor(Date.now() / 1000) - age + 300).sign(privateKey);
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  if (prevStoreIds === undefined) delete (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  else (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = prevStoreIds;
+});
 
 async function call(method: string, path: string, body?: unknown, token?: string | null, vars: Partial<Env> = {}) {
   const bearer = token === undefined ? await sign() : token;
@@ -187,16 +194,28 @@ test("only a current ship:orders pass from DinkusKit.com for some store gets in"
   expect((await call("GET", "/v1/labels", undefined, await sign({ site: "bad/site" }))).status).toBe(403);
 });
 
-test("a Ship that lists its stores serves only those; without a list it serves every connected store", async () => {
+test("a Ship that lists its stores serves only those; unset or empty fails closed and only exact * admits all", async () => {
   const other = `site-${crypto.randomUUID()}`;
-  for (const list of [site, `${other}, ${site}`]) {
+  for (const list of [site, `${other}, ${site}`, "*", " * ", `*,${site}`]) {
     expect((await call("POST", "/v1/orders", order(), undefined, { SHIP_STORE_IDS: list })).status).toBe(200);
   }
-  for (const list of ["", " ", other, `${site}x`, `${site};${other}`]) {
+  for (const list of [undefined, "", " ", "   ", other, `${site}x`, `${site};${other}`, `*,${other}`]) {
     const refused = await call("GET", "/v1/labels", undefined, undefined, { SHIP_STORE_IDS: list });
     expect([refused.status, refused.json.error.code]).toEqual([403, "STORE_NOT_SERVED"]);
   }
   expect((await call("GET", "/v1/labels")).status).toBe(200);
+
+  // checkIsolation() via DO RPC also fails closed when SHIP_STORE_IDS is unset/empty/mismatched,
+  // and rememberStoreSiteId() records site_id even under SHIP_STORE_IDS="*".
+  expect(await runInDurableObject(store(), async (_, state) =>
+    state.storage.sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'site_id'").one().value)).toBe(site);
+  for (const list of [undefined, "", "   ", `*,${other}`]) {
+    await runInDurableObject(store(), async instance => {
+      (instance as unknown as { env: Env }).env = { ...configured(), SHIP_STORE_IDS: list } as Env;
+      await expect(instance.getOrder("order:abc")).rejects.toThrow("does not serve store");
+      expect(await instance.listLabels()).toMatchObject({ ok: false, status: 403, code: "STORE_NOT_SERVED" });
+    });
+  }
 });
 
 test("requests Commerce never makes are refused before any store is touched", async () => {

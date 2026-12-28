@@ -41,12 +41,17 @@ let pdfGateUrl: string | null;
 let pdfGateEntered: (() => void) | null;
 let pdfGateWait: Promise<void> | null;
 
+let prevStoreIds: string | undefined;
+
 const configured = () => ({
+  SHIP_STORE_IDS: "*",
   ...env, ACCOUNT_ISSUER: issuer, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: `${issuer}/jwks`,
   ACCOUNT_SIGNIN_URL: `${issuer}/ship-sign-in`, ACCOUNT_TOKEN_URL: `${issuer}/token`, SHIP_SESSION_SECRET: sessionKey,
 }) as unknown as Env;
 
 beforeEach(async () => {
+  prevStoreIds = (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = "*";
   site = `site-${crypto.randomUUID()}`;
   issuer = `https://accounts-${crypto.randomUUID()}.example.invalid`;
   sessionKey = `${crypto.randomUUID()}${crypto.randomUUID()}`;
@@ -124,7 +129,11 @@ beforeEach(async () => {
     throw new Error(`unexpected Pitney Bowes call ${method} ${path}`);
   });
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  if (prevStoreIds === undefined) delete (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  else (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = prevStoreIds;
+});
 
 const pass = (scope: string, claimSite = site) => new SignJWT({ site_id: claimSite, scope })
   .setProtectedHeader({ alg: "ES256", kid: "synthetic" }).setIssuer(issuer).setAudience("dinkus-ship")
@@ -3703,6 +3712,7 @@ test("R17: fresh-tracking replay dedupe, dead v2 under v3 pending, trimmed track
     const sql = state.storage.sql;
     const isoEnv = {
       ...env,
+      SHIP_STORE_IDS: undefined,
       SHIP_RECIPIENT: "ship-sandbox",
       SHIP_GENERATION: "gen-r26",
       SHIP_SITE_ID: site,
@@ -4061,6 +4071,91 @@ test("removing a store from SHIP_STORE_IDS stops deferred label_pdf_work downloa
     const printOk = await worker.fetch(new Request(printUrl), configured());
     expect(printOk.status).toBe(200);
     expect(printOk.headers.get("content-type")).toBe("application/pdf");
+  } finally {
+    if (prevStores === undefined) delete (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+    else (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = prevStores;
+  }
+});
+
+test("unset, empty, or wildcard-mixed SHIP_STORE_IDS fails closed across HTTP admin routes, checkIsolation, alarm, syncLabelPdfs, and downloadPdf", async () => {
+  const prevStores = (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  const setStoreIds = async (value: string | undefined) => {
+    if (value === undefined) delete (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+    else (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = value;
+    await runInDurableObject(shipStore(), async instance => {
+      const next = { ...configured(), SHIP_STORE_IDS: value } as Env;
+      if (value === undefined) delete (next as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+      (instance as unknown as { env: Env }).env = next;
+    });
+  };
+  const httpWith = async (method: string, path: string, value: string | undefined, claimSite = site) => {
+    const envWith = { ...configured(), SHIP_STORE_IDS: value } as Env;
+    if (value === undefined) delete (envWith as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+    const response = await worker.fetch(new Request(`${ORIGIN}${path}`, {
+      method, headers: { authorization: `Bearer ${await pass("ship:admin", claimSite)}` },
+    }), envWith);
+    return { status: response.status, json: await response.json() as any };
+  };
+
+  try {
+    // Hosted multi-tenant mode requires explicit SHIP_STORE_IDS="*" and persists site_id in store_meta.
+    await setStoreIds("*");
+    pdfFails = true;
+    const labelId = await buySandboxLabel();
+    expect(pdfGets).toBe(1);
+    expect(await pdfWorkRows()).toBe(1);
+    expect(await runInDurableObject(shipStore(), async (_, state) =>
+      state.storage.sql.exec<{ value: string }>("SELECT value FROM store_meta WHERE key = 'site_id'").one().value)).toBe(site);
+
+    const linkResp = await call("POST", `/v1/admin/labels/${labelId}/print-link`);
+    expect(linkResp.status).toBe(200);
+    const printUrl = linkResp.json.url as string;
+
+    pdfFails = false;
+    await makePdfRetryDue();
+
+    // Unset, empty, whitespace, and mixed-wildcard without this site all fail closed everywhere.
+    for (const denied of [undefined, "", "   ", "*,site-other-only"]) {
+      await setStoreIds(denied);
+      for (const [method, path] of [
+        ["GET", "/v1/admin/orders"],
+        ["GET", "/v1/admin/settings"],
+        ["POST", `/v1/admin/labels/${labelId}/print-link`],
+      ] as const) {
+        const res = await httpWith(method, path, denied);
+        expect([res.status, res.json.error?.code]).toEqual([403, "STORE_NOT_SERVED"]);
+      }
+
+      const printEnv = { ...configured(), SHIP_STORE_IDS: denied } as Env;
+      if (denied === undefined) delete (printEnv as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+      expect((await worker.fetch(new Request(printUrl), printEnv)).status).toBe(403);
+
+      await runInDurableObject(shipStore(), async instance => {
+        await expect(instance.getSettings()).rejects.toThrow("does not serve store");
+        await expect(instance.labelPdf(labelId)).rejects.toThrow("does not serve store");
+        await instance.alarm();
+        await (instance as unknown as { syncLabelPdfs: () => Promise<void> }).syncLabelPdfs();
+      });
+      expect(pdfGets).toBe(1);
+      expect(await pdfWorkRows()).toBe(1);
+    }
+
+    // "*,<site>" admits ONLY <site> and still rejects site-other.
+    const mixed = `*,${site}`;
+    await setStoreIds(mixed);
+    expect((await httpWith("GET", "/v1/admin/orders", mixed, site)).status).toBe(200);
+    const deniedOther = await httpWith("GET", "/v1/admin/orders", mixed, "site-other");
+    expect([deniedOther.status, deniedOther.json.error?.code]).toEqual([403, "STORE_NOT_SERVED"]);
+
+    // Explicit allowlist admits listed stores, completes deferred alarm download, and rejects unlisted stores.
+    const list = `${site}, site-other-b`;
+    await setStoreIds(list);
+    expect((await httpWith("GET", "/v1/admin/orders", list, "site-other-b")).status).toBe(200);
+    const deniedThird = await httpWith("GET", "/v1/admin/orders", list, "site-other-c");
+    expect([deniedThird.status, deniedThird.json.error?.code]).toEqual([403, "STORE_NOT_SERVED"]);
+    await runDurableObjectAlarm(shipStore());
+    expect(pdfGets).toBe(2);
+    expect(await pdfWorkRows()).toBe(0);
   } finally {
     if (prevStores === undefined) delete (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
     else (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = prevStores;

@@ -118,7 +118,12 @@ async function readBody(request: Request): Promise<unknown> {
 // per isolate and cached by jose rather than on every request.
 let cached: { key: string; authenticate: ReturnType<typeof createAuthenticator> } | undefined;
 function authenticator(env: Env) {
-  const key = `${env.ACCOUNT_ISSUER}\n${env.ACCOUNT_AUDIENCE}\n${env.ACCOUNT_JWKS_URL}\n${env.SHIP_RECIPIENT}\n${env.SHIP_SITE_ID}\n${env.SHIP_GENERATION}\n${env.SHIP_ALLOWED_ORDER_ID}\n${env.SHIP_EXCLUDED_ORDER_ID}\n${env.PB_ENVIRONMENT}\n${env.SHIP_STORE_IDS}`;
+  const key = JSON.stringify([
+    env.ACCOUNT_ISSUER, env.ACCOUNT_AUDIENCE, env.ACCOUNT_JWKS_URL,
+    env.SHIP_RECIPIENT, env.SHIP_SITE_ID, env.SHIP_GENERATION,
+    env.SHIP_ALLOWED_ORDER_ID, env.SHIP_EXCLUDED_ORDER_ID,
+    env.PB_ENVIRONMENT, env.SHIP_STORE_IDS ?? null,
+  ]);
   if (cached?.key !== key) {
     let authenticate;
     try {

@@ -1,4 +1,4 @@
-import { assertOrder, assertSite, assertTuple, isolation, servesStore, tuple } from "./isolation.js";
+import { assertOrder, assertSite, assertTuple, isMultiTenant, isolation, servesStore, tuple } from "./isolation.js";
 import { DurableObject } from "cloudflare:workers";
 import { ok, ServiceError, toOutcome, type Outcome } from "./errors.js";
 import { labelAddress, type LabelAddress } from "./address.js";
@@ -1106,28 +1106,37 @@ export class StoreShipping extends DurableObject<Env> {
   }
 
   private rememberStoreSiteId(): void {
-    if (this.env.SHIP_STORE_IDS !== undefined && this.ctx.id.name && !isolation(this.env) && this.meta("site_id") !== this.ctx.id.name) {
+    if (!isolation(this.env) && this.ctx.id.name && this.meta("site_id") !== this.ctx.id.name) {
       this.setMeta("site_id", this.ctx.id.name);
     }
+  }
+
+  private isStoreAdmitted(): boolean {
+    const config = isolation(this.env);
+    const site = this.storeSiteId() ?? "";
+    if (config) {
+      return config.site === site && (this.env.SHIP_STORE_IDS === undefined || servesStore(this.env, site));
+    }
+    return isMultiTenant(this.env) || servesStore(this.env, site);
   }
 
   private checkIsolation(): void {
     const config = isolation(this.env), kept = this.meta("isolation_tuple");
     if (!config) {
       if (kept) throw new ServiceError(403, "FORBIDDEN", "isolated storage cannot serve legacy requests");
-      if (this.env.SHIP_STORE_IDS !== undefined) {
+      if (!isMultiTenant(this.env)) {
         assertSite(this.env, this.storeSiteId() ?? "");
-        this.rememberStoreSiteId();
       }
+      this.rememberStoreSiteId();
       return;
     }
     const expected = JSON.stringify({ recipient: config.recipient, generation: config.generation, site: config.site });
     if (kept && kept !== expected) throw new ServiceError(403, "FORBIDDEN", "storage generation does not match");
+    assertSite(this.env, config.site);
     if (!kept) {
       if (this.sql.exec<{ n: number }>("SELECT (SELECT COUNT(*) FROM orders) + (SELECT COUNT(*) FROM sessions) + (SELECT COUNT(*) FROM labels) + (SELECT COUNT(*) FROM label_events) + (SELECT COUNT(*) FROM purchases) + (SELECT COUNT(*) FROM boxes) + (SELECT COUNT(*) FROM store_meta) + (SELECT COUNT(*) FROM shipped_emails) + (SELECT COUNT(*) FROM tracking_work) + (SELECT COUNT(*) FROM label_pdf_work) AS n").one().n) throw new ServiceError(403, "FORBIDDEN", "isolated storage must start empty");
       this.setMeta("isolation_tuple", expected);
     }
-    assertSite(this.env, config.site);
   }
   private admitStoredOrder(order: ShipOrder): void {
     this.checkIsolation();
@@ -2194,7 +2203,7 @@ export class StoreShipping extends DurableObject<Env> {
 
   /** Tries the PDF downloads that are due; what fails waits for the alarm, and nothing is tried after its link expires. */
   private async syncLabelPdfs(): Promise<void> {
-    if (!servesStore(this.env, this.storeSiteId() ?? "")) return;
+    if (!this.isStoreAdmitted()) return;
     const due = this.sql.exec<{ label_id: string; attempts: number; expires_at: number; pdf_url: string | null; status: string | null; created_at: string | null; pdf_expires_at: number | null; pdf_len: number | null }>(
       `SELECT w.label_id, w.attempts, w.expires_at, l.pdf_url, l.status, l.created_at, l.pdf_expires_at, length(l.pdf) AS pdf_len
          FROM label_pdf_work w LEFT JOIN labels l ON l.label_id = w.label_id
@@ -2216,7 +2225,7 @@ export class StoreShipping extends DurableObject<Env> {
       const expiresAt = labelExpiry === null ? row.expires_at : Math.min(row.expires_at, labelExpiry);
       if (Date.now() >= expiresAt) { done(); continue; }
       // Re-check store admission right before network I/O; keep queued work intact if removed.
-      if (!servesStore(this.env, this.storeSiteId() ?? "")) return;
+      if (!this.isStoreAdmitted()) return;
       try {
         const pdf = await downloadPdf(row.pdf_url);
         this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status = 'bought'", pdf, row.label_id);
@@ -2623,7 +2632,7 @@ export class StoreShipping extends DurableObject<Env> {
    * failed ones again later. A failed email never changes an order.
    */
   override async alarm(): Promise<void> {
-    if (!servesStore(this.env, this.storeSiteId() ?? "")) return;
+    if (!this.isStoreAdmitted()) return;
     this.checkIsolation();
     await this.advanceBackfill();
     await this.syncTracking();

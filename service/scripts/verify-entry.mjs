@@ -17,7 +17,7 @@ for (const isolated of [false, true]) {
     bindings: {
       ACCOUNT_ISSUER: issuer, ACCOUNT_AUDIENCE: isolated ? 'dinkus-ship-sandbox' : 'dinkus-ship', ACCOUNT_JWKS_URL: issuer + '/jwks',
       ACCOUNT_SIGNIN_URL: issuer + '/sign-in', ACCOUNT_TOKEN_URL: issuer + '/token', PB_ENVIRONMENT: 'sandbox',
-      ...(isolated ? { SHIP_RECIPIENT: tuple.recipient, SHIP_GENERATION: generation, SHIP_SITE_ID: site, SHIP_ALLOWED_ORDER_ID: 'fixture-fresh', SHIP_EXCLUDED_ORDER_ID: 'fixture-historical' } : {}),
+      ...(isolated ? { SHIP_RECIPIENT: tuple.recipient, SHIP_GENERATION: generation, SHIP_SITE_ID: site, SHIP_ALLOWED_ORDER_ID: 'fixture-fresh', SHIP_EXCLUDED_ORDER_ID: 'fixture-historical' } : { SHIP_STORE_IDS: '*' }),
     },
     outboundService: request => {
       if (request.url === issuer + '/jwks') { jwks++; return Response.json({ keys: [jwk] }); }

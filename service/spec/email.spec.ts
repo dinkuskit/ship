@@ -1,13 +1,20 @@
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
-import { beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test } from "vitest";
 import type { StoreShipping } from "../src/store";
 
 let site: string;
+let prevStoreIds: string | undefined;
 const store = () => env.SHIP_STORES.get(env.SHIP_STORES.idFromName(site));
 
 beforeEach(() => {
+  prevStoreIds = (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = "*";
   site = `site-${crypto.randomUUID()}`;
+});
+afterEach(() => {
+  if (prevStoreIds === undefined) delete (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  else (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = prevStoreIds;
 });
 
 const order = (overrides: Record<string, unknown> = {}) => ({

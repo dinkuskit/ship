@@ -190,6 +190,8 @@ test("a store saved by Ship 0.4.0 keeps its connection, orders, labels and waiti
   assert.equal(now.schema.find(purchases), saved.schema.find(purchases).replace(/\)$/, ", retry_unverified INTEGER, lookup_attempts INTEGER NOT NULL DEFAULT 0, next_lookup_at INTEGER)"));
   assert.deepEqual(now.rows.replaced_purchases, []);
   delete now.rows.replaced_purchases;
+  assert.deepEqual(now.rows.store_meta.filter(row => row.key === "'site_id'"), [{ key: "'site_id'", value: `'${siteId}'` }]);
+  now.rows.store_meta = now.rows.store_meta.filter(row => row.key !== "'site_id'");
   assert.deepEqual(now.rows.labels, saved.rows.labels);
   assert.deepEqual(now.rows.boxes, saved.rows.boxes);
   assert.deepEqual(untouched(now.rows.orders), untouched(saved.rows.orders));

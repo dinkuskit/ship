@@ -22,11 +22,16 @@ const merchant = {
   paymentServicesAccountId: "synthetic-payments", paymentServicesAccountIdActive: true, postalReportingNumber: "SANDBOX-OWNER-SHIPPER",
 };
 
+let prevStoreIds: string | undefined;
+
 const configured = () => ({
   ...env, ACCOUNT_ISSUER: issuer, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: `${issuer}/jwks`,
+  SHIP_STORE_IDS: "*",
 }) as unknown as Env;
 
 beforeEach(async () => {
+  prevStoreIds = (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = "*";
   site = `site-${crypto.randomUUID()}`;
   issuer = `https://accounts-${crypto.randomUUID()}.example.invalid`;
   const keys = await generateKeyPair("ES256");
@@ -51,7 +56,11 @@ beforeEach(async () => {
     throw new Error(`unexpected Pitney Bowes call ${method} ${path}`);
   });
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  if (prevStoreIds === undefined) delete (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  else (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = prevStoreIds;
+});
 
 const pass = (scope: string, claimSite = site) => new SignJWT({ site_id: claimSite, scope })
   .setProtectedHeader({ alg: "ES256", kid: "synthetic" }).setIssuer(issuer).setAudience("dinkus-ship")

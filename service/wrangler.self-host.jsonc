@@ -23,7 +23,7 @@
     { "tag": "v2", "new_sqlite_classes": ["TrackingIndex"] }
   ],
   "vars": {
-    // CHANGE: your store's DinkusKit Store ID, or several separated by commas. Empty serves no store.
+    // CHANGE: your store's DinkusKit Store ID, or several separated by commas. Unset or empty serves no store.
     "SHIP_STORE_IDS": "",
     // DinkusKit.com stays the store's sign-in: it signs the passes this service checks.
     "ACCOUNT_ISSUER": "https://dinkuskit.com/account",

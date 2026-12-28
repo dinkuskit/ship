@@ -33,22 +33,46 @@ export function assertTuple(env: Env, value: Record<string, unknown>, claims = f
   if (!config) { if (keys.some(key => Object.hasOwn(value, key))) throw denied(); return; }
   if (recipient !== config.recipient || generation !== config.generation || mode !== "test") throw denied();
 }
+/** Hosted multi-tenant mode requires explicit opt-in via exact `SHIP_STORE_IDS="*"`. */
+export function isMultiTenant(env: Env): boolean {
+  return typeof env.SHIP_STORE_IDS === "string" && env.SHIP_STORE_IDS.trim() === "*";
+}
 /**
- * The stores a self-hosted Ship serves (docs/self-hosting.md). DinkusKit.com signs passes for every connected store,
- * so a public Ship without this list serves them all, as hosted Ship means to. Set but empty serves none.
+ * The stores this Ship serves (docs/self-hosting.md). Fails closed when unset or empty:
+ * only explicit exact `SHIP_STORE_IDS="*"` serves every connected store, or a comma-separated
+ * allowlist of store IDs (literal `"*"` entries mixed into a list are ignored).
  */
 export function servesStore(env: Env, site: string): boolean {
-  if (env.SHIP_STORE_IDS === undefined) return true;
-  if (!site) return false;
+  if (!site || typeof env.SHIP_STORE_IDS !== "string") return false;
+  if (isMultiTenant(env)) return true;
   return env.SHIP_STORE_IDS.split(",").some(id => {
     const trimmed = id.trim();
-    return trimmed.length > 0 && trimmed === site;
+    return trimmed.length > 0 && trimmed !== "*" && trimmed === site;
+  });
+}
+/** True when at least one store could be admitted under the current env configuration. */
+export function servesAnyStore(env: Env): boolean {
+  const config = isolation(env);
+  if (config) return env.SHIP_STORE_IDS === undefined || servesStore(env, config.site);
+  if (typeof env.SHIP_STORE_IDS !== "string") return false;
+  if (isMultiTenant(env)) return true;
+  return env.SHIP_STORE_IDS.split(",").some(id => {
+    const trimmed = id.trim();
+    return trimmed.length > 0 && trimmed !== "*";
   });
 }
 export function assertSite(env: Env, site: string): void {
   const config = isolation(env);
-  if (config && config.site !== site) throw denied();
-  if (!servesStore(env, site)) throw new ServiceError(403, "STORE_NOT_SERVED", `This Ship service does not serve store ${site}. Whoever runs it can add that id to SHIP_STORE_IDS.`);
+  if (config) {
+    if (config.site !== site) throw denied();
+    if (env.SHIP_STORE_IDS !== undefined && !servesStore(env, site)) {
+      throw new ServiceError(403, "STORE_NOT_SERVED", `This Ship service does not serve store ${site}. Whoever runs it can add that id to SHIP_STORE_IDS.`);
+    }
+    return;
+  }
+  if (!servesStore(env, site)) {
+    throw new ServiceError(403, "STORE_NOT_SERVED", `This Ship service does not serve store ${site}. Whoever runs it can add that id to SHIP_STORE_IDS.`);
+  }
 }
 export function assertOrder(env: Env, orderId: string, test: boolean): void {
   const config = isolation(env);

@@ -106,7 +106,7 @@ export class Mailbox extends WorkerEntrypoint {
 export default { fetch: () => new Response(null, { status: 404 }) };`;
 
 /** Hosted Ship from a deployment bundle, on the data in `dir`; `vars` replaces hosted Ship's own vars, as a self-hosted Ship's config does. */
-export async function hostedShip({ issuer, dir, vars = { ACCOUNT_ISSUER: ISSUER, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: JWKS, SHIP_EMAIL_FROM: "orders@dinkuskit.com", PB_ENVIRONMENT: "sandbox" }, bundle = fileURLToPath(new URL("service/dist/entry.js", root)) }) {
+export async function hostedShip({ issuer, dir, vars = { ACCOUNT_ISSUER: ISSUER, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: JWKS, SHIP_EMAIL_FROM: "orders@dinkuskit.com", PB_ENVIRONMENT: "sandbox", SHIP_STORE_IDS: "*" }, bundle = fileURLToPath(new URL("service/dist/entry.js", root)) }) {
   const worker = { modules: true, compatibilityDate: "2026-09-29" };
   let activeVars = vars;
   const ship = { calls: [], mail: [], pdfGets: 0, pdfStatus: 200, mailbox: "up", refused: 0, pdfBody: "%PDF-1.4 recovered label" };
