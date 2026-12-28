@@ -292,15 +292,10 @@ test("handleTrackingWebhook and checkDeliveries fail closed when SHIP_STORE_IDS 
     expect(webhookRes.json.responses.map((r: { statusCode: number }) => r.statusCode)).toEqual([403, 403]);
     expect(storeGets).toEqual([]);
 
-    // checkDeliveries skips PB API calls and leaves checked_at untouched; when no store can be served, due() is skipped too.
+    // checkDeliveries skips PB API calls and leaves excluded rows (including >60d) untouched.
     expect(await checkDeliveries(deniedEnv)).toEqual({ asked: 0, moved: 0, failed: 0 });
     expect(trackCalls).toEqual([]);
-    const snap = await trackedSnapshot();
-    if (denied !== "*,site-other-only") {
-      expect(snap).toEqual(before);
-    } else {
-      expect(snap.every(row => row.checked_at === 0)).toBe(true);
-    }
+    expect(await trackedSnapshot()).toEqual(before);
   }
 
   // With an allowlist for `site` only, `site` is polled and due `other` is skipped before touch/trackParcel.
@@ -313,4 +308,49 @@ test("handleTrackingWebhook and checkDeliveries fail closed when SHIP_STORE_IDS 
   const after = await trackedSnapshot();
   expect(after.find(r => r.tracking === "9400100000000000000016")!.checked_at).toBeGreaterThan(0);
   expect(after.find(r => r.tracking === "9400100000000000000018")).toMatchObject({ checked_at: 0, done: 0 });
+});
+
+test("checkDeliveries does not let >500 earlier excluded-store rows starve admitted stores", async () => {
+  const excluded = `site-excluded-${crypto.randomUUID()}`;
+  const now = Date.now();
+  const expiredAt = now - 61 * 86_400_000;
+  const earlierAt = now - 10 * 60_000;
+
+  await soldLabel("9400100000000000000020");
+  await runInDurableObject(index(), async (_, state) => {
+    for (let i = 0; i < 505; i += 1) {
+      state.storage.sql.exec(
+        "INSERT INTO tracked (tracking, site, label_id, created_at, checked_at, done) VALUES (?, ?, ?, ?, 0, 0)",
+        `9400100000000099${String(i).padStart(6, "0")}`, excluded, `label_excluded_${i}`, earlierAt + i,
+      );
+    }
+    state.storage.sql.exec(
+      "INSERT INTO tracked (tracking, site, label_id, created_at, checked_at, done) VALUES (?, ?, ?, ?, 0, 0)",
+      "9400100000000088000001", excluded, "label_excluded_expired", expiredAt,
+    );
+    state.storage.sql.exec(
+      "INSERT INTO tracked (tracking, site, label_id, created_at, checked_at, done) VALUES (?, ?, ?, ?, 0, 0)",
+      "9400100000000088000002", site, "label_admitted_expired", expiredAt,
+    );
+  });
+
+  trackAnswer = tracking => Response.json({
+    trackingNumber: tracking, status: "InTransit",
+    scanDetailsList: [{ packageStatus: "Acceptance", eventDate: "2026-10-21", eventTime: "07:00:00", scanDescription: "Accepted" }],
+  });
+
+  expect(await checkDeliveries(configured({ SHIP_STORE_IDS: site }))).toEqual({ asked: 1, moved: 1, failed: 0 });
+  expect(trackCalls).toEqual(["9400100000000000000020"]);
+
+  const stats = await runInDurableObject(index(), async (_, state) => ({
+    excludedTouched: state.storage.sql.exec<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM tracked WHERE site = ? AND (checked_at != 0 OR done != 0)", excluded).one().n,
+    admittedExpiredDone: state.storage.sql.exec<{ done: number }>(
+      "SELECT done FROM tracked WHERE tracking = ?", "9400100000000088000002").one().done,
+    admittedLiveChecked: state.storage.sql.exec<{ checked_at: number }>(
+      "SELECT checked_at FROM tracked WHERE tracking = ?", "9400100000000000000020").one().checked_at,
+  }));
+  expect(stats.excludedTouched).toBe(0);
+  expect(stats.admittedExpiredDone).toBe(1);
+  expect(stats.admittedLiveChecked).toBeGreaterThan(0);
 });

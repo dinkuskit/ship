@@ -50,16 +50,16 @@ export function servesStore(env: Env, site: string): boolean {
     return trimmed.length > 0 && trimmed !== "*" && trimmed === site;
   });
 }
-/** True when at least one store could be admitted under the current env configuration. */
-export function servesAnyStore(env: Env): boolean {
+/**
+ * Store IDs admitted by the current env: `null` when multi-tenant (`SHIP_STORE_IDS="*"`),
+ * a deduplicated list of admitted store IDs otherwise, or `[]` when no store is admitted.
+ */
+export function allowedStoreIds(env: Env): string[] | null {
   const config = isolation(env);
-  if (config) return env.SHIP_STORE_IDS === undefined || servesStore(env, config.site);
-  if (typeof env.SHIP_STORE_IDS !== "string") return false;
-  if (isMultiTenant(env)) return true;
-  return env.SHIP_STORE_IDS.split(",").some(id => {
-    const trimmed = id.trim();
-    return trimmed.length > 0 && trimmed !== "*";
-  });
+  if (config) return env.SHIP_STORE_IDS === undefined || servesStore(env, config.site) ? [config.site] : [];
+  if (typeof env.SHIP_STORE_IDS !== "string") return [];
+  if (isMultiTenant(env)) return null;
+  return [...new Set(env.SHIP_STORE_IDS.split(",").map(id => id.trim()).filter(id => id.length > 0 && id !== "*"))];
 }
 export function assertSite(env: Env, site: string): void {
   const config = isolation(env);
