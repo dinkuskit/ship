@@ -1,4 +1,4 @@
-import type { Block, BlockResponse, FormField, LinkElement } from "@emdash-cms/blocks/server";
+import type { Block, BlockResponse, ButtonElement, FormField, LinkElement } from "@emdash-cms/blocks/server";
 import type { ConnectedTo } from "./connect.js";
 import type { Delivery, Box, HistoryLabel, Label, LabelHistory, Prices, ServiceCode, ShipOrder, ShipOrderRow, ShipPages, ShipSettings } from "./ship.js";
 
@@ -373,6 +373,11 @@ export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
   }
   const label = order.label;
   const pendingCancels = order.labels.filter(item => item.status === "cancel_pending");
+  // A manual completion may not identify a Ship label. Keep the one outstanding purchase
+  // cancellable without treating it as the shipment or offering to print it.
+  const purchases = !label && order.status === "completed" && !pendingCancels.length
+    ? order.labels.filter(item => item.status === "bought") : [];
+  const unmatched = purchases.length === 1 ? purchases[0] : undefined;
   const quantity = order.lines.reduce((sum, line) => sum + line.quantity, 0);
   const missing = order.lines.filter(line => line.weightOz === null).length;
   const next = label || pendingCancels.length > 0 ? status(order) : order.status === "completed" ? "Completed in Commerce" : order.addressProblem ? "Fix address" : "ready to ship · No label yet";
@@ -386,7 +391,7 @@ export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
     && settings.boxes.length > 0 && (order.test || settings.postageConnected);
   const failure = view.replacement && view.replacement.version !== order.version
     ? "The order changed in Commerce. Check the updated details before buying a label." : view.failure;
-  if (failure && !(view.labelInputError && canEnterLabel)) blocks.push(banner("error", label ? "Not done" : "No label bought", failure));
+  if (failure && !(view.labelInputError && canEnterLabel)) blocks.push(banner("error", label || unmatched || pendingCancels.length ? "Not done" : "No label bought", failure));
   if (order.addressProblem && !label) {
     blocks.push(banner("error", "This address cannot take a label yet", `${order.addressProblem} Correct it on the order in Commerce; Commerce sends Ship the corrected address.`));
   }
@@ -399,6 +404,13 @@ export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
       : [header("Package"), section(count(quantity)), section(missing === order.lines.length ? "No item weights in Commerce" : `Items weigh ${weight(order.itemsWeightOz)}`),
         section(missing ? `${missing === 1 ? "1 item has" : `${missing} items have`} no weight: weigh the package` : "Plus the box, added when you buy")],
   ] }, { type: "divider" });
+  const cancelButton = (item: Label): ButtonElement => {
+    const effect = item.practice ? "The practice label is thrown away. The order stays as it is in Commerce." :
+      item.test ? "The sandbox label is voided with Pitney Bowes. The order stays as it is in Commerce." :
+      "The label is voided with Pitney Bowes and USPS refunds your postage account within about 14 days. The order stays as it is in Commerce.";
+    return { type: "button", label: "Cancel label", action_id: orderAction(`cancel:${encodeURIComponent(order.orderId)}`, view.historyFrom), value: item.labelId,
+      confirm: { title: "Cancel this label?", text: label ? effect : `Tracking ${grouped(item)}. ${effect}`, confirm: "Cancel label", deny: "Keep label", style: "danger" } };
+  };
   const pendingCancelBlocks = (pending: Label): Block[] => [
     banner("alert", "Cancellation unconfirmed",
       "Ship asked Pitney Bowes to cancel this label but did not get a confirmed answer, so Ship does not know yet whether it is cancelled. The tracking number is held back from Commerce until this is resolved. Do not mail with this label."),
@@ -417,15 +429,16 @@ export function orderPage(view: OrderView, toast?: Toast): BlockResponse {
     const bought: Block = { type: "section", text: `Label bought ${when(label.createdAt)} · ${price(label)}`, ...(view.printUrl ? { accessory: link("Print label", view.printUrl, "primary") } : {}) };
     const actions: Block & { type: "actions" } = { type: "actions", elements: [] };
     if (!label.test) actions.elements.push(link("Track on USPS", trackUrl(label)));
-    actions.elements.push({ type: "button", label: "Cancel label", action_id: orderAction(`cancel:${encodeURIComponent(order.orderId)}`, view.historyFrom), value: label.labelId,
-      confirm: { title: "Cancel this label?", text: label.practice ? "The practice label is thrown away. The order stays as it is in Commerce." :
-        label.test ? "The sandbox label is voided with Pitney Bowes. The order stays as it is in Commerce." :
-        "The label is voided with Pitney Bowes and USPS refunds your postage account within about 14 days. The order stays as it is in Commerce.", confirm: "Cancel label", deny: "Keep label", style: "danger" } });
+    actions.elements.push(cancelButton(label));
     blocks.push(bought, actions,
       context(view.printUrl ? "Print label opens the PDF in a new tab. The link works for 5 minutes; open the order again for a fresh one."
         : "Ship could not make a print link just now. Open the order again, or print from Ship's own page."));
-  } else if (order.status === "completed") {
-    blocks.push(section("This order is Completed in Commerce, so Ship makes no label for it. Move it back to Processing in Commerce's Orders page first."));
+  } else if (unmatched && (!unmatched.delivery || unmatched.delivery.state === "problem")) {
+    blocks.push(section("Ship could not match this label to the completed shipment. Cancel it only if you did not use it."),
+      section(`Tracking ${grouped(unmatched)}`), context(`Label bought ${when(unmatched.createdAt)} · ${price(unmatched)}`),
+      { type: "actions", elements: [cancelButton(unmatched)] });
+  } else if (order.status === "completed" && !pendingCancels.length) {
+    blocks.push(section("Ship cannot make a new label while this order is Completed in Commerce. Check Orders to see if you can move it back to Processing."));
   }
   // Keep Check cancellation reachable even when Commerce completed an order without tracking while an
   // unpolled label is still cancel_pending (where order.label is null) or another label is pending,

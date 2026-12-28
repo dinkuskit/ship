@@ -695,6 +695,57 @@ test("a label whose cancellation Ship could not confirm shows Cancellation uncon
   assert.ok(retried.blocks.some(block => block.type === "form"), "resolved cancel allows buying a new label");
 });
 
+test("a manual completion leaves the unused label cancellable from history without making it the shipment", async () => {
+  const bought = label(), old = label({ labelId: "older", status: "cancelled", tracking: "OLD" });
+  let current = bought;
+  const h = host({ ship: {
+    "GET /v1/admin/labels": { labels: [{ ...bought, number: 1001 }], next: null },
+    "GET /v1/admin/orders/order%3Aabc": () => Response.json({
+      order: order({ version: 2, status: "completed", label: null, labels: [old, current] }), settings,
+    }),
+    "POST /v1/admin/labels/label_1/cancel": () => {
+      if (current.status === "bought") {
+        current = { ...bought, status: "cancel_pending" };
+        return Response.json({ error: { code: "CANCEL_UNCERTAIN", message: "No answer yet." } }, { status: 503 });
+      }
+      current = { ...bought, status: "cancelled" };
+      return Response.json({ labelId: bought.labelId, refund: null });
+    },
+  } });
+  const press = ({ action_id, value }) => h.page({ type: "block_action", action_id, value });
+  const history = await press({ action_id: "history" });
+  const page = await press(history.blocks.find(block => block.type === "table").rows[0].order);
+  const cancels = page.blocks.flatMap(block => block.elements ?? []).filter(el => el.label === "Cancel label");
+  assert.deepEqual(cancels.map(el => el.value), [bought.labelId]);
+  assert.equal(cancels[0].confirm.style, "danger");
+  assert.match(cancels[0].confirm.text, /SANDBOX-TRACKING-A/);
+  assert.match(text(page), /Completed in Commerce/);
+  assert.doesNotMatch(text(page), /Print label|Buy label|Move it back|Track on USPS/);
+  const pending = await press(cancels[0]);
+  assert.doesNotMatch(text(pending), /No label bought|Cancel label|Print label|Buy label/);
+  const check = pending.blocks.flatMap(block => block.elements ?? []).find(el => el.label === "Check cancellation");
+  assert.equal(check.value, bought.labelId);
+  const result = await press(check);
+  assert.equal(result.toast.message, "Label cancelled.");
+  assert.equal(page.blocks[1].elements[0].label, "Back to Label history");
+  assert.deepEqual(result.blocks[1], page.blocks[1]);
+  assert.doesNotMatch(text(result), /Cancel label|Print label|Buy label/);
+  assert.ok(!h.calls.some(call => call.url.endsWith("/print-link")));
+});
+
+test("manual completion does not pick a label to cancel from ambiguous history or a parcel already on its way", async () => {
+  const other = label({ labelId: "label_2" });
+  for (const labels of [[label(), other], [label({ status: "cancel_pending" }), other],
+    [label({ test: false, delivery: { state: "in_transit", at: "2026-10-20T00:00:00.000Z", note: null } })]]) {
+    const h = host({ ship: {
+      "GET /v1/admin/orders/order%3Aabc": { order: order({ status: "completed", label: null, labels }), settings },
+    } });
+    const page = await h.page({ type: "block_action", action_id: "open", value: "order:abc" });
+    assert.doesNotMatch(text(page), /Cancel label|Print label|Buy label/);
+    if (labels[0].status === "cancel_pending") assert.match(text(page), /Check cancellation/);
+  }
+});
+
 test("a manually completed order with order.label = null still shows Check cancellation when order.labels has a cancel_pending label", async () => {
   const pending = label({ status: "cancel_pending" });
   const h = host({ ship: {
