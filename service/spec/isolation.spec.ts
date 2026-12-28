@@ -3,7 +3,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import worker from "../src/worker";
-import { isolation, tuple, SANDBOX_ORIGIN, SANDBOX_AUDIENCE } from "../src/isolation";
+import { assertSite, isMultiTenant, isolation, SANDBOX_AUDIENCE, SANDBOX_ORIGIN, servesStore, tuple } from "../src/isolation";
 import { startSignIn, finishSignIn, readSession } from "../src/session";
 
 let site: string, issuer: string, configured: Env, signingKey: CryptoKey;
@@ -202,7 +202,7 @@ test("owner HTML actions cannot select excluded/nonTEST orders or invoke PB", as
 
 
 test("isolated storage refuses populated legacy records rather than upgrading their identity", async () => {
-  const legacy = { ...env } as unknown as Env;
+  const legacy = { ...env, SHIP_STORE_IDS: "*" } as unknown as Env;
   await setEnv(legacy);
   await store().receiveOrder(order({ orderId: "order:protected", number: 1001 }));
   await setEnv();
@@ -347,7 +347,7 @@ test("recordLabel, labelOrder, printLink, order reads and shippedEmailState fail
 });
 
 test("isolated storage refuses pre-populated legacy boxes, sessions and tracking_work", async () => {
-  const legacy = { ...env } as unknown as Env;
+  const legacy = { ...env, SHIP_STORE_IDS: "*" } as unknown as Env;
 
   site = `legacy-boxes-${crypto.randomUUID()}`;
   configured = { ...configured, SHIP_SITE_ID: site };
@@ -402,4 +402,106 @@ test("isolated GET /v1/labels refuses and never lazily retires a protected order
       "SELECT retired, acked_at, polled_at FROM label_events WHERE event_id = 'lbl_prot_replay'").one();
     expect(row).toEqual({ retired: 0, acked_at: null, polled_at: null });
   });
+});
+
+test("SHIP_STORE_IDS fails closed when unset or empty, requires exact * for multi-tenant, ignores mixed * entries, and preserves sandbox isolation", () => {
+  for (const unsetOrEmpty of [undefined, "", "   ", ","]) {
+    const candidate = { SHIP_STORE_IDS: unsetOrEmpty } as Env;
+    expect(isMultiTenant(candidate)).toBe(false);
+    expect(servesStore(candidate, "store-a")).toBe(false);
+    expect(() => assertSite(candidate, "store-a")).toThrow("does not serve store store-a");
+  }
+
+  for (const wildcard of ["*", " * "]) {
+    const candidate = { SHIP_STORE_IDS: wildcard } as Env;
+    expect(isMultiTenant(candidate)).toBe(true);
+    expect(servesStore(candidate, "store-a")).toBe(true);
+    expect(servesStore(candidate, "")).toBe(false);
+    expect(() => assertSite(candidate, "store-a")).not.toThrow();
+  }
+
+  for (const mixedValue of ["*,store-a", "store-a, *"]) {
+    const mixed = { SHIP_STORE_IDS: mixedValue } as Env;
+    expect(isMultiTenant(mixed)).toBe(false);
+    expect(servesStore(mixed, "store-a")).toBe(true);
+    expect(servesStore(mixed, "store-b")).toBe(false);
+    expect(servesStore(mixed, "*")).toBe(false);
+    expect(() => assertSite(mixed, "store-a")).not.toThrow();
+    expect(() => assertSite(mixed, "store-b")).toThrow("does not serve store store-b");
+  }
+
+  const listed = { SHIP_STORE_IDS: "store-a, store-b" } as Env;
+  expect(isMultiTenant(listed)).toBe(false);
+  expect(servesStore(listed, "store-a")).toBe(true);
+  expect(servesStore(listed, "store-b")).toBe(true);
+  expect(servesStore(listed, "store-c")).toBe(false);
+  expect(() => assertSite(listed, "store-c")).toThrow("does not serve store store-c");
+
+  // Sandbox isolation with SHIP_STORE_IDS unset admits ONLY SHIP_SITE_ID.
+  expect(configured.SHIP_STORE_IDS).toBeUndefined();
+  expect(() => assertSite(configured, site)).not.toThrow();
+  expect(() => assertSite(configured, "other-site")).toThrow("this Ship recipient does not admit the request");
+  // Setting SHIP_STORE_IDS (even "*") in sandbox mode can never widen sandbox isolation.
+  expect(() => assertSite({ ...configured, SHIP_STORE_IDS: "*" }, "other-site")).toThrow("this Ship recipient does not admit the request");
+  expect(() => assertSite({ ...configured, SHIP_STORE_IDS: "other-site" }, site)).toThrow("does not serve store");
+  expect(() => assertSite({ ...configured, SHIP_STORE_IDS: "" }, site)).toThrow("does not serve store");
+});
+
+test("sandbox alarm, syncLabelPdfs, and downloadPdf work with SHIP_STORE_IDS unset", async () => {
+  const PB = "https://shipping-api-sandbox.pitneybowes.com";
+  const LABEL_URL = "https://stg-labels-cls.gcs.pitneybowes.com/usps/sample/outbound/label/sandbox-iso.pdf";
+  let pdfGets = 0;
+  let pdfFails = true;
+  vi.restoreAllMocks();
+  const keys = await generateKeyPair("ES256");
+  signingKey = keys.privateKey;
+  const jwk = { ...await exportJWK(keys.publicKey), kid: "fixture", alg: "ES256", use: "sig" };
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new Request(input, init).url;
+    const { origin, pathname } = new URL(url);
+    if (url === `${issuer}/jwks`) return Response.json({ keys: [jwk] });
+    if (url === LABEL_URL) {
+      pdfGets++;
+      if (pdfFails) return new Response("busy", { status: 503 });
+      return new Response("%PDF-1.4 sandbox iso", { headers: { "content-type": "application/pdf" } });
+    }
+    if (origin !== PB) throw new Error(`unexpected fetch ${url}`);
+    if (pathname === "/oauth/token") return Response.json({ access_token: "synthetic-pb-pass", tokenType: "BearerToken", expiresIn: 36000 });
+    if (pathname === "/shippingservices/v1/rates") {
+      const rate = JSON.parse(String(init?.body))?.rates?.[0];
+      return Response.json({ rates: [{ ...rate, totalCarrierCharge: 9.35, currencyCode: "USD" }] });
+    }
+    if (pathname === "/shippingservices/v1/shipments" && (init?.method ?? "GET") === "POST") {
+      return Response.json({
+        shipmentId: "SANDBOX-ISO-1", parcelTrackingNumber: "SANDBOX-ISO-TRK-1",
+        rates: [{ carrier: "USPS", serviceId: "PM", parcelType: "PKG", totalCarrierCharge: 9.35, currencyCode: "USD" }],
+        documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: LABEL_URL }],
+      });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  configured = {
+    ...configured,
+    PB_API_KEY: "synthetic-key", PB_API_SECRET: "synthetic-value", PB_SHIPPER_ID: "synthetic-shipper",
+    SHIP_STORE_IDS: undefined,
+  } as unknown as Env;
+  await setEnv(configured);
+
+  expect((await call("POST", "/v1/orders", order())).status).toBe(200);
+  expect(await store().saveShipFrom({ name: "Fixture", line1: "1 Test Way", city: "Example", region: "CA", postalCode: "90000" })).toMatchObject({ ok: true });
+  const box = await store().addBox({ name: "Small", lengthIn: "6", widthIn: "4", heightIn: "3", weightOz: "1" }) as { ok: true; body: { boxId: string } };
+  const bought = await store().buyLabel({ orderId: "order:fresh", fields: { version: "1", boxId: box.body.boxId, weightOz: "9", service: "PM", intent: "buy" }, uid: "fixture-owner" }) as { ok: boolean; body?: { labelId: string } };
+  expect(bought).toMatchObject({ ok: true });
+  const labelId = bought.body!.labelId;
+  expect(pdfGets).toBe(1);
+
+  pdfFails = false;
+  await runInDurableObject(store(), async (instance, state) => {
+    state.storage.sql.exec("UPDATE label_pdf_work SET next_at = 0");
+    await instance.alarm();
+  });
+  expect(pdfGets).toBe(2);
+  const bytes = await store().labelPdf(labelId);
+  expect(bytes).toBeInstanceOf(ArrayBuffer);
+  expect(new TextDecoder().decode(bytes as ArrayBuffer)).toBe("%PDF-1.4 sandbox iso");
 });

@@ -43,8 +43,8 @@ In `service/wrangler.self-host.jsonc`, change the two lines marked `CHANGE`:
   must not already have a CNAME record.
 - `SHIP_STORE_IDS`: your DinkusKit Store ID, or several separated by commas. DinkusKit.com
   signs passes for every connected store, so this list is what keeps other stores out. While
-  it is empty the service refuses every store. If you do not know your Store ID, leave it
-  empty: the Shipments page names it in step 3.
+  it is unset or empty the service fails closed and refuses every store. If you do not know
+  your Store ID, leave it empty: the Shipments page names it in step 3.
 
 Then, from `service/`:
 
@@ -134,8 +134,10 @@ with a message rather than falling back to hosted Ship.
 ## Managing the store allowlist and troubleshooting
 
 `SHIP_STORE_IDS` in `service/wrangler.self-host.jsonc` is the whole list. A change takes
-effect when you deploy the service again. To serve no store, leave the value empty; do not
-delete the line, because a service without the variable serves every connected store.
+effect when you deploy the service again. To serve no store, leave the value empty or
+unset—Ship fails closed when `SHIP_STORE_IDS` is empty or missing. Only an exact `"*"`
+serves every connected store (and `"*"` entries mixed into a comma-separated list, such as
+`"*,store-a"`, are ignored).
 
 **When you remove a store:**
 

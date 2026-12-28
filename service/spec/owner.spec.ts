@@ -57,9 +57,12 @@ const pbLabel = (serviceId: string) => ({
   documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: LABEL_URL }],
 });
 
+let prevStoreIds: string | undefined;
+
 const configured = () => ({
   ...env, ACCOUNT_ISSUER: issuer, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: jwksUrl,
-  ACCOUNT_SIGNIN_URL: `${issuer}/ship-sign-in`, ACCOUNT_TOKEN_URL: `${issuer}/token`, SHIP_SESSION_SECRET: sessionKey, ...envOverrides,
+  ACCOUNT_SIGNIN_URL: `${issuer}/ship-sign-in`, ACCOUNT_TOKEN_URL: `${issuer}/token`, SHIP_SESSION_SECRET: sessionKey,
+  SHIP_STORE_IDS: "*", ...envOverrides,
 }) as unknown as Env;
 
 const pass = (claims: Record<string, unknown>) => new SignJWT(claims)
@@ -67,6 +70,8 @@ const pass = (claims: Record<string, unknown>) => new SignJWT(claims)
   .setSubject("synthetic-business").setIssuedAt().setExpirationTime("5m").sign(signingKey);
 
 beforeEach(async () => {
+  prevStoreIds = (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = "*";
   site = `site-${crypto.randomUUID()}`;
   issuer = `https://accounts-${crypto.randomUUID()}.example.invalid`;
   jwksUrl = `${issuer}/jwks`;
@@ -98,7 +103,11 @@ beforeEach(async () => {
     throw new Error(`unexpected fetch ${url}`);
   });
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  if (prevStoreIds === undefined) delete (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  else (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = prevStoreIds;
+});
 
 function cookies(response: Response): string {
   return response.headers.getSetCookie().map(value => value.split(";")[0]).filter(value => !value.endsWith("=")).join("; ");

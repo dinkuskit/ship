@@ -15,11 +15,15 @@ let site: string;
 let trackCalls: string[];
 let trackAnswer: (tracking: string) => Response;
 
-const configured = (extra: Record<string, string | undefined> = {}) => ({ ...env, PB_TRACKING_USER: USER, PB_TRACKING_PASSWORD: PASSWORD, ...extra }) as unknown as Env;
+let prevStoreIds: string | undefined;
+
+const configured = (extra: Record<string, string | undefined> = {}) => ({ ...env, PB_TRACKING_USER: USER, PB_TRACKING_PASSWORD: PASSWORD, SHIP_STORE_IDS: "*", ...extra }) as unknown as Env;
 const shipStore = (name = site) => env.SHIP_STORES.get(env.SHIP_STORES.idFromName(name));
 const index = () => trackingIndex(env as unknown as Env);
 
 beforeEach(async () => {
+  prevStoreIds = (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = "*";
   site = `site-${crypto.randomUUID()}`;
   // One index serves every store, so each test starts it empty.
   await runInDurableObject(index(), async (_, state) => state.storage.sql.exec("DELETE FROM tracked"));
@@ -36,7 +40,11 @@ beforeEach(async () => {
     return trackAnswer(decodeURIComponent(found[1]!));
   });
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  if (prevStoreIds === undefined) delete (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  else (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = prevStoreIds;
+});
 
 /** A bought label in the store, live unless said otherwise, as buying one leaves it. */
 async function soldLabel(tracking: string, options: { test?: boolean; labelId?: string; orderId?: string } = {}): Promise<string> {
@@ -239,4 +247,110 @@ test("a status named like a built-in, such as constructor, is an unknown status 
   const result = await update({ trackingEvents: ["constructor", "toString", "__proto__", "hasOwnProperty"].map(status => event("9400100000000000000015", status)) });
   expect(result.json.responses.map((r: { statusCode: number }) => r.statusCode)).toEqual([200, 200, 200, 200]);
   expect((await labelOf("9400100000000000000015")).delivery).toBeNull();
+});
+
+test("handleTrackingWebhook and checkDeliveries fail closed when SHIP_STORE_IDS is unset, empty, or excludes the store", async () => {
+  await soldLabel("9400100000000000000016");
+  const other = `site-${crypto.randomUUID()}`;
+  await index().add({ tracking: "9400100000000000000017", site: other, labelId: "label_other_old" });
+  await index().add({ tracking: "9400100000000000000018", site: other, labelId: "label_other_due" });
+
+  // Spy on SHIP_STORES.get to verify unserved stores never wake their Durable Object.
+  const storeGets: string[] = [];
+  const spyStores = new Proxy(env.SHIP_STORES, {
+    get(target, key) {
+      if (key === "get") return (id: DurableObjectId) => {
+        storeGets.push(id.toString());
+        return target.get(id);
+      };
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  // Backdate a >60d row so we can verify checkDeliveries doesn't even run index.due() mutations when no stores are served.
+  await runInDurableObject(index(), async (_, state) => {
+    state.storage.sql.exec("UPDATE tracked SET created_at = ? WHERE tracking = ?", Date.now() - 61 * 86_400_000, "9400100000000000000017");
+  });
+  const trackedSnapshot = () => runInDurableObject(index(), async (_, state) =>
+    state.storage.sql.exec<{ tracking: string; checked_at: number; done: number }>(
+      "SELECT tracking, checked_at, done FROM tracked ORDER BY tracking").toArray());
+  const before = await trackedSnapshot();
+
+  for (const denied of [undefined, "", "   ", "*, *", "*,site-other-only"]) {
+    const deniedEnv = configured({ SHIP_STORE_IDS: denied });
+    if (denied === undefined) delete (deniedEnv as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+
+    // Both normal scans and Manifest (delivery === null) fail closed with 403 without waking the DO.
+    const webhookRes = await update({
+      trackingEvents: [
+        event("9400100000000000000016", "InTransit"),
+        event("9400100000000000000016", "Manifest"),
+      ],
+    }, { env: { ...deniedEnv, SHIP_STORES: spyStores } as unknown as Env });
+    expect(webhookRes.status).toBe(200);
+    expect(webhookRes.json.responses.map((r: { statusCode: number }) => r.statusCode)).toEqual([403, 403]);
+    expect(storeGets).toEqual([]);
+
+    // checkDeliveries skips PB API calls and leaves excluded rows (including >60d) untouched.
+    expect(await checkDeliveries(deniedEnv)).toEqual({ asked: 0, moved: 0, failed: 0 });
+    expect(trackCalls).toEqual([]);
+    expect(await trackedSnapshot()).toEqual(before);
+  }
+
+  // With an allowlist for `site` only, `site` is polled and due `other` is skipped before touch/trackParcel.
+  trackAnswer = () => Response.json({
+    trackingNumber: "9400100000000000000016", status: "InTransit",
+    scanDetailsList: [{ packageStatus: "Acceptance", eventDate: "2026-10-21", eventTime: "07:00:00", scanDescription: "Accepted" }],
+  });
+  expect(await checkDeliveries(configured({ SHIP_STORE_IDS: site }))).toEqual({ asked: 1, moved: 1, failed: 0 });
+  expect(trackCalls).toEqual(["9400100000000000000016"]);
+  const after = await trackedSnapshot();
+  expect(after.find(r => r.tracking === "9400100000000000000016")!.checked_at).toBeGreaterThan(0);
+  expect(after.find(r => r.tracking === "9400100000000000000018")).toMatchObject({ checked_at: 0, done: 0 });
+});
+
+test("checkDeliveries does not let >500 earlier excluded-store rows starve admitted stores", async () => {
+  const excluded = `site-excluded-${crypto.randomUUID()}`;
+  const now = Date.now();
+  const expiredAt = now - 61 * 86_400_000;
+  const earlierAt = now - 10 * 60_000;
+
+  await soldLabel("9400100000000000000020");
+  await runInDurableObject(index(), async (_, state) => {
+    for (let i = 0; i < 505; i += 1) {
+      state.storage.sql.exec(
+        "INSERT INTO tracked (tracking, site, label_id, created_at, checked_at, done) VALUES (?, ?, ?, ?, 0, 0)",
+        `9400100000000099${String(i).padStart(6, "0")}`, excluded, `label_excluded_${i}`, earlierAt + i,
+      );
+    }
+    state.storage.sql.exec(
+      "INSERT INTO tracked (tracking, site, label_id, created_at, checked_at, done) VALUES (?, ?, ?, ?, 0, 0)",
+      "9400100000000088000001", excluded, "label_excluded_expired", expiredAt,
+    );
+    state.storage.sql.exec(
+      "INSERT INTO tracked (tracking, site, label_id, created_at, checked_at, done) VALUES (?, ?, ?, ?, 0, 0)",
+      "9400100000000088000002", site, "label_admitted_expired", expiredAt,
+    );
+  });
+
+  trackAnswer = tracking => Response.json({
+    trackingNumber: tracking, status: "InTransit",
+    scanDetailsList: [{ packageStatus: "Acceptance", eventDate: "2026-10-21", eventTime: "07:00:00", scanDescription: "Accepted" }],
+  });
+
+  expect(await checkDeliveries(configured({ SHIP_STORE_IDS: site }))).toEqual({ asked: 1, moved: 1, failed: 0 });
+  expect(trackCalls).toEqual(["9400100000000000000020"]);
+
+  const stats = await runInDurableObject(index(), async (_, state) => ({
+    excludedTouched: state.storage.sql.exec<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM tracked WHERE site = ? AND (checked_at != 0 OR done != 0)", excluded).one().n,
+    admittedExpiredDone: state.storage.sql.exec<{ done: number }>(
+      "SELECT done FROM tracked WHERE tracking = ?", "9400100000000088000002").one().done,
+    admittedLiveChecked: state.storage.sql.exec<{ checked_at: number }>(
+      "SELECT checked_at FROM tracked WHERE tracking = ?", "9400100000000000000020").one().checked_at,
+  }));
+  expect(stats.excludedTouched).toBe(0);
+  expect(stats.admittedExpiredDone).toBe(1);
+  expect(stats.admittedLiveChecked).toBeGreaterThan(0);
 });

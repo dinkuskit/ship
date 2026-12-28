@@ -30,12 +30,17 @@ let pbCancel: (() => Response | Promise<Response>) | null;
 /** A test's answer to the label PDF download, or null for the usual sandbox PDF. */
 let pdfDownload: (() => Response | Promise<Response>) | null;
 
+let prevStoreIds: string | undefined;
+
 const configured = () => ({
   ...env, ACCOUNT_ISSUER: issuer, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: jwksUrl,
   ACCOUNT_SIGNIN_URL: `${issuer}/ship-sign-in`, ACCOUNT_TOKEN_URL: `${issuer}/token`, SHIP_SESSION_SECRET: sessionKey,
+  SHIP_STORE_IDS: "*",
 }) as unknown as Env;
 
 beforeEach(async () => {
+  prevStoreIds = (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = "*";
   site = `site-${crypto.randomUUID()}`;
   issuer = `https://accounts-${crypto.randomUUID()}.example.invalid`;
   jwksUrl = `${issuer}/jwks`;
@@ -81,7 +86,11 @@ beforeEach(async () => {
     throw new Error(`unexpected Pitney Bowes call ${method} ${path}`);
   });
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  if (prevStoreIds === undefined) delete (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  else (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = prevStoreIds;
+});
 
 function cookies(response: Response): string {
   return response.headers.getSetCookie().map(value => value.split(";")[0]).filter(value => !value.endsWith("=")).join("; ");

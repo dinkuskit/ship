@@ -1,8 +1,19 @@
 import { env } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import saved from "../../tests/handoff/v0.4.0-store.json";
 import { initializeStoreSchema } from "../src/store";
+
+let prevStoreIds: string | undefined;
+beforeEach(() => {
+  prevStoreIds = (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = "*";
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  if (prevStoreIds === undefined) delete (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS;
+  else (env as unknown as { SHIP_STORE_IDS?: string }).SHIP_STORE_IDS = prevStoreIds;
+});
 
 // A store Ship 0.4.0 saved (tests/handoff/v0.4.0-store.json), with purchases it left
 // unconfirmed, opened by this version: nothing saved changes, and the purchases are

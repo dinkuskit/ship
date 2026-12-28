@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { deliveryFromScan, scanTime, TRACKING_NUMBER, type Delivery } from "./delivery.js";
+import { ServiceError } from "./errors.js";
+import { allowedStoreIds, assertSite } from "./isolation.js";
 import { pitneyConfig, trackParcel } from "./pitney.js";
 import type { StoreShipping } from "./store.js";
 
@@ -31,6 +33,7 @@ export class TrackingIndex extends DurableObject<Env> {
       tracking TEXT PRIMARY KEY, site TEXT NOT NULL, label_id TEXT NOT NULL,
       created_at INTEGER NOT NULL, checked_at INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0)`);
     this.sql.exec("CREATE INDEX IF NOT EXISTS tracked_open ON tracked (done, checked_at)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS tracked_open_site ON tracked (done, site, checked_at, created_at)");
   }
   /** A live label's tracking number, from the moment it is bought. */
   async add(entry: Tracked): Promise<void> {
@@ -52,10 +55,22 @@ export class TrackingIndex extends DurableObject<Env> {
     this.sql.exec("UPDATE tracked SET checked_at = ? WHERE tracking = ?", Date.now(), tracking);
   }
   /** Live labels still to ask about, least recently asked first. */
-  async due(limit = CHECK_LIMIT): Promise<Tracked[]> {
-    this.sql.exec("UPDATE tracked SET done = 1 WHERE done = 0 AND created_at < ?", Date.now() - TRACK_DAYS * 86_400_000);
+  async due(limit = CHECK_LIMIT, allowedSites?: readonly string[] | null): Promise<Tracked[]> {
+    const cutoff = Date.now() - TRACK_DAYS * 86_400_000;
+    if (allowedSites == null) {
+      this.sql.exec("UPDATE tracked SET done = 1 WHERE done = 0 AND created_at < ?", cutoff);
+      return this.sql.exec<{ tracking: string; site: string; label_id: string }>(
+        "SELECT tracking, site, label_id FROM tracked WHERE done = 0 ORDER BY checked_at, created_at LIMIT ?", limit).toArray()
+        .map(row => ({ tracking: row.tracking, site: row.site, labelId: row.label_id }));
+    }
+    if (allowedSites.length === 0 || limit <= 0) return [];
+    const sitesJson = JSON.stringify(allowedSites);
+    this.sql.exec(
+      "UPDATE tracked SET done = 1 WHERE done = 0 AND created_at < ? AND site IN (SELECT value FROM json_each(?))",
+      cutoff, sitesJson);
     return this.sql.exec<{ tracking: string; site: string; label_id: string }>(
-      "SELECT tracking, site, label_id FROM tracked WHERE done = 0 ORDER BY checked_at, created_at LIMIT ?", limit).toArray()
+      "SELECT tracking, site, label_id FROM tracked WHERE done = 0 AND site IN (SELECT value FROM json_each(?)) ORDER BY checked_at, created_at LIMIT ?",
+      sitesJson, limit).toArray()
       .map(row => ({ tracking: row.tracking, site: row.site, labelId: row.label_id }));
   }
 }
@@ -134,10 +149,15 @@ export async function handleTrackingWebhook(request: Request, env: Env): Promise
     try {
       const where = await trackingIndex(env).find(parsed.tracking);
       if (!where) { responses.push({ statusCode: 404, errors: [{ message: "not a label Ship sold" }] }); continue; }
+      assertSite(env, where.site);
       const recorded = parsed.delivery === null ? true : await recordDelivery(env, where, parsed.delivery);
       responses.push(recorded ? { statusCode: 200, errors: [] } : { statusCode: 404, errors: [{ message: "label not found" }] });
-    } catch {
-      responses.push({ statusCode: 500, errors: [{ message: "could not record this event" }] });
+    } catch (error) {
+      if (error instanceof ServiceError) {
+        responses.push({ statusCode: error.status, errors: [{ message: error.message }] });
+      } else {
+        responses.push({ statusCode: 500, errors: [{ message: "could not record this event" }] });
+      }
     }
   }
   return json({ responses }, 200, echo);
@@ -154,8 +174,20 @@ export async function checkDeliveries(env: Env): Promise<{ asked: number; moved:
   const config = pitneyConfig(env);
   const result = { asked: 0, moved: 0, failed: 0 };
   if (!config) return result;
+  let allowedSites: string[] | null;
+  try {
+    allowedSites = allowedStoreIds(env);
+  } catch {
+    return result;
+  }
+  if (allowedSites !== null && allowedSites.length === 0) return result;
   const index = trackingIndex(env);
-  for (const entry of await index.due()) {
+  for (const entry of await index.due(CHECK_LIMIT, allowedSites)) {
+    try {
+      assertSite(env, entry.site);
+    } catch {
+      continue;
+    }
     await index.touch(entry.tracking);
     let delivery: Delivery | null;
     try {

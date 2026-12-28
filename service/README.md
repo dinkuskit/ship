@@ -29,7 +29,7 @@ The store is the pass's `site_id`, never anything in the request.
 Other failures:
 
 - `401` for a missing or invalid pass;
-- `403` for a pass without `ship:orders` or a usable `site_id`, or (`STORE_NOT_SERVED`) for a store a self-hosted Ship does not list in `SHIP_STORE_IDS`;
+- `403` for a pass without `ship:orders` or a usable `site_id`, or (`STORE_NOT_SERVED`) when `SHIP_STORE_IDS` is unset, empty, or does not list the store (or exact `*` for hosted multi-tenant mode);
 - `413` for a body over 256 KiB;
 - `503` until the three `ACCOUNT_*` settings are set.
 
@@ -103,6 +103,7 @@ value. The vars below live in the Cloudflare dashboard and survive every deploy.
   - `ACCOUNT_JWKS_URL=https://dinkuskit.com/account/.well-known/jwks.json`
   - `ACCOUNT_SIGNIN_URL=https://dinkuskit.com/account/ship-sign-in`
   - `ACCOUNT_TOKEN_URL=https://dinkuskit.com/api/ship-sign-in/token`
+  - `SHIP_STORE_IDS=*` (explicit multi-tenant opt-in for hosted `ship.dinkuskit.com`; unset or empty fails closed and serves no stores)
 - **Secret:** `SHIP_SESSION_SECRET`, 32 or more random characters, set with `wrangler secret put`. The label page answers 503 until it and the two sign-in URLs are set.
 - **Shipped email:** var `SHIP_EMAIL_FROM=orders@dinkuskit.com` and the `EMAIL` send_email binding (already in `wrangler.jsonc`), with Cloudflare Email Service sending for dinkuskit.com as DinkusKit.com's own sign-in emails do. Until the var is set, completions wait and nothing is sent. Once it is set, waiting emails go out on Commerce's next call to Ship; anything waiting more than 3 days is dropped.
 - **Route:** `ship.dinkuskit.com`. Keep `global_fetch_strictly_public` enabled so token and JWKS requests reach the DinkusKit.com Worker on the same zone. Token exchange uses manual redirect handling and rejects non-2xx replies without forwarding the sign-in code.
@@ -113,8 +114,11 @@ value. The vars below live in the Cloudflare dashboard and survive every deploy.
 ## On your own Cloudflare account
 
 [docs/self-hosting.md](../docs/self-hosting.md) has the steps, with `wrangler.self-host.jsonc`
-(`npm run build:self-host` is its dry build). Hosted Ship never sets that config's
-`SHIP_STORE_IDS`: unset, Ship serves every store DinkusKit.com signs a pass for.
+(`npm run build:self-host` is its dry build). When `SHIP_STORE_IDS` is unset or empty,
+Ship fails closed and refuses every store (except an isolated sandbox deployment pinned to
+`SHIP_SITE_ID`). Hosted multi-tenant Ship must explicitly set `SHIP_STORE_IDS=*` in its
+dashboard vars; self-hosted deployments list only their own comma-separated Store IDs (any
+`*` entry mixed into a list is ignored).
 
 ## Isolated TEST recipient preparation
 
