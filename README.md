@@ -75,7 +75,9 @@ nothing is charged. Live postage is not on yet
    (or practice labels) and never live postage.
 4. The store hands the label to Commerce within a few minutes, and Commerce
    marks the order Completed with the tracking number, exactly as from Ship's own
-   page. The Store emails plugin then tells the shopper.
+   page. With a sender set up and shipping confirmations on, the Store emails
+   plugin can notify the shopper. For TEST orders it emails the store's first
+   Administrator instead.
 
 ## Develop
 

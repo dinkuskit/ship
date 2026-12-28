@@ -8,7 +8,7 @@ For orders, yes: the paid orders Ship labels come from DinkusKit Commerce. To co
 
 **Who emails the shopper?**
 
-The Store emails plugin sends the shipping email when an order completes. Ship buys and prints the label.
+The Store emails plugin can send a shipping confirmation when an order completes. For TEST orders it emails the store's first Administrator instead. If you replace a label, share the new tracking number with the shopper directly.
 
 **Does cancelling a label refund the customer's order?**
 
