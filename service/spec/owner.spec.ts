@@ -327,6 +327,34 @@ test("a TEST order gets a free Pitney Bowes sandbox label that stays TEST, shows
   expect(await (await request("GET", orderPath, { cookie })).text()).not.toContain("USPS refunds your postage account");
 });
 
+test("an address correction during See prices discards the old rates and keeps the package for a new quote", async () => {
+  await sendOrder();
+  const cookie = await signedIn();
+  const boxId = await setUp(cookie);
+  const path = `/stores/${site}/orders/${encodeURIComponent("order:abc")}/prices`;
+  const form = { version: "1", boxId, weightOz: "30.5", service: "PM", intent: "buy" };
+  pbAnswer = async call => {
+    if (call.url.pathname.endsWith("/rates") && call.body.rates[0].serviceId === "PM") {
+      await sendOrder({ version: 2, shipTo: { name: "Demo Shopper", line1: "2 Example Way", city: "Brooklyn", region: "NY", postalCode: "11201", country: "US" } });
+    }
+    return sandbox(call);
+  };
+  const changed = await request("POST", path, { cookie, form });
+  const page = await changed.text();
+  expect(changed.status).toBe(409);
+  expect(page).toContain("The order changed in Commerce");
+  expect(page).toContain("11201");
+  expect(page).not.toContain("$9.35");
+  expect(page).toContain('name="version" value="2"');
+  expect(page).toContain('value="30.5"');
+
+  pbAnswer = sandbox;
+  const fresh = await request("POST", path, { cookie, form: { ...form, version: "2" } });
+  expect(fresh.status).toBe(200);
+  expect(await fresh.text()).toContain("USPS Priority Mail: $9.35");
+  expect(creates()).toHaveLength(0);
+});
+
 test("Ground Advantage and Priority Mail ask Pitney Bowes for USPS Tracking, which Express already has", async () => {
   await sendOrder();
   const cookie = await signedIn();

@@ -75,6 +75,8 @@ If Ship cancels the label before the store picks it up, Commerce never gets that
 
 Ship makes labels for the 50 states and DC only. An address in a US territory (Puerto Rico, the US Virgin Islands, Guam and the other islands) or a military APO, FPO or DPO address needs customs forms, which Ship does not make yet, so the order shows **Fix address**. Ship goes by the ZIP code as well as the state, so a territory or military ZIP code typed with a state's name is caught too. Hawaii and Alaska are states and get labels.
 
+If the order changes in Commerce while Ship is getting prices, Ship discards the old rates. Check the updated address and package, then press **See prices** again if the order still needs a label.
+
 If any item has no weight in Commerce, the plugin shows its weight as **Not set** and warns you to weigh the whole package. The prefilled package weight includes only known item weights and the empty box; update it before checking prices or buying a label. If the plugin rejects the weight, correct it in the same form; it keeps the selected box and label kind. For a sandbox or live label, check prices again using the corrected weight before buying.
 
 On Ship's own order page, **Labels** keeps the full tracking number, package, postage and **Open PDF to print** / **Cancel label** actions together. On phones each label's fields stack rather than pushing its actions offscreen. Printing reopens the label already bought; it does not buy another one.

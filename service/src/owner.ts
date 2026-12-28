@@ -72,6 +72,11 @@ const ROUTES: PageRoute[] = [
       const outcome = await outcomeOf(store.quoteLabel({ orderId: params[0]!, fields }));
       const summary = await store.orderSummary(params[0]!);
       if (!summary) return messagePage("Order not found", "Ship has not received this order.", { href: `${storePath(site)}/orders`, text: "Back to orders" }, 404);
+      if (outcome.ok && Number(fields.version) !== summary.order.version) {
+        return html(orderPage(site, session.email, summary, await store.getSettings(), {
+          fields, error: "The order changed in Commerce. Check the updated details and get new prices before buying a label.",
+        }), 409);
+      }
       const form = outcome.ok ? { fields, quotes: outcome.body as Quotes } : { fields, error: outcome.message };
       return html(orderPage(site, session.email, summary, await store.getSettings(), form), outcome.ok ? 200 : errorStatus(outcome));
     },
