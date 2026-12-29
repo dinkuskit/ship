@@ -18,7 +18,7 @@ is charged. Sandbox and practice labels cannot be used to mail parcels.
 3. In **Store → Shipping settings**, check the ship-from address and box sizes.
 
 You can connect Ship independently. To see orders, your store’s server
-must [send paid Commerce orders to Ship](docs/contracts/ship-sync-v1.md).
+must [send paid Commerce orders to Ship](https://github.com/dinkuskit/ship/blob/main/docs/contracts/ship-sync-v1.md).
 Other order sources aren’t supported yet. Inventory is optional.
 
 ## Try a test label
@@ -43,5 +43,5 @@ before trying again.
 Use `npm install @dinkuskit/ship` to register the plugin in code instead of
 the Registry. The service runs separately.
 
-[Hosted service](service/README.md) · [Self-hosting](docs/self-hosting.md) ·
-[Integration and local checks](docs/guide.md) · [Releases](CHANGELOG.md)
+[Hosted service](https://github.com/dinkuskit/ship/blob/main/service/README.md) · [Self-hosting](https://github.com/dinkuskit/ship/blob/main/docs/self-hosting.md) ·
+[Integration and local checks](https://github.com/dinkuskit/ship/blob/main/docs/guide.md) · [Releases](https://github.com/dinkuskit/ship/blob/main/CHANGELOG.md)
