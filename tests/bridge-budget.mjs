@@ -6,13 +6,16 @@ export const SANDBOX_BRIDGE_LIMIT = 30;
  */
 export function meterBridge(ctx, { limit = SANDBOX_BRIDGE_LIMIT, label = "sandbox invocation" } = {}) {
   let calls = 0;
+  let overflowError = null;
   const names = [];
   const take = (kind, key) => {
     calls += 1;
     const callName = `${kind}.${String(key)}`;
     names.push(callName);
     if (calls > limit) {
-      throw new Error(`${label}: sandbox bridge call ${calls} exceeded ${limit} (${callName})`);
+      const error = new Error(`${label}: sandbox bridge call ${calls} exceeded ${limit} (${callName})`);
+      if (!overflowError) overflowError = error;
+      throw error;
     }
   };
   const wrap = (target, kind) => {
@@ -48,9 +51,27 @@ export function meterBridge(ctx, { limit = SANDBOX_BRIDGE_LIMIT, label = "sandbo
     ...(ctx.users ? { users: wrap(ctx.users, "users") } : {}),
     ...(ctx.media ? { media: wrap(ctx.media, "media") } : {}),
   };
+  const assertWithinBudget = () => {
+    if (overflowError) throw overflowError;
+    if (calls > limit) {
+      throw new Error(`${label}: sandbox bridge calls ${calls} exceeded ${limit}`);
+    }
+  };
   return {
     ctx: metered,
     get calls() { return calls; },
+    get exceeded() { return overflowError !== null || calls > limit; },
+    get overflowError() { return overflowError; },
     names,
+    assertWithinBudget,
   };
+}
+
+export async function withBridgeBudget(ctx, options, fn) {
+  const meter = meterBridge(ctx, options);
+  try {
+    return await fn(meter.ctx, meter);
+  } finally {
+    meter.assertWithinBudget();
+  }
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import plugin from "../dist/plugin.mjs";
-import { meterBridge, SANDBOX_BRIDGE_LIMIT } from "./bridge-budget.mjs";
+import { meterBridge, SANDBOX_BRIDGE_LIMIT, withBridgeBudget } from "./bridge-budget.mjs";
 
 const SITE = "site_demo";
 const KEY = "dk_store_" + "k".repeat(43);
@@ -78,13 +78,69 @@ test("bridge budget meter rejects the 31st bridge call in one invocation and res
   assert.equal(second.calls, 30);
 });
 
+test("post-invocation assertion rejects even when a handler catches the 31st-call error and causes zero side effects", async () => {
+  const ctx = mockContext();
+  let fetchCalls = 0;
+  const origFetch = ctx.http.fetch;
+  ctx.http.fetch = async (...args) => {
+    fetchCalls += 1;
+    return origFetch(...args);
+  };
+
+  let swallowed = false;
+  await assert.rejects(
+    () => withBridgeBudget(ctx, { label: "swallowed-overflow" }, async meteredCtx => {
+      for (let i = 0; i < 30; i += 1) {
+        await meteredCtx.kv.get("cache:pass:site_demo");
+      }
+      try {
+        await meteredCtx.kv.set("should-not-write", "value");
+      } catch {
+        swallowed = true;
+      }
+      try {
+        await meteredCtx.http.fetch("https://ship.dinkuskit.com/v1/admin/orders");
+      } catch {
+        // Also swallowed; first overflow error must still be preserved.
+      }
+      return { ok: true };
+    }),
+    /swallowed-overflow: sandbox bridge call 31 exceeded 30 \(kv\.set\)/,
+  );
+  assert.equal(swallowed, true);
+  assert.equal(await ctx.kv.get("should-not-write"), null, "rejected 31st call must not mutate KV");
+  assert.equal(fetchCalls, 0, "rejected 32nd call must not invoke http.fetch");
+
+  // Even when the handler throws a different non-budget error after exceeding budget, the budget error wins.
+  await assert.rejects(
+    () => withBridgeBudget(ctx, { label: "overflow-then-throw" }, async meteredCtx => {
+      for (let i = 0; i < 30; i += 1) {
+        await meteredCtx.kv.get("cache:pass:site_demo");
+      }
+      try {
+        await meteredCtx.http.fetch("https://ship.dinkuskit.com/v1/admin/orders");
+      } catch {
+        throw new Error("unrelated handler failure");
+      }
+    }),
+    /overflow-then-throw: sandbox bridge call 31 exceeded 30 \(http\.fetch\)/,
+  );
+  assert.equal(fetchCalls, 0, "rejected 31st call must have zero side effects");
+});
+
 test("key sandboxed Ship handlers stay within the 30-call bridge budget", async () => {
   const ctx = mockContext();
   const track = async (label, fn) => {
-    const meter = meterBridge(ctx, { label });
-    await fn(meter.ctx);
-    assert.ok(meter.calls <= SANDBOX_BRIDGE_LIMIT, `${label} made ${meter.calls} bridge calls`);
-    return meter.calls;
+    let calls = 0;
+    await withBridgeBudget(ctx, { label }, async (meteredCtx, meter) => {
+      try {
+        return await fn(meteredCtx);
+      } finally {
+        calls = meter.calls;
+      }
+    });
+    assert.ok(calls <= SANDBOX_BRIDGE_LIMIT, `${label} made ${calls} bridge calls`);
+    return calls;
   };
 
   await track("route:admin(/shipping)", c => plugin.routes.admin.handler({

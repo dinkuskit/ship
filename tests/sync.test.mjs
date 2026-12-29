@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import plugin from "../dist/plugin.mjs";
-import { meterBridge, SANDBOX_BRIDGE_LIMIT } from "./bridge-budget.mjs";
+import { SANDBOX_BRIDGE_LIMIT, withBridgeBudget } from "./bridge-budget.mjs";
 
 // The private sync route against stand-ins for DinkusKit.com's store-passes and hosted Ship. The Ship
 // stand-in keeps orders by version and labels by event id, as service/src/store.ts does, so repeated,
@@ -87,12 +87,13 @@ function host({ connection = { siteId: SITE, storeKey: KEY }, service = shipServ
   };
   const call = async (input, route = {}) => {
     counted.calls = 0;
-    const meter = meterBridge(ctx, { label: "route:sync" });
-    try {
-      return await sync({ input, request: { url: "https://shop.example.test/", method: "POST", headers: {} }, ...route }, meter.ctx);
-    } finally {
-      counted.calls = meter.calls;
-    }
+    return withBridgeBudget(ctx, { label: "route:sync" }, async (meteredCtx, meter) => {
+      try {
+        return await sync({ input, request: { url: "https://shop.example.test/", method: "POST", headers: {} }, ...route }, meteredCtx);
+      } finally {
+        counted.calls = meter.calls;
+      }
+    });
   };
   return { ctx, call, service, sent, trades, logs, kv, counted };
 }
