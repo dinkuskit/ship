@@ -1,0 +1,122 @@
+# Ship integration and development
+
+[Back to Ship](../README.md)
+
+[Plugin and service](#plugin-and-service) ·
+[Status and installation](#status-and-installation) ·
+[How a label gets bought from the store admin](#how-a-label-gets-bought-from-the-store-admin) ·
+[Develop](#develop) ·
+[Decisions and history](#decisions-and-history)
+
+## Plugin and service
+
+- **The Ship plugin** (repository root, Registry names `dinkus-ship` and
+  `dinkus-ship-beta`): a sandboxed EmDash plugin with two admin pages,
+  "Shipments" and "Shipping settings". Editors and Administrators see the paid orders handed over to
+  Ship, see USPS prices, press Buy label, Print label (the PDF opens in a new
+  tab) and Cancel label. It keeps no label data: every click reads from, or buys
+  through, hosted Ship, so the service owns the label history. Its private `sync` route
+  is how the store's own code hands paid orders to Ship and bought labels back
+  to Commerce. See the [handoff contract](contracts/ship-sync-v1.md) and
+  the [plugin wire contract](contracts/ship-plugin-v1.md).
+- **The hosted Ship service** ([`service/`](../service/README.md)): the Cloudflare
+  Worker behind ship.dinkuskit.com. It takes the store's orders, buys, keeps and
+  cancels labels, and serves the owner's own pages
+  (Sign in with DinkusKit.com): Settings, the owner's Pitney Bowes postage
+  account, refunds and label history. It is the full path and the fallback
+  when the plugin is not installed. A developer can also run it on their own
+  Cloudflare account ([steps](self-hosting.md)).
+
+## Status and installation
+
+The [release workflow](../.github/workflows/release.yml) publishes
+`dinkus-ship` to the EmDash Registry, then mirrors the version tag to
+`@dinkuskit/ship` on npm in a separate job. For hosted Ship, install **DinkusKit Ship** from
+the Registry and open **Store > Shipments** to connect.
+
+If you manage the store's EmDash configuration in code, install the package
+instead:
+
+```sh
+npm install @dinkuskit/ship
+# or
+pnpm add @dinkuskit/ship
+```
+
+The package exports a sandboxed plugin descriptor, not the hosted service.
+To use your own service, follow the [self-hosting guide](self-hosting.md)
+to mount the plugin with the correct ID and allowed hosts.
+
+Hosted Ship runs on the Pitney Bowes sandbox: labels are sandbox labels and
+nothing is charged. Live postage is not on yet
+([service status](../service/README.md)).
+
+## How a label gets bought from the store admin
+
+1. An Administrator presses **Connect** on the Shipments page and the business
+   owner presses Approve at DinkusKit.com. When the
+   store is already connected, the page offers **Finish setup** instead, with no
+   second Approve. Either way Ship turns on for the store, and DinkusKit.com
+   gives the plugin its own store key, good only for Ship's passes, which
+   the plugin keeps in its encrypted settings. Nobody pastes a key.
+2. The plugin trades the key at `https://dinkuskit.com/api/store-passes` for a
+   5-minute `ship:admin` pass and reuses that pass for later clicks for up to a
+   minute, so a burst of clicks shares one trade and a Disconnect at
+   DinkusKit.com stops clicks within a minute. The key never goes to Ship or a
+   store page.
+3. With the pass, the plugin asks Ship for the orders, prices, the label, a
+   print link or a cancel. Ship buys from Pitney Bowes with DinkusKit's developer
+   keys and the store's own postage account; TEST orders get free sandbox labels
+   (or practice labels) and never live postage.
+4. The store hands the label to Commerce within a few minutes, and Commerce
+   marks the order Completed with the tracking number, exactly as from Ship's own
+   page. If configured, Store emails notifies the shopper.
+
+## Develop
+
+Node 24 (see `.nvmrc`; `>=24.15.0 <25`, the lowest Node 24 EmDash's registry
+verifier runs on). To move an existing Node 22 checkout, switch Node (mise, nvm
+and fnm read `.nvmrc`; `node --version` must print v24.x) and run `npm ci`
+again here and in `service/`, since `node_modules` installed under Node 22
+fails the engine check. Cloud sessions get Node 24 from the environment's
+setup script; the session hook installs nothing on another Node.
+
+```sh
+npm ci --ignore-scripts
+npm --prefix service ci --ignore-scripts  # also needed for the full check
+npm run typecheck
+npm test            # builds the plugin, runs the 128 KiB Registry bundle check, then the tests
+bin/verify-ship quick  # the feature map check, then the above; CI runs this on every pull request
+bin/verify-ship full   # quick plus the hosted service's checks, the order handoff end to end and a dry release preparation
+```
+
+[FEATURE_MAP.md](../FEATURE_MAP.md) maps Ship's surfaces to their files, entry points,
+driver actions, success states and verifier tier. `bin/verify-ship quick` starts by
+checking it against the tree (`scripts/check-feature-map.mjs`), and the Repository
+contract workflow runs that tier on every pull request and push to main, next to CI.
+
+`src/plugin.ts` is the Registry entry; `src/admin.ts` handles admin
+interactions, `src/pages.ts` draws the Block Kit pages, `src/sync.ts` is the
+order handoff and `src/ship.ts` talks to DinkusKit.com and Ship. The manifest is `emdash-plugin.jsonc`. The plugin
+CLI's declaration build needs TypeScript's JavaScript API, so this directory
+pins TypeScript 6; the service under `service/` type-checks on TypeScript 7.
+
+Releases go through Changesets and the EmDash Registry: see
+[docs/RELEASING.md](RELEASING.md).
+
+## Decisions and history
+
+- [Ship plugin in the store admin](decisions/ship-registry-plugin.md)
+- [Charter](CHARTER.md)
+- [Run Ship on your own Cloudflare account](self-hosting.md)
+- [Feature map](../FEATURE_MAP.md)
+- [USPS feasibility research, 2026-09-30](research/usps-feasibility-20260930.md)
+- [Minimal Commerce–Ship contract](contracts/commerce-ship-v1.md)
+- [Vendor, account, and funding brief](decisions/vendor-account-funding-brief.md)
+- [Public citations](CITATIONS.md)
+
+Commerce owns merchant-configured checkout shipping charges and manual
+fulfillment. Ship owns labels. Ship cannot depend on Inventory. Paid Commerce
+totals stay immutable and distinct from postage. Pitney Bowes is the postage
+provider: one DinkusKit developer account, each owner their own postage account
+(decision 2a).
