@@ -2370,12 +2370,21 @@ export class StoreShipping extends DurableObject<Env> {
             labelId: row.label_id,
             ...(Number.isFinite(createdAtMs) ? { createdAt: createdAtMs } : {}),
           });
-          if (outcome.status === "conflict") {
+          if (outcome.status === "deferred") {
+            const wait = TRACKING_RETRY_MS[Math.min(row.attempts, TRACKING_RETRY_MS.length - 1)]!;
+            this.sql.exec(
+              "UPDATE tracking_work SET attempts = attempts + 1, next_at = ? WHERE label_id = ? AND action = ? AND tracking_rev = ?",
+              Date.now() + wait, row.label_id, row.action, row.tracking_rev,
+            );
+            continue;
+          }
+          if (outcome.status === "conflict" || (outcome.status === "already_exists" && outcome.state === "conflict")) {
+            const reason = outcome.status === "conflict" ? outcome.reason : "competing_active_claimants";
             this.sql.exec(
               `INSERT INTO label_tracking_conflicts (label_id, reason, recorded_at)
                VALUES (?, ?, ?)
                ON CONFLICT (label_id) DO UPDATE SET reason = excluded.reason, recorded_at = excluded.recorded_at`,
-              row.label_id, outcome.reason, Date.now(),
+              row.label_id, reason, Date.now(),
             );
           }
         } else {

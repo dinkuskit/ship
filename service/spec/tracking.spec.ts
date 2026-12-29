@@ -1353,3 +1353,280 @@ test("recovered purchase preserves original purchase start time so scans before 
   expect(await checkDeliveries(configured())).toEqual({ asked: 1, moved: 1, failed: 0 });
   expect((await labelOf(tracking)).delivery).toMatchObject({ state: "out_for_delivery", note: "Polled 09:25 scan" });
 });
+
+test("transient RPC failure during reconciliation defers live promotion against competing active-unverified without conflict (single-batch, multi-batch, runtime addOwned, and true dual-live)", async () => {
+  // --- 1. Single-batch transient RPC failure on Store A ---
+  const siteA = `site-defer-a-${crypto.randomUUID()}`;
+  const siteB = `site-defer-b-${crypto.randomUUID()}`;
+  const tShared = "9400DEFERSINGLE000001";
+  const tOtherB = "9400DEFEROTHERB000001";
+  const oldIso = new Date(Date.now() - 4 * DAY_MS).toISOString();
+  const newIso = DEFAULT_CREATED_AT;
+
+  // Store A has a cancelled label for tShared whose legacy row migrated as active-unverified.
+  const lblA = await soldLabel(tShared, { storeSite: siteA, labelId: "lbl_def_a", orderId: "order:da1", createdAt: oldIso, skipIndex: true });
+  await runInDurableObject(shipStore(siteA), async (_, state) =>
+    state.storage.sql.exec("UPDATE labels SET status = 'cancelled', cancelled_at = ? WHERE label_id = ?", oldIso, lblA),
+  );
+  // Store B has another provisional row (tOtherB) plus a valid live replacement label reusing tShared.
+  const lblBOther = await soldLabel(tOtherB, { storeSite: siteB, labelId: "lbl_def_b_other", orderId: "order:db0", createdAt: newIso, skipIndex: true });
+  const lblBLive = await soldLabel(tShared, { storeSite: siteB, labelId: "lbl_def_b_live", orderId: "order:db1", createdAt: newIso, skipIndex: true });
+
+  await runInDurableObject(index(), async (_, state) => {
+    const sql = state.storage.sql;
+    sql.exec(
+      "INSERT INTO tracked (tracking, site, label_id, state, created_at, checked_at, done, state_reason) VALUES (?, ?, ?, 'active-unverified', ?, 0, 0, 'migrated_v1')",
+      tShared, siteA, lblA, Date.parse(oldIso),
+    );
+    sql.exec(
+      "INSERT INTO tracked (tracking, site, label_id, state, created_at, checked_at, done, state_reason) VALUES (?, ?, ?, 'active-unverified', ?, 0, 0, 'migrated_v1')",
+      tOtherB, siteB, lblBOther, Date.parse(newIso),
+    );
+  });
+
+  // Fail Store A's trackingReconciliationClaims RPC once on Tick 1, and count RPCs to Store B.
+  let failSiteA = true;
+  let siteBRpcs = 0;
+  const siteAIdStr = env.SHIP_STORES.idFromName(siteA).toString();
+  const siteBIdStr = env.SHIP_STORES.idFromName(siteB).toString();
+  const origEnvSingle = await runInDurableObject(index(), async (instance: TrackingIndex) => {
+    const prev = (instance as unknown as { env: Env }).env;
+    (instance as unknown as { env: Env }).env = {
+      ...prev,
+      SHIP_STORES: {
+        idFromName: (name: string) => prev.SHIP_STORES.idFromName(name),
+        get: (id: DurableObjectId) => {
+          const stub = prev.SHIP_STORES.get(id);
+          if (id.toString() === siteAIdStr) {
+            return new Proxy(stub, {
+              get(target, key) {
+                if (key === "then") return undefined;
+                if (key === "trackingReconciliationClaims") {
+                  return async () => {
+                    if (failSiteA) {
+                      failSiteA = false;
+                      throw new Error("transient Store A RPC outage");
+                    }
+                    return await target.trackingReconciliationClaims();
+                  };
+                }
+                const val = Reflect.get(target, key);
+                return typeof val === "function" ? (...args: unknown[]) => (val as (...a: unknown[]) => unknown)(...args) : val;
+              },
+            });
+          }
+          if (id.toString() === siteBIdStr) {
+            return new Proxy(stub, {
+              get(target, key) {
+                if (key === "then") return undefined;
+                if (key === "trackingReconciliationClaims") {
+                  return async () => {
+                    siteBRpcs += 1;
+                    return await target.trackingReconciliationClaims();
+                  };
+                }
+                const val = Reflect.get(target, key);
+                return typeof val === "function" ? (...args: unknown[]) => (val as (...a: unknown[]) => unknown)(...args) : val;
+              },
+            });
+          }
+          return stub;
+        },
+      } as unknown as Env["SHIP_STORES"],
+    };
+    return prev;
+  });
+
+  try {
+    // Tick 1: A fails transiently, B reconciles tOtherB and DEFERS tShared without conflict/suspension.
+    const tick1 = await index().reconcileUnverifiedBatch([siteA, siteB]);
+    expect(tick1.conflicts).toBe(0);
+    expect(tick1.promoted).toBe(1); // tOtherB promoted
+    expect(await index().findOwned(tOtherB)).toMatchObject({ site: siteB, labelId: lblBOther });
+    expect(await index().findOwned(tShared)).toBeNull();
+    expect(await index().metrics()).toMatchObject({ activeSuspensions: 0, conflictRecords: 0, trackedUnverified: 1 });
+    expect(await runInDurableObject(index(), async (_, state) => state.storage.getAlarm())).not.toBeNull();
+
+    // While A is still in backoff, another reconcile invocation must NOT spin-loop RPCs to B.
+    const bCallsAfterTick1 = siteBRpcs;
+    const midTick = await index().reconcileUnverifiedBatch([siteA, siteB]);
+    expect(midTick.subrequestsUsed).toBe(0);
+    expect(siteBRpcs).toBe(bCallsAfterTick1);
+
+    // Tick 2: A's backoff elapses and A recovers -> A's orphan cancels, B's live label promotes cleanly!
+    const tick2 = await index().reconcileUnverifiedBatch([siteA, siteB], RECONCILE_BATCH_LIMIT, true);
+    expect(tick2.conflicts).toBe(0);
+    expect(tick2.promoted).toBe(1);
+    expect(tick2.terminalRecorded).toBeGreaterThanOrEqual(1);
+    expect(await index().findOwned(tShared)).toMatchObject({ tracking: tShared, site: siteB, labelId: lblBLive });
+    expect(await index().metrics()).toMatchObject({ activeSuspensions: 0, conflictRecords: 0, trackedUnverified: 0 });
+    const rowAState = await runInDurableObject(index(), async (_, state) =>
+      state.storage.sql.exec<{ state: string }>("SELECT state FROM tracked WHERE tracking = ? AND site = ? AND label_id = ?", tShared, siteA, lblA).one().state,
+    );
+    expect(rowAState).toBe("cancelled");
+
+    // Webhook delivers cleanly to B (and not to A).
+    const hookSingle = await update({
+      trackingEvents: [event(tShared, "Delivered", { eventDate: DAY_2, eventTime: "12:00:00", eventDescription: "Delivered to B after A recovery" })],
+    });
+    expect(hookSingle.status).toBe(200);
+    expect(hookSingle.json.responses[0].statusCode).toBe(200);
+    expect((await labelOf(tShared, siteB, "order:db1")).delivery).toMatchObject({ state: "delivered", note: "Delivered to B after A recovery" });
+    expect((await labelOf(tShared, siteA, "order:da1")).delivery).toBeNull();
+  } finally {
+    await runInDurableObject(index(), async (instance: TrackingIndex) => {
+      (instance as unknown as { env: Env }).env = origEnvSingle;
+    });
+  }
+
+  // --- 2. Multi-batch (> RECONCILE_BATCH_LIMIT) transient RPC failure variant ---
+  const totalSites = RECONCILE_BATCH_LIMIT + 3;
+  const multiSites = Array.from({ length: totalSites }, (_, i) => `site-mb-def-${String(i).padStart(2, "0")}-${crypto.randomUUID()}`);
+  const tMulti = "9400DEFERMULTI0000001";
+  const siteFirst = multiSites[0]!;
+  const siteLast = multiSites[totalSites - 1]!;
+
+  // siteLast (batch 2) holds an active-unverified row for tMulti that is actually cancelled.
+  const lblLastCancelled = await soldLabel(tMulti, { storeSite: siteLast, labelId: "lbl_mb_last_cancel", orderId: "order:mb_c", createdAt: oldIso, skipIndex: true });
+  await runInDurableObject(shipStore(siteLast), async (_, state) =>
+    state.storage.sql.exec("UPDATE labels SET status = 'cancelled', cancelled_at = ? WHERE label_id = ?", oldIso, lblLastCancelled),
+  );
+  // siteFirst (batch 1) holds a valid live replacement label for tMulti.
+  const lblFirstLive = await soldLabel(tMulti, { storeSite: siteFirst, labelId: "lbl_mb_first_live", orderId: "order:mb_l", createdAt: newIso, skipIndex: true });
+
+  for (let i = 0; i < totalSites; i += 1) {
+    const s = multiSites[i]!;
+    const t = `9400MBDEF000000000${String(i).padStart(3, "0")}`;
+    const lbl = await soldLabel(t, { storeSite: s, labelId: `lbl_mbd_${i}`, orderId: `order:mbd_${i}`, skipIndex: true });
+    await runInDurableObject(index(), async (_, state) => {
+      state.storage.sql.exec(
+        "INSERT INTO tracked (tracking, site, label_id, state, created_at, checked_at, done, state_reason) VALUES (?, ?, ?, 'active-unverified', ?, 0, 0, 'migrated_v1')",
+        t, s, lbl, DEFAULT_CREATED_MS,
+      );
+    });
+  }
+  await runInDurableObject(index(), async (_, state) => {
+    state.storage.sql.exec(
+      "INSERT INTO tracked (tracking, site, label_id, state, created_at, checked_at, done, state_reason) VALUES (?, ?, ?, 'active-unverified', ?, 0, 0, 'migrated_v1')",
+      tMulti, siteLast, lblLastCancelled, Date.parse(oldIso),
+    );
+  });
+
+  let failLastOnce = true;
+  const siteLastIdStr = env.SHIP_STORES.idFromName(siteLast).toString();
+  const origEnvMulti = await runInDurableObject(index(), async (instance: TrackingIndex) => {
+    const prev = (instance as unknown as { env: Env }).env;
+    (instance as unknown as { env: Env }).env = {
+      ...prev,
+      SHIP_STORES: {
+        idFromName: (name: string) => prev.SHIP_STORES.idFromName(name),
+        get: (id: DurableObjectId) => {
+          const stub = prev.SHIP_STORES.get(id);
+          if (id.toString() === siteLastIdStr) {
+            return new Proxy(stub, {
+              get(target, key) {
+                if (key === "then") return undefined;
+                if (key === "trackingReconciliationClaims") {
+                  return async () => {
+                    if (failLastOnce) {
+                      failLastOnce = false;
+                      throw new Error("transient batch-2 RPC failure");
+                    }
+                    return await target.trackingReconciliationClaims();
+                  };
+                }
+                const val = Reflect.get(target, key);
+                return typeof val === "function" ? (...args: unknown[]) => (val as (...a: unknown[]) => unknown)(...args) : val;
+              },
+            });
+          }
+          return stub;
+        },
+      } as unknown as Env["SHIP_STORES"],
+    };
+    return prev;
+  });
+
+  try {
+    // Run Pass 1 batch 1, Pass 1 batch 2 (siteLast fails!), Pass 2 batch 1 (siteFirst defers tMulti), Pass 2 batch 2.
+    await index().reconcileUnverifiedBatch(multiSites, RECONCILE_BATCH_LIMIT, true);
+    for (let tick = 0; tick < 5; tick += 1) {
+      const sweepStillOpen = await runInDurableObject(index(), async (_, state) =>
+        state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tracking_meta WHERE key = 'reconcile_unverified_state'").one().n > 0,
+      );
+      if (!sweepStillOpen) break;
+      await runDurableObjectAlarm(index());
+    }
+    // After the first multi-batch sweep finishes: siteLast failed once so tMulti is deferred (NOT conflicted!).
+    expect(await index().metrics()).toMatchObject({ activeSuspensions: 0, conflictRecords: 0, trackedUnverified: 2 });
+    expect(await index().findOwned(tMulti)).toBeNull();
+
+    // Expire siteLast backoff and drain remaining alarms -> siteLast cancels its orphan and siteFirst promotes tMulti!
+    await runInDurableObject(index(), async (_, state) => {
+      state.storage.sql.exec("DELETE FROM tracking_meta WHERE key = 'reconcile_backoff'");
+    });
+    let recoveryTicks = 0;
+    while (await runDurableObjectAlarm(index())) {
+      recoveryTicks += 1;
+      expect(recoveryTicks).toBeLessThan(6);
+    }
+    expect(await index().metrics()).toMatchObject({ activeSuspensions: 0, conflictRecords: 0, trackedUnverified: 0 });
+    expect(await index().findOwned(tMulti)).toMatchObject({ tracking: tMulti, site: siteFirst, labelId: lblFirstLive });
+    const hookMulti = await update({
+      trackingEvents: [event(tMulti, "InTransit", { eventDate: DAY_1, eventTime: "11:00:00", eventDescription: "Multi-batch deferred delivery" })],
+    });
+    expect(hookMulti.json.responses[0].statusCode).toBe(200);
+    expect((await labelOf(tMulti, siteFirst, "order:mb_l")).delivery).toMatchObject({ state: "in_transit", note: "Multi-batch deferred delivery" });
+  } finally {
+    await runInDurableObject(index(), async (instance: TrackingIndex) => {
+      (instance as unknown as { env: Env }).env = origEnvMulti;
+    });
+  }
+
+  // --- 3. Runtime addOwned against competing active-unverified defers cleanly, while true dual-live still conflicts ---
+  const siteRunA = `site-run-a-${crypto.randomUUID()}`;
+  const siteRunB = `site-run-b-${crypto.randomUUID()}`;
+  const tRuntime = "9400DEFERRUNTIME00001";
+  const lblRunACancel = await soldLabel(tRuntime, { storeSite: siteRunA, labelId: "lbl_ra_c", orderId: "order:ra", createdAt: oldIso, skipIndex: true });
+  await runInDurableObject(shipStore(siteRunA), async (_, state) =>
+    state.storage.sql.exec("UPDATE labels SET status = 'cancelled', cancelled_at = ? WHERE label_id = ?", oldIso, lblRunACancel),
+  );
+  const lblRunBLive = await soldLabel(tRuntime, { storeSite: siteRunB, labelId: "lbl_rb_l", orderId: "order:rb", createdAt: newIso, skipIndex: true });
+  await runInDurableObject(index(), async (_, state) => {
+    state.storage.sql.exec(
+      "INSERT INTO tracked (tracking, site, label_id, state, created_at, checked_at, done, state_reason) VALUES (?, ?, ?, 'active-unverified', ?, 0, 0, 'migrated_v1')",
+      tRuntime, siteRunA, lblRunACancel, Date.parse(oldIso),
+    );
+  });
+
+  // Runtime addOwned from B defers (0 conflicts/suspensions) and arms alarm; draining alarms resolves A and promotes B.
+  expect(await index().addOwned({ tracking: tRuntime, site: siteRunB, labelId: lblRunBLive, createdAt: Date.parse(newIso) })).toMatchObject({
+    status: "deferred",
+    state: "active-unverified",
+  });
+  expect(await index().metrics()).toMatchObject({ activeSuspensions: 0, conflictRecords: 0 });
+  while (await runDurableObjectAlarm(index())) { /* drain reconciliation */ }
+  expect(await index().findOwned(tRuntime)).toMatchObject({ tracking: tRuntime, site: siteRunB, labelId: lblRunBLive });
+  expect(await index().metrics()).toMatchObject({ activeSuspensions: 0, conflictRecords: 0, trackedUnverified: 0 });
+
+  // True dual-live: A's active-unverified IS actually live -> deferred while A is unverified, then quarantined once A is confirmed live!
+  const siteLiveA = `site-dual-a-${crypto.randomUUID()}`;
+  const siteLiveB = `site-dual-b-${crypto.randomUUID()}`;
+  const tDual = "9400DEFERDUALLIVE0001";
+  const lblDualA = await soldLabel(tDual, { storeSite: siteLiveA, labelId: "lbl_dual_a", orderId: "order:da", createdAt: newIso, skipIndex: true });
+  const lblDualB = await soldLabel(tDual, { storeSite: siteLiveB, labelId: "lbl_dual_b", orderId: "order:db", createdAt: newIso, skipIndex: true });
+  await runInDurableObject(index(), async (_, state) => {
+    state.storage.sql.exec(
+      "INSERT INTO tracked (tracking, site, label_id, state, created_at, checked_at, done, state_reason) VALUES (?, ?, ?, 'active-unverified', ?, 0, 0, 'migrated_v1')",
+      tDual, siteLiveA, lblDualA, Date.parse(newIso),
+    );
+  });
+  expect(await index().addOwned({ tracking: tDual, site: siteLiveB, labelId: lblDualB, createdAt: Date.parse(newIso) })).toMatchObject({
+    status: "deferred",
+  });
+  expect(await index().metrics()).toMatchObject({ activeSuspensions: 0, conflictRecords: 0 });
+  while (await runDurableObjectAlarm(index())) { /* drain reconciliation */ }
+  expect(await index().findOwned(tDual)).toBeNull();
+  expect(await index().metrics()).toMatchObject({ activeSuspensions: 1, trackedUnverified: 0 });
+  expect((await index().metrics()).conflictRecords).toBeGreaterThanOrEqual(1);
+});

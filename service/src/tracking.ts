@@ -49,6 +49,7 @@ export interface TrackedWithCreatedAt extends Tracked { createdAt: number }
 export type AddOwnedOutcome =
   | { status: "added"; tracking: string; site: string; labelId: string; state: "active" }
   | { status: "already_exists"; tracking: string; site: string; labelId: string; state: TrackedState }
+  | { status: "deferred"; tracking: string; site: string; labelId: string; state: "active-unverified"; reason: string }
   | { status: "conflict"; tracking: string; site: string; labelId: string; state: "conflict"; reason: string };
 
 export type DispatchVerification =
@@ -116,6 +117,7 @@ interface ReconcileSweepState {
 }
 
 type ReconcileBackoffMap = Record<string, { attempts: number; nextAt: number }>;
+type ReconcileDeferredMap = Record<string, string[]>;
 
 export interface ReconcileBatchSummary {
   sitesReconciled: number;
@@ -314,6 +316,7 @@ export class TrackingIndex extends DurableObject<Env> {
           entry.tracking, entry.site, entry.labelId,
         ).toArray();
         if (suspended || others.length > 0) {
+          // Quarantine competing claimants and pause webhook/poll tracking updates until resolved via resolveConflictOwned.
           const reason = suspended ? "tracking_suspended" : "competing_active_claimants";
           this.sql.exec(
             `UPDATE tracked
@@ -407,9 +410,22 @@ export class TrackingIndex extends DurableObject<Env> {
       return { status: "added", tracking: entry.tracking, site: entry.site, labelId: entry.labelId, state: "active" };
     }
 
-    // Fail closed: quarantine all competing non-terminal claimants and pause webhook/poll
-    // delivery updates for this tracking number until an operator clears the suspension
-    // via resolveConflictOwned after competing claims are resolved.
+    // Never quarantine when the only competing row is an unverified migration row: defer until
+    // that store reconciles its provisional row (Pass 1 terminal/orphan or Pass 2 confirmed live).
+    if (competing.every(c => c.state === "active-unverified")) {
+      this.recordDeferredReconcileSync(entry.site, entry.tracking);
+      return {
+        status: "deferred",
+        tracking: entry.tracking,
+        site: entry.site,
+        labelId: entry.labelId,
+        state: "active-unverified",
+        reason: "awaiting_provisional_reconciliation",
+      };
+    }
+
+    // Fail closed on confirmed competing claimants: quarantine all non-terminal rows and
+    // pause webhook/poll tracking updates until cleared via resolveConflictOwned.
     this.sql.exec(
       `UPDATE tracked
        SET state = 'conflict', done = 0, updated_at = ?, state_reason = 'competing_active_claimants'
@@ -441,12 +457,14 @@ export class TrackingIndex extends DurableObject<Env> {
 
   /** Registers an owned label atomically; quarantines cross-owner conflicts instead of overwriting. */
   async addOwned(entry: TrackedOwnedInput): Promise<AddOwnedOutcome> {
-    return this.ctx.storage.transactionSync(() => this.addOwnedSync(entry));
+    const outcome = this.ctx.storage.transactionSync(() => this.addOwnedSync(entry));
+    if (outcome.status === "deferred") await this.wakeForWork();
+    return outcome;
   }
 
   /** Idempotent cancellation tombstone: prevents delayed addOwned from resurrecting a cancelled label. */
   async removeOwned(entry: Tracked): Promise<{ changed: boolean; state: TrackedState }> {
-    return this.ctx.storage.transactionSync(() => {
+    const result = this.ctx.storage.transactionSync(() => {
       const now = Date.now();
       const existing = this.sql.exec<TrackedRow>(
         "SELECT * FROM tracked WHERE tracking = ? AND site = ? AND label_id = ?",
@@ -471,6 +489,10 @@ export class TrackingIndex extends DurableObject<Env> {
       );
       return { changed: true, state: "cancelled" as const };
     });
+    if (result.changed && this.hasReadyDeferredReconcileSync()) {
+      await this.wakeForWork();
+    }
+    return result;
   }
 
   private markDoneOwnedSync(entry: Tracked): boolean {
@@ -760,17 +782,17 @@ export class TrackingIndex extends DurableObject<Env> {
     site: string,
     claims: readonly TrackingReconciliationClaim[],
     phase: ReconcilePhase = "all",
-  ): { promoted: number; conflicts: number; terminalRecorded: number; orphanedCancelled: number } {
+  ): { promoted: number; conflicts: number; terminalRecorded: number; orphanedCancelled: number; deferred: number } {
     const now = Date.now();
     const cutoff = now - TRACK_DAYS * 86_400_000;
-    let promoted = 0, conflicts = 0, terminalRecorded = 0, orphanedCancelled = 0;
+    let promoted = 0, conflicts = 0, terminalRecorded = 0, orphanedCancelled = 0, deferred = 0;
 
     const terminalClaims: { claim: TrackingReconciliationClaim; targetState: "done" | "expired" | "cancelled" }[] = [];
     const liveClaims: TrackingReconciliationClaim[] = [];
     const seenKeys = new Set<string>();
 
     for (const claim of claims) {
-      seenKeys.add(`${claim.tracking}\0${claim.labelId}`);
+      seenKeys.add(JSON.stringify([claim.tracking, claim.labelId]));
       const isTerminalDelivered = claim.status === "bought" && claim.deliveryState === "delivered";
       const isTerminalExpired = claim.status === "bought" && !isTerminalDelivered && claim.createdAt < cutoff;
       const isTerminalCancelled = claim.status === "cancelled";
@@ -815,7 +837,7 @@ export class TrackingIndex extends DurableObject<Env> {
         site,
       ).toArray();
       for (const row of siteUnverified) {
-        if (!seenKeys.has(`${row.tracking}\0${row.label_id}`)) {
+        if (!seenKeys.has(JSON.stringify([row.tracking, row.label_id]))) {
           this.sql.exec(
             `UPDATE tracked
              SET state = 'cancelled', done = 0, updated_at = ?, state_reason = 'reconciled_orphan'
@@ -828,7 +850,22 @@ export class TrackingIndex extends DurableObject<Env> {
     }
 
     if (phase === "all" || phase === "live") {
-      for (const claim of liveClaims) {
+      this.clearDeferredReconcileSiteSync(site);
+
+      // Promote claims matching this site's own `active-unverified` rows before other live claims
+      // so same-site dual-live conflicts resolve to `conflict` within a single Pass 2 run.
+      const ownUnverifiedKeys = new Set(
+        this.sql.exec<{ tracking: string; label_id: string }>(
+          "SELECT tracking, label_id FROM tracked WHERE site = ? AND state = 'active-unverified'",
+          site,
+        ).toArray().map(r => JSON.stringify([r.tracking, r.label_id])),
+      );
+      const orderedLive = [
+        ...liveClaims.filter(c => ownUnverifiedKeys.has(JSON.stringify([c.tracking, c.labelId]))),
+        ...liveClaims.filter(c => !ownUnverifiedKeys.has(JSON.stringify([c.tracking, c.labelId]))),
+      ];
+
+      for (const claim of orderedLive) {
         const existing = this.sql.exec<TrackedRow>(
           "SELECT * FROM tracked WHERE tracking = ? AND site = ? AND label_id = ?",
           claim.tracking, site, claim.labelId,
@@ -836,16 +873,32 @@ export class TrackingIndex extends DurableObject<Env> {
         if (!existing) {
           const res = this.addOwnedSync({ tracking: claim.tracking, site, labelId: claim.labelId, createdAt: claim.createdAt });
           if (res.status === "added") promoted += 1;
+          else if (res.status === "deferred") deferred += 1;
           else if (res.status === "conflict") conflicts += 1;
         } else if (existing.state === "active-unverified" || existing.state === "legacy-done") {
           const suspended = this.isSuspendedSync(claim.tracking);
+          if (!suspended) {
+            this.sql.exec(
+              `UPDATE tracked
+               SET state = 'expired', done = 1, updated_at = ?, state_reason = 'expired_before_reuse'
+               WHERE tracking = ? AND state IN ('active', 'active-unverified') AND created_at < ?
+                 AND NOT (site = ? AND label_id = ?)`,
+              now, claim.tracking, cutoff, site, claim.labelId,
+            );
+          }
           const others = this.sql.exec<TrackedRow>(
             `SELECT * FROM tracked
              WHERE tracking = ? AND state IN ('active', 'active-unverified', 'conflict')
                AND NOT (site = ? AND label_id = ?)`,
             claim.tracking, site, claim.labelId,
           ).toArray();
+          if (!suspended && others.length > 0 && others.every(o => o.state === "active-unverified")) {
+            this.recordDeferredReconcileSync(site, claim.tracking);
+            deferred += 1;
+            continue;
+          }
           if (suspended || others.length > 0) {
+            // Quarantine competing claimants and pause webhook/poll tracking updates until resolved via resolveConflictOwned.
             this.sql.exec(
               `UPDATE tracked
                SET state = 'conflict', done = 0, updated_at = ?, state_reason = 'reconcile_conflict'
@@ -883,7 +936,7 @@ export class TrackingIndex extends DurableObject<Env> {
       }
     }
 
-    return { promoted, conflicts, terminalRecorded, orphanedCancelled };
+    return { promoted, conflicts, terminalRecorded, orphanedCancelled, deferred };
   }
 
   /**
@@ -897,7 +950,16 @@ export class TrackingIndex extends DurableObject<Env> {
     claims: readonly TrackingReconciliationClaim[],
     phase: ReconcilePhase = "all",
   ): Promise<{ promoted: number; conflicts: number; terminalRecorded: number; orphanedCancelled: number }> {
-    return this.ctx.storage.transactionSync(() => this.reconcileStoreOwnedSync(site, claims, phase));
+    const res = this.ctx.storage.transactionSync(() => this.reconcileStoreOwnedSync(site, claims, phase));
+    if (res.deferred > 0 || this.hasReadyDeferredReconcileSync()) {
+      await this.wakeForWork();
+    }
+    return {
+      promoted: res.promoted,
+      conflicts: res.conflicts,
+      terminalRecorded: res.terminalRecorded,
+      orphanedCancelled: res.orphanedCancelled,
+    };
   }
 
   private readReconcileBackoffSync(): ReconcileBackoffMap {
@@ -974,9 +1036,91 @@ export class TrackingIndex extends DurableObject<Env> {
         ).toArray().map(r => r.site);
   }
 
+  private readReconcileDeferredSync(): ReconcileDeferredMap {
+    const raw = this.sql.exec<{ value: string }>(
+      "SELECT value FROM tracking_meta WHERE key = 'reconcile_deferred'",
+    ).toArray()[0]?.value;
+    const out = Object.create(null) as ReconcileDeferredMap;
+    if (!raw) return out;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [site, list] of Object.entries(parsed as Record<string, unknown>)) {
+          if (!site || !Array.isArray(list)) continue;
+          const trackings = Array.from(new Set(list.filter((t): t is string => typeof t === "string" && t.length > 0)));
+          if (trackings.length > 0) out[site] = trackings;
+        }
+      }
+    } catch {
+      this.sql.exec("DELETE FROM tracking_meta WHERE key = 'reconcile_deferred'");
+    }
+    return out;
+  }
+
+  private writeReconcileDeferredSync(deferred: ReconcileDeferredMap): void {
+    const keys = Object.keys(deferred);
+    if (keys.length === 0) {
+      this.sql.exec("DELETE FROM tracking_meta WHERE key = 'reconcile_deferred'");
+    } else {
+      this.sql.exec(
+        "INSERT INTO tracking_meta (key, value) VALUES ('reconcile_deferred', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        JSON.stringify(deferred),
+      );
+    }
+  }
+
+  private recordDeferredReconcileSync(site: string, tracking: string): void {
+    const deferred = this.readReconcileDeferredSync();
+    const list = deferred[site] ?? [];
+    if (!list.includes(tracking)) {
+      deferred[site] = [...list, tracking];
+      this.writeReconcileDeferredSync(deferred);
+    }
+  }
+
+  private clearDeferredReconcileSiteSync(site: string): void {
+    const deferred = this.readReconcileDeferredSync();
+    if (Object.hasOwn(deferred, site)) {
+      delete deferred[site];
+      this.writeReconcileDeferredSync(deferred);
+    }
+  }
+
+  private deferredSitesSync(allowedSites: readonly string[] | null): string[] {
+    if (allowedSites !== null && allowedSites.length === 0) return [];
+    const deferred = this.readReconcileDeferredSync();
+    return Object.keys(deferred)
+      .filter(site => allowedSites === null || allowedSites.includes(site))
+      .sort();
+  }
+
+  private readyDeferredSitesSync(allowedSites: readonly string[] | null): string[] {
+    if (allowedSites !== null && allowedSites.length === 0) return [];
+    const deferred = this.readReconcileDeferredSync();
+    const ready: string[] = [];
+    for (const [site, trackings] of Object.entries(deferred)) {
+      if (allowedSites !== null && !allowedSites.includes(site)) continue;
+      const unblocked = trackings.some(
+        tracking => this.sql.exec<{ n: number }>(
+          "SELECT 1 AS n FROM tracked WHERE tracking = ? AND state = 'active-unverified' LIMIT 1",
+          tracking,
+        ).toArray().length === 0,
+      );
+      if (unblocked) ready.push(site);
+    }
+    return ready.sort();
+  }
+
+  private hasReadyDeferredReconcileSync(): boolean {
+    return this.readyDeferredSitesSync(safeAllowedStoreIds(this.env)).length > 0;
+  }
+
   private nextUnverifiedReconcileAtSync(now: number): number | null {
     const allowed = safeAllowedStoreIds(this.env);
-    const sites = this.unverifiedSitesSync(allowed);
+    const sites = Array.from(new Set([
+      ...this.unverifiedSitesSync(allowed),
+      ...this.readyDeferredSitesSync(allowed),
+    ])).sort();
     if (sites.length === 0) return null;
     const backoff = this.readReconcileBackoffSync();
     let earliest: number | null = null;
@@ -1054,16 +1198,22 @@ export class TrackingIndex extends DurableObject<Env> {
 
     let sweep = this.readReconcileSweepSync();
     if (!sweep) {
-      const allUnverified = this.unverifiedSitesSync(effectiveAllowed);
-      const dueSites = allUnverified.filter(site => {
+      const allCandidateSites = Array.from(new Set([
+        ...this.unverifiedSitesSync(effectiveAllowed),
+        ...this.readyDeferredSitesSync(effectiveAllowed),
+      ])).sort();
+      const dueSites = allCandidateSites.filter(site => {
         if (!isSiteAllowed(site, effectiveAllowed)) return false;
         const b = backoff[site];
         if (b && (b.attempts >= MAX_RECONCILE_ATTEMPTS || b.nextAt > now)) return false;
         return true;
       });
       if (dueSites.length === 0) {
-        // Prune stale backoff entries for sites that no longer have unverified rows.
-        const remainingSet = new Set(allUnverified);
+        // Prune stale backoff entries for sites that no longer have unverified or deferred work.
+        const remainingSet = new Set([
+          ...this.unverifiedSitesSync(null),
+          ...this.deferredSitesSync(null),
+        ]);
         for (const site of Object.keys(backoff)) {
           if (!remainingSet.has(site)) delete backoff[site];
         }
@@ -1075,6 +1225,7 @@ export class TrackingIndex extends DurableObject<Env> {
       // Single-batch fast path: all due sites fit in one bounded invocation -> run Pass 1 then Pass 2 directly.
       if (dueSites.length <= batchLimit) {
         const loaded = new Map<string, TrackingReconciliationClaim[]>();
+        const failedThisCall = new Set<string>();
         for (const site of dueSites) {
           summary.subrequestsUsed += 1;
           try {
@@ -1082,6 +1233,7 @@ export class TrackingIndex extends DurableObject<Env> {
             loaded.set(site, await store.trackingReconciliationClaims());
             delete backoff[site];
           } catch {
+            failedThisCall.add(site);
             recordFailure(site);
           }
         }
@@ -1102,7 +1254,55 @@ export class TrackingIndex extends DurableObject<Env> {
             }
           });
         }
-        const remainingSet = new Set(this.unverifiedSitesSync(effectiveAllowed));
+
+        // Follow-up wave within the remaining subrequest budget for deferred sites that just
+        // became unblocked after provisional rows were reconciled in Pass 1/Pass 2 above.
+        const followUpSites = this.readyDeferredSitesSync(effectiveAllowed).filter(site => {
+          if (failedThisCall.has(site) || !isSiteAllowed(site, effectiveAllowed)) return false;
+          const b = backoff[site];
+          if (b && (b.attempts >= MAX_RECONCILE_ATTEMPTS || b.nextAt > Date.now())) return false;
+          return true;
+        });
+        if (followUpSites.length > 0) {
+          const budgetLeft = Math.max(0, batchLimit - summary.subrequestsUsed);
+          const wave = followUpSites.slice(0, budgetLeft);
+          const followLoaded = new Map<string, TrackingReconciliationClaim[]>();
+          for (const site of wave) {
+            summary.subrequestsUsed += 1;
+            try {
+              const store: DurableObjectStub<StoreShipping> = this.env.SHIP_STORES.get(this.env.SHIP_STORES.idFromName(site));
+              followLoaded.set(site, await store.trackingReconciliationClaims());
+              delete backoff[site];
+            } catch {
+              recordFailure(site);
+            }
+          }
+          if (followLoaded.size > 0) {
+            this.ctx.storage.transactionSync(() => {
+              for (const [site, claims] of followLoaded) {
+                const r1 = this.reconcileStoreOwnedSync(site, claims, "terminal_and_orphans");
+                summary.terminalRecorded += r1.terminalRecorded;
+                summary.orphanedCancelled += r1.orphanedCancelled;
+              }
+              for (const [site, claims] of followLoaded) {
+                const r2 = this.reconcileStoreOwnedSync(site, claims, "live");
+                summary.promoted += r2.promoted;
+                summary.conflicts += r2.conflicts;
+                summary.terminalRecorded += r2.terminalRecorded;
+                summary.orphanedCancelled += r2.orphanedCancelled;
+                summary.sitesReconciled += 1;
+              }
+            });
+          }
+          if (followUpSites.length > wave.length) {
+            summary.hasMore = true;
+          }
+        }
+
+        const remainingSet = new Set([
+          ...this.unverifiedSitesSync(null),
+          ...this.deferredSitesSync(null),
+        ]);
         for (const site of Object.keys(backoff)) {
           if (!remainingSet.has(site)) delete backoff[site];
         }
@@ -1159,10 +1359,17 @@ export class TrackingIndex extends DurableObject<Env> {
       summary.hasMore = true;
     } else {
       this.writeReconcileSweepSync(null);
-      summary.hasMore = false;
+      summary.hasMore = this.readyDeferredSitesSync(effectiveAllowed).some(site => {
+        if (!isSiteAllowed(site, effectiveAllowed)) return false;
+        const b = backoff[site];
+        return !(b && (b.attempts >= MAX_RECONCILE_ATTEMPTS || b.nextAt > Date.now()));
+      });
     }
 
-    const remainingSet = new Set(this.unverifiedSitesSync(effectiveAllowed));
+    const remainingSet = new Set([
+      ...this.unverifiedSitesSync(null),
+      ...this.deferredSitesSync(null),
+    ]);
     for (const site of Object.keys(backoff)) {
       if (!remainingSet.has(site)) delete backoff[site];
     }
