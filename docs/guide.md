@@ -29,8 +29,9 @@
 
 ## Status and installation
 
-Ship [0.5.0](../CHANGELOG.md) is available as `dinkus-ship` in the EmDash Registry
-and `@dinkuskit/ship` on npm. For hosted Ship, install **DinkusKit Ship** from
+The [release workflow](../.github/workflows/release.yml) publishes
+`dinkus-ship` to the EmDash Registry, then mirrors the version tag to
+`@dinkuskit/ship` on npm in a separate job. For hosted Ship, install **DinkusKit Ship** from
 the Registry and open **Store > Shipments** to connect.
 
 If you manage the store's EmDash configuration in code, install the package

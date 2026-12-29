@@ -40,8 +40,13 @@ before trying again.
 
 ## For developers
 
-Use `npm install @dinkuskit/ship` to register the plugin in code instead of
-the Registry. The service runs separately.
+Use `npm install @dinkuskit/ship` to register the plugin in code. The service
+runs separately. The release workflow publishes to the EmDash Registry
+first, then mirrors that version to npm in a separate step. Check the
+version you installed before following a guide.
+
+Repository guides follow `main`. Select the matching `vX.Y.Z` tag on GitHub
+for instructions from your release.
 
 [Hosted service](https://github.com/dinkuskit/ship/blob/main/service/README.md) · [Self-hosting](https://github.com/dinkuskit/ship/blob/main/docs/self-hosting.md) ·
 [Integration and local checks](https://github.com/dinkuskit/ship/blob/main/docs/guide.md) · [Releases](https://github.com/dinkuskit/ship/blob/main/CHANGELOG.md)
