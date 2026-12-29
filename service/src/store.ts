@@ -122,6 +122,7 @@ const EMAIL_MAX_AGE_MS = 3 * 24 * 3_600_000;
 const EMAILS_PER_ALARM = 25;
 /** Waits between tries when the tracking index cannot be reached; the last one repeats until it can. */
 const TRACKING_RETRY_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 3_600_000, 12 * 3_600_000];
+const TRACKING_WORK_PER_ALARM = 25;
 /** How long Pitney Bowes keeps a bought label's original PDF link (provider-pdf-qualification). */
 export const LABEL_PDF_WINDOW_MS = 24 * 3_600_000;
 /** Pitney Bowes allows at most three reprint calls per bought shipment (GET /v1/shipments/{shipmentId}). */
@@ -185,8 +186,9 @@ function historyCursor(value: string): { createdAt: string; labelId: string } {
   return { createdAt, labelId };
 }
 
-/** Columns labels gained with Pitney Bowes postage; a store made before then gets them added once. */
-const LABEL_COLUMNS = { price_cents: "INTEGER", shipment_id: "TEXT", pdf_url: "TEXT", pdf_expires_at: "INTEGER", refund: "TEXT", delivery_state: "TEXT", delivery_at: "TEXT", delivery_note: "TEXT", pdf_reprint_attempts: "INTEGER" } as const;
+/** Columns labels gained with Pitney Bowes postage and tracking ownership fencing; a store made before then gets them added once. */
+const LABEL_COLUMNS = { price_cents: "INTEGER", shipment_id: "TEXT", pdf_url: "TEXT", pdf_expires_at: "INTEGER", refund: "TEXT", delivery_state: "TEXT", delivery_at: "TEXT", delivery_note: "TEXT", pdf_reprint_attempts: "INTEGER", transaction_id: "TEXT", tracking_rev: "INTEGER NOT NULL DEFAULT 0", purchased_at: "INTEGER" } as const;
+const TRACKING_WORK_COLUMNS = { tracking_rev: "INTEGER NOT NULL DEFAULT 0" } as const;
 
 /**
  * When a label's current Pitney Bowes PDF link stops working: the explicit
@@ -224,7 +226,7 @@ const PURCHASE_COLUMNS = { test: "INTEGER NOT NULL DEFAULT 0", retry_id: "TEXT",
 /** Columns label_events gained to bind each Commerce event to its exact label row and track Commerce polls/acks vs cancel retirement/hold. */
 const LABEL_EVENT_COLUMNS = { label_id: "TEXT", retired: "INTEGER NOT NULL DEFAULT 0", polled_at: "TEXT", held: "INTEGER NOT NULL DEFAULT 0" } as const;
 
-function addColumns(sql: SqlStorage, table: "labels" | "purchases" | "label_events", columns: Record<string, string>): Set<string> {
+function addColumns(sql: SqlStorage, table: "labels" | "purchases" | "label_events" | "tracking_work", columns: Record<string, string>): Set<string> {
   const present = new Set(sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().map(row => row.name));
   const added = new Set<string>();
   for (const [column, type] of Object.entries(columns)) {
@@ -298,6 +300,10 @@ export function initializeStoreSchema(sql: SqlStorage): void {
     service TEXT NOT NULL, box TEXT NOT NULL, weight_oz REAL NOT NULL, carrier TEXT NOT NULL, tracking TEXT NOT NULL,
     pdf BLOB NOT NULL, status TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, cancelled_at TEXT)`);
   addLabelColumns(sql);
+  sql.exec(`CREATE TABLE IF NOT EXISTS label_transactions (
+    transaction_id TEXT PRIMARY KEY, label_id TEXT NOT NULL)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS label_tracking_conflicts (
+    label_id TEXT PRIMARY KEY, reason TEXT NOT NULL, recorded_at INTEGER NOT NULL)`);
   sql.exec(`CREATE TABLE IF NOT EXISTS purchases (
     transaction_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, version INTEGER NOT NULL, service TEXT NOT NULL, box TEXT NOT NULL,
     weight_oz REAL NOT NULL, state TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL)`);
@@ -315,7 +321,8 @@ export function initializeStoreSchema(sql: SqlStorage): void {
   sql.exec("CREATE INDEX IF NOT EXISTS shipped_emails_due ON shipped_emails (state, next_at)");
   sql.exec(`CREATE TABLE IF NOT EXISTS tracking_work (
     label_id TEXT PRIMARY KEY, tracking TEXT NOT NULL, action TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-    next_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
+    next_at INTEGER NOT NULL, created_at INTEGER NOT NULL, tracking_rev INTEGER NOT NULL DEFAULT 0)`);
+  addColumns(sql, "tracking_work", TRACKING_WORK_COLUMNS);
   sql.exec(`CREATE TABLE IF NOT EXISTS label_pdf_work (
     label_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0,
     next_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
@@ -607,6 +614,8 @@ export class StoreShipping extends DurableObject<Env> {
   /** Allow only one active carrier lookup per purchase, not one per browser tab. */
   private readonly purchaseLookups = new Set<string>();
   private readonly purchaseWrites = new Set<string>();
+  private trackingSyncInFlight: Promise<void> | null = null;
+  private trackingSyncDirty = false;
   private sidecarsVerified = false;
   private sidecarsVersionPersisted = false;
 
@@ -1680,20 +1689,65 @@ export class StoreShipping extends DurableObject<Env> {
 
   /**
    * The carrier's latest word on a live label, from Pitney Bowes's update or the
-   * daily check. Updates can arrive out of order: a delivered label stays delivered,
-   * and an older scan never replaces a newer one. Answers the state the label is
-   * left in, which is what the tracking index goes by, or null for a label this
-   * store does not have, or a sandbox or practice one, which never moves.
+   * daily check. Applies idempotently only when the label exists, is uncancelled,
+   * matches `expectedTracking` (when provided), and never regresses terminal
+   * state. Replaying an already-committed matching delivery returns `"delivered"`
+   * so lost RPC responses cannot block `markDoneOwned`.
    */
-  async recordDelivery(labelId: string, delivery: Delivery): Promise<Delivery["state"] | null> {
+  async recordDelivery(labelId: string, delivery: Delivery, expectedTracking?: string): Promise<Delivery["state"] | null> {
     this.checkIsolation();
-    const row = this.sql.exec<{ delivery_state: Delivery["state"] | null; delivery_at: string | null }>(
-      "SELECT delivery_state, delivery_at FROM labels WHERE label_id = ? AND test = 0", labelId).toArray()[0];
-    if (!row) return null;
-    if (row.delivery_state === "delivered" && delivery.state !== "delivered") return row.delivery_state;
+    const row = this.sql.exec<{
+      status: Label["status"];
+      tracking: string;
+      delivery_state: Delivery["state"] | null;
+      delivery_at: string | null;
+    }>(
+      "SELECT status, tracking, delivery_state, delivery_at FROM labels WHERE label_id = ? AND test = 0",
+      labelId,
+    ).toArray()[0];
+    if (!row || row.status === "cancelled") return null;
+    if (expectedTracking !== undefined && normalizeTracking(row.tracking) !== normalizeTracking(expectedTracking)) return null;
+    if (row.delivery_state === "delivered") return "delivered";
     if (row.delivery_state && row.delivery_at && row.delivery_at > delivery.at) return row.delivery_state;
-    this.sql.exec("UPDATE labels SET delivery_state = ?, delivery_at = ?, delivery_note = ? WHERE label_id = ?", delivery.state, delivery.at, delivery.note, labelId);
+    this.sql.exec(
+      "UPDATE labels SET delivery_state = ?, delivery_at = ?, delivery_note = ? WHERE label_id = ? AND test = 0 AND status != 'cancelled'",
+      delivery.state, delivery.at, delivery.note, labelId,
+    );
     return delivery.state;
+  }
+
+  /** Authoritative label claims for TrackingIndex reconciliation. */
+  async trackingReconciliationClaims(): Promise<Array<{
+    tracking: string;
+    labelId: string;
+    status: Label["status"];
+    deliveryState: Delivery["state"] | null;
+    createdAt: number;
+  }>> {
+    this.checkIsolation();
+    const rows = this.sql.exec<{
+      tracking: string;
+      label_id: string;
+      status: Label["status"];
+      delivery_state: Delivery["state"] | null;
+      created_at: string;
+      purchased_at: number | null;
+    }>(
+      "SELECT tracking, label_id, status, delivery_state, created_at, purchased_at FROM labels WHERE test = 0 ORDER BY created_at ASC, label_id ASC",
+    ).toArray();
+    return rows.map(row => {
+      const parsedCreated = Date.parse(row.created_at);
+      const candidates = [row.purchased_at, parsedCreated].filter(
+        (t): t is number => typeof t === "number" && Number.isFinite(t) && t > 0,
+      );
+      return {
+        tracking: normalizeTracking(row.tracking),
+        labelId: row.label_id,
+        status: row.status,
+        deliveryState: row.delivery_state,
+        createdAt: candidates.length > 0 ? Math.min(...candidates) : 0,
+      };
+    });
   }
 
   /** True only when completed-order attribution actually needs delivery history (tracking-less or >1 candidate matching tracking <= completed.at). */
@@ -2082,85 +2136,271 @@ export class StoreShipping extends DurableObject<Env> {
     await this.wakeAt(Math.max(next, Date.now() + 1000));
   }
 
-  /** Keeps a label Pitney Bowes sold, with a copy of its PDF, and queues it for Commerce. */
+  /** Keeps a label Pitney Bowes sold, with a copy of its PDF, and stages events/tracking atomically. */
   private async finishPurchase(purchase: Purchase, bought: PbLabel): Promise<Label> {
-    // The original link's deadline runs from when Ship first asked Pitney Bowes for this
-    // label, never from a later recovery, download or print (provider-pdf-qualification).
+    // Parse and validate all label inputs BEFORE any SQL write.
+    let parsedBox: Box;
+    try {
+      parsedBox = JSON.parse(purchase.box) as Box;
+    } catch {
+      throw new ServiceError(500, "INVALID_PURCHASE_BOX", "Saved purchase box metadata is invalid.");
+    }
+    if (!parsedBox || typeof parsedBox !== "object" || Array.isArray(parsedBox) || typeof parsedBox.boxId !== "string" || !parsedBox.boxId) {
+      throw new ServiceError(500, "INVALID_PURCHASE_BOX", "Saved purchase box metadata is incomplete.");
+    }
+    if (!(purchase.service in SERVICES)) {
+      throw new ServiceError(500, "INVALID_PURCHASE_SERVICE", "Saved purchase service is invalid.");
+    }
+    const carrier = "USPS";
+    const tracking = normalizeTracking(bought.tracking);
+    if (!tracking || tracking.length > 64 || NOT_ONE_LINE.test(tracking) || !bought.shipmentId) {
+      throw new ServiceError(502, "INVALID_CARRIER_LABEL", "Pitney Bowes returned an invalid label.");
+    }
+    const boxJson = JSON.stringify(parsedBox);
     const pdfExpiresAt = purchase.created_at + LABEL_PDF_WINDOW_MS;
-    let pdf: Uint8Array = new Uint8Array();
-    if (bought.pdfUrl && Date.now() < pdfExpiresAt) {
-      try {
-        pdf = await downloadPdf(bought.pdfUrl);
-      } catch {
-        // The label is bought either way; the alarm keeps trying the same original
-        // link below, so nobody has to open Print before it expires.
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    // Preserve the original purchase start time (bounded <= now) so a delayed recovery
+    // does not push tracking ownership's scan-skew cutoff past carrier scans from the
+    // label's true lifetime.
+    const purchaseStartedAt = typeof purchase.created_at === "number" && Number.isFinite(purchase.created_at) && purchase.created_at > 0
+      ? Math.min(purchase.created_at, nowMs)
+      : nowMs;
+    const needTracking = purchase.test !== 1;
+    const candidateLabelId = `label_${crypto.randomUUID()}`;
+
+    const committed = this.ctx.storage.transactionSync(() => {
+      this.checkIsolation();
+      this.rememberStoreSiteId();
+
+      // Idempotent lookup: a prior transaction may already have committed this transaction_id or shipment_id.
+      const txnClaim = this.sql.exec<{ label_id: string }>(
+        "SELECT label_id FROM label_transactions WHERE transaction_id = ?",
+        purchase.transaction_id,
+      ).toArray()[0];
+      const existingByTxn = txnClaim
+        ? this.sql.exec<Record<string, string | number | null>>(
+            `SELECT ${LABEL_FIELDS}, length(pdf) AS pdf_len FROM labels WHERE label_id = ?`,
+            txnClaim.label_id,
+          ).toArray()[0]
+        : undefined;
+      const existingByShipment = existingByTxn ?? this.sql.exec<Record<string, string | number | null>>(
+        `SELECT ${LABEL_FIELDS}, length(pdf) AS pdf_len FROM labels WHERE shipment_id = ?`,
+        bought.shipmentId,
+      ).toArray()[0];
+      if (existingByShipment) {
+        this.sql.exec("DELETE FROM purchases WHERE transaction_id = ?", purchase.transaction_id);
+        return {
+          alreadyCommitted: true as const,
+          label: labelFromRow(existingByShipment),
+          pdfLen: Number(existingByShipment.pdf_len ?? 0),
+        };
       }
+
+      const pendingRow = this.sql.exec<{ transaction_id: string }>(
+        "SELECT transaction_id FROM purchases WHERE transaction_id = ? AND state IN ('pending', 'unknown')",
+        purchase.transaction_id,
+      ).toArray()[0];
+      if (!pendingRow) {
+        refuse("LABEL_ATTEMPT_CHANGED", "This purchase is no longer pending.", 409);
+      }
+
+      this.sql.exec(
+        "INSERT INTO label_transactions (transaction_id, label_id) VALUES (?, ?)",
+        purchase.transaction_id, candidateLabelId,
+      );
+
+      const initialRev = needTracking ? 1 : 0;
+      this.sql.exec(
+        `INSERT INTO labels (
+          label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status,
+          created_by, created_at, price_cents, shipment_id, pdf_url, pdf_expires_at, transaction_id, tracking_rev, purchased_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bought', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        candidateLabelId, purchase.order_id, purchase.version, purchase.test, purchase.service, boxJson,
+        purchase.weight_oz, carrier, tracking, new Uint8Array(), purchase.created_by, nowIso,
+        bought.priceCents, bought.shipmentId, bought.pdfUrl, pdfExpiresAt, purchase.transaction_id, initialRev, purchaseStartedAt,
+      );
+
+      const insertedRow = this.sql.exec<Record<string, string | number | null>>(
+        `SELECT ${LABEL_FIELDS}, length(pdf) AS pdf_len FROM labels WHERE label_id = ?`,
+        candidateLabelId,
+      ).toArray()[0];
+      if (!insertedRow) {
+        throw new Error("failed to persist bought label");
+      }
+
+      this.queueLabel({ orderId: purchase.order_id, version: purchase.version, carrier, tracking }, candidateLabelId);
+      if (bought.pdfUrl && nowMs < pdfExpiresAt) {
+        this.sql.exec(
+          "INSERT OR IGNORE INTO label_pdf_work (label_id, attempts, next_at, expires_at, created_at) VALUES (?, 0, ?, ?, ?)",
+          candidateLabelId, nowMs + PDF_RETRY_MS[0]!, pdfExpiresAt, nowMs,
+        );
+      }
+      if (needTracking) {
+        this.sql.exec(
+          `INSERT INTO tracking_work (label_id, tracking, action, attempts, next_at, created_at, tracking_rev)
+           VALUES (?, ?, 'add', 0, ?, ?, ?)
+           ON CONFLICT (label_id) DO NOTHING`,
+          candidateLabelId, tracking, nowMs, purchaseStartedAt, initialRev,
+        );
+      }
+      // Delete the pending purchase row LAST inside the same synchronous transaction.
+      this.sql.exec("DELETE FROM purchases WHERE transaction_id = ?", purchase.transaction_id);
+      return {
+        alreadyCommitted: false as const,
+        label: labelFromRow(insertedRow),
+        pdfLen: 0,
+      };
+    });
+
+    // Arm durable alarms immediately after commit (before external PDF download or TrackingIndex RPC)
+    // so an eviction during external I/O never strands tracking_work or label_pdf_work.
+    let resultLabel = committed.label;
+    if (resultLabel.status === "bought" && committed.pdfLen === 0 && bought.pdfUrl && Date.now() < pdfExpiresAt) {
+      await this.wakeForLabelPdfs();
     }
-    this.sql.exec("DELETE FROM purchases WHERE transaction_id = ?", purchase.transaction_id);
-    const kept = this.sql.exec<{ label_id: string; status: Label["status"]; pdf_len: number }>(
-      "SELECT label_id, status, length(pdf) AS pdf_len FROM labels WHERE shipment_id = ?", bought.shipmentId).toArray()[0];
-    // Another page recorded this purchase while the PDF downloaded.
-    if (kept) {
-      if (kept.status === "bought") {
-        if (pdf.byteLength > 0) {
-          this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status = 'bought'", pdf, kept.label_id);
-          this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", kept.label_id);
-        } else if (kept.pdf_len === 0) {
-          await this.queueLabelPdf(kept.label_id, pdfExpiresAt);
+    if (needTracking) {
+      await this.wakeForTracking();
+    }
+
+    // Post-commit external drains (PDF download & TrackingIndex sync).
+    if (resultLabel.status === "bought" && committed.pdfLen === 0 && bought.pdfUrl) {
+      if (Date.now() < pdfExpiresAt) {
+        try {
+          const pdf = await downloadPdf(bought.pdfUrl);
+          if (pdf.byteLength > 0) {
+            this.sql.exec("UPDATE labels SET pdf = ? WHERE label_id = ? AND status = 'bought'", pdf, resultLabel.labelId);
+            this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", resultLabel.labelId);
+          }
+        } catch {
+          const current = this.sql.exec<{ status: Label["status"]; pdf_len: number }>(
+            "SELECT status, length(pdf) AS pdf_len FROM labels WHERE label_id = ?",
+            resultLabel.labelId,
+          ).toArray()[0];
+          if (!current || current.status !== "bought" || current.pdf_len > 0) {
+            this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", resultLabel.labelId);
+          } else {
+            await this.wakeForLabelPdfs();
+          }
         }
+      } else {
+        await this.queueLabelPdf(resultLabel.labelId, pdfExpiresAt);
       }
-      return this.labelsFor(purchase.order_id).find(label => label.labelId === kept.label_id)!;
+      const refreshed = this.labelsFor(purchase.order_id).find(label => label.labelId === resultLabel.labelId);
+      if (refreshed) resultLabel = refreshed;
     }
-    const now = new Date().toISOString();
-    const label: Label = {
-      labelId: `label_${crypto.randomUUID()}`, orderId: purchase.order_id, version: purchase.version, test: purchase.test === 1,
-      service: purchase.service as ServiceCode, box: JSON.parse(purchase.box) as Box, weightOz: purchase.weight_oz, carrier: "USPS",
-      tracking: bought.tracking, status: "bought", createdBy: purchase.created_by, createdAt: now, cancelledAt: null,
-      practice: false, priceCents: bought.priceCents, refund: null, delivery: null,
-    };
-    this.sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id, pdf_url, pdf_expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bought', ?, ?, ?, ?, ?, ?)`,
-      label.labelId, label.orderId, label.version, purchase.test, label.service, purchase.box, label.weightOz, label.carrier, label.tracking, pdf,
-      label.createdBy, now, label.priceCents, bought.shipmentId, bought.pdfUrl, pdfExpiresAt);
-    this.queueLabel({ orderId: label.orderId, version: label.version, carrier: label.carrier, tracking: label.tracking }, label.labelId);
-    // With no link at all there is nothing to try again; Print asks Pitney Bowes for a reprint.
-    if (pdf.byteLength === 0 && bought.pdfUrl) await this.queueLabelPdf(label.labelId, pdfExpiresAt);
-    // A live label's number goes in the tracking index, so the carrier's updates find this store (ship-tracking-001).
-    if (!label.test) await this.queueTracking(label.labelId, label.tracking, "add");
-    return label;
+    if (needTracking) await this.syncTracking();
+    return resultLabel;
   }
 
-  /**
-   * Work for the tracking index, kept beside the label until it is done: the
-   * index is another Durable Object, and a label Pitney Bowes sold is bought
-   * whether or not that object answers right now. The row is written in the
-   * same step as the label, tried at once, and tried again from the alarm
-   * until the index takes it. A later action on the same label replaces an
-   * earlier one still waiting (a cancel after a buy leaves nothing to add).
-   */
-  private async queueTracking(labelId: string, tracking: string, action: "add" | "remove"): Promise<void> {
-    this.rememberStoreSiteId();
-    const now = Date.now();
-    this.sql.exec("INSERT OR REPLACE INTO tracking_work (label_id, tracking, action, attempts, next_at, created_at) VALUES (?, ?, ?, 0, ?, ?)",
-      labelId, tracking, action, now, now);
-    await this.syncTracking();
-  }
-
-  /** Tries the tracking work that is due; what fails waits for the alarm. */
+  /** Serializes tracking outbox draining via a single-flight promise + dirty-rerun flag. */
   private async syncTracking(): Promise<void> {
+    if (this.trackingSyncInFlight) {
+      this.trackingSyncDirty = true;
+      return this.trackingSyncInFlight;
+    }
+    const run = (async () => {
+      do {
+        this.trackingSyncDirty = false;
+        await this.drainTrackingWorkOnce();
+      } while (this.trackingSyncDirty);
+    })().finally(() => {
+      this.trackingSyncInFlight = null;
+    });
+    this.trackingSyncInFlight = run;
+    return run;
+  }
+
+  private async drainTrackingWorkOnce(): Promise<void> {
     const now = Date.now();
-    const due = this.sql.exec<{ label_id: string; tracking: string; action: string; attempts: number }>(
-      "SELECT label_id, tracking, action, attempts FROM tracking_work WHERE next_at <= ? ORDER BY next_at LIMIT 100", now).toArray();
-    for (const row of due) {
+    const candidates = this.sql.exec<{ label_id: string }>(
+      "SELECT label_id FROM tracking_work WHERE next_at <= ? ORDER BY next_at LIMIT ?",
+      now, TRACKING_WORK_PER_ALARM,
+    ).toArray();
+    const site = this.storeSiteId() ?? "";
+    for (const candidate of candidates) {
+      // Re-read the live tracking_work and label row right before dispatch.
+      const row = this.sql.exec<{
+        label_id: string;
+        tracking: string;
+        action: string;
+        attempts: number;
+        tracking_rev: number;
+        work_created_at: number;
+        label_status: Label["status"] | null;
+        created_at: string | null;
+        purchased_at: number | null;
+      }>(
+        `SELECT w.label_id, w.tracking, w.action, w.attempts, w.tracking_rev, w.created_at AS work_created_at,
+                l.status AS label_status, l.created_at, l.purchased_at
+         FROM tracking_work w
+         LEFT JOIN labels l ON l.label_id = w.label_id
+         WHERE w.label_id = ?`,
+        candidate.label_id,
+      ).toArray()[0];
+      if (!row) continue;
+
       try {
         const index = trackingIndex(this.env);
-        if (row.action === "add") await index.add({ tracking: row.tracking, site: this.storeSiteId() ?? "", labelId: row.label_id });
-        else await index.remove(row.tracking);
-        this.sql.exec("DELETE FROM tracking_work WHERE label_id = ? AND action = ?", row.label_id, row.action);
+        if (row.action === "add") {
+          if (row.label_status === null) {
+            this.sql.exec(
+              "DELETE FROM tracking_work WHERE label_id = ? AND action = ? AND tracking_rev = ?",
+              row.label_id, row.action, row.tracking_rev,
+            );
+            continue;
+          }
+          if (row.label_status === "cancelled") {
+            // Never dispatch an `add` for a cancelled label; ensure tombstone exists and clear work row.
+            await index.removeOwned({ tracking: row.tracking, site, labelId: row.label_id });
+            this.sql.exec(
+              "DELETE FROM tracking_work WHERE label_id = ? AND action = ? AND tracking_rev = ?",
+              row.label_id, row.action, row.tracking_rev,
+            );
+            continue;
+          }
+          const labelCreatedAtMs = row.created_at ? Date.parse(row.created_at) : NaN;
+          const timeCandidates = [row.purchased_at, row.work_created_at, labelCreatedAtMs].filter(
+            (t): t is number => typeof t === "number" && Number.isFinite(t) && t > 0,
+          );
+          const createdAtMs = timeCandidates.length > 0 ? Math.min(...timeCandidates) : NaN;
+          const outcome = await index.addOwned({
+            tracking: row.tracking,
+            site,
+            labelId: row.label_id,
+            ...(Number.isFinite(createdAtMs) ? { createdAt: createdAtMs } : {}),
+          });
+          if (outcome.status === "deferred") {
+            const wait = TRACKING_RETRY_MS[Math.min(row.attempts, TRACKING_RETRY_MS.length - 1)]!;
+            this.sql.exec(
+              "UPDATE tracking_work SET attempts = attempts + 1, next_at = ? WHERE label_id = ? AND action = ? AND tracking_rev = ?",
+              Date.now() + wait, row.label_id, row.action, row.tracking_rev,
+            );
+            continue;
+          }
+          if (outcome.status === "conflict" || (outcome.status === "already_exists" && outcome.state === "conflict")) {
+            const reason = outcome.status === "conflict" ? outcome.reason : "competing_active_claimants";
+            this.sql.exec(
+              `INSERT INTO label_tracking_conflicts (label_id, reason, recorded_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT (label_id) DO UPDATE SET reason = excluded.reason, recorded_at = excluded.recorded_at`,
+              row.label_id, reason, Date.now(),
+            );
+          }
+        } else {
+          await index.removeOwned({ tracking: row.tracking, site, labelId: row.label_id });
+        }
+        this.sql.exec(
+          "DELETE FROM tracking_work WHERE label_id = ? AND action = ? AND tracking_rev = ?",
+          row.label_id, row.action, row.tracking_rev,
+        );
       } catch (error) {
         console.error("ship tracking index unreachable", JSON.stringify({ action: row.action, attempts: row.attempts, message: error instanceof Error ? error.message : "unknown" }));
         const wait = TRACKING_RETRY_MS[Math.min(row.attempts, TRACKING_RETRY_MS.length - 1)]!;
-        this.sql.exec("UPDATE tracking_work SET attempts = attempts + 1, next_at = ? WHERE label_id = ?", Date.now() + wait, row.label_id);
+        this.sql.exec(
+          "UPDATE tracking_work SET attempts = attempts + 1, next_at = ? WHERE label_id = ? AND action = ? AND tracking_rev = ?",
+          Date.now() + wait, row.label_id, row.action, row.tracking_rev,
+        );
       }
     }
     await this.wakeForTracking();
@@ -2347,26 +2587,53 @@ export class StoreShipping extends DurableObject<Env> {
       }
       assertLabelStateTransition(currentStatus, "cancelled");
       const now = new Date().toISOString();
-      this.sql.exec("UPDATE labels SET status = 'cancelled', cancelled_at = ?, refund = ? WHERE label_id = ? AND status IN ('bought', 'cancel_pending')",
-        now, refund, labelId);
-      // A cancelled label's PDF is never downloaded again.
-      this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", labelId);
-      // Retire any unacknowledged event for the voided label in O(1) via bound_label_events
-      // (using retired = 1 and acked_at = 'retired' sentinel so real Commerce ACKs stay untouched
-      // and late ackLabel still records the ISO timestamp). Never scans acknowledged order history.
-      const bound = this.getBoundEvent(labelId);
-      if (bound) {
-        this.sql.exec("UPDATE label_events SET retired = 1, held = 0, acked_at = ? WHERE event_id = ? AND (acked_at IS NULL OR acked_at IN (?, ?))", ACK_RETIRED, bound.eventId, ACK_HELD, ACK_RETIRED);
-        this.sql.exec("UPDATE label_events SET held = 0 WHERE event_id = ? AND held = 1", bound.eventId);
+      const nowMs = Date.now();
+      this.ctx.storage.transactionSync(() => {
+        this.rememberStoreSiteId();
+        const updated = this.sql.exec<{ tracking_rev: number }>(
+          `UPDATE labels
+           SET status = 'cancelled', cancelled_at = ?, refund = ?, tracking_rev = tracking_rev + 1
+           WHERE label_id = ? AND status IN ('bought', 'cancel_pending')
+           RETURNING tracking_rev`,
+          now, refund, labelId,
+        ).toArray()[0];
+        if (!updated) return;
+        // A cancelled label's PDF is never downloaded again.
+        this.sql.exec("DELETE FROM label_pdf_work WHERE label_id = ?", labelId);
+        // Retire any unacknowledged event for the voided label in O(1) via bound_label_events
+        // (using retired = 1 and acked_at = 'retired' sentinel so real Commerce ACKs stay untouched
+        // and late ackLabel still records the ISO timestamp). Never scans acknowledged order history.
+        const bound = this.getBoundEvent(labelId);
+        if (bound) {
+          this.sql.exec("UPDATE label_events SET retired = 1, held = 0, acked_at = ? WHERE event_id = ? AND (acked_at IS NULL OR acked_at IN (?, ?))", ACK_RETIRED, bound.eventId, ACK_HELD, ACK_RETIRED);
+          this.sql.exec("UPDATE label_events SET held = 0 WHERE event_id = ? AND held = 1", bound.eventId);
+        }
+        // Retire dead unacked unbound (NULL-id / record_*) rows sharing (order_id, carrier, tracking)
+        // in O(1) via pending_unbound_events (0 rows for normal bound purchases), preserving any
+        // event belonging to another live unbound bought or cancel_pending label.
+        const voidedCarrier = normalizeCarrier(row.carrier);
+        const voidedTracking = normalizeTracking(row.tracking);
+        this.retireDeadUnboundForTrack(row.order_id, row.version, row.created_at, voidedCarrier, voidedTracking);
+        this.releaseTrackUnboundHoldsIfClear(row.order_id, voidedCarrier, voidedTracking);
+        if (!row.test) {
+          this.sql.exec(
+            `INSERT INTO tracking_work (label_id, tracking, action, attempts, next_at, created_at, tracking_rev)
+             VALUES (?, ?, 'remove', 0, ?, ?, ?)
+             ON CONFLICT (label_id) DO UPDATE SET
+               tracking = excluded.tracking,
+               action = 'remove',
+               attempts = 0,
+               next_at = excluded.next_at,
+               tracking_rev = excluded.tracking_rev
+             WHERE excluded.tracking_rev >= tracking_work.tracking_rev`,
+            labelId, row.tracking, nowMs, nowMs, updated.tracking_rev,
+          );
+        }
+      });
+      if (!row.test) {
+        await this.wakeForTracking();
+        await this.syncTracking();
       }
-      // Retire dead unacked unbound (NULL-id / record_*) rows sharing (order_id, carrier, tracking)
-      // in O(1) via pending_unbound_events (0 rows for normal bound purchases), preserving any
-      // event belonging to another live unbound bought or cancel_pending label.
-      const voidedCarrier = normalizeCarrier(row.carrier);
-      const voidedTracking = normalizeTracking(row.tracking);
-      this.retireDeadUnboundForTrack(row.order_id, row.version, row.created_at, voidedCarrier, voidedTracking);
-      this.releaseTrackUnboundHoldsIfClear(row.order_id, voidedCarrier, voidedTracking);
-      if (!row.test) await this.queueTracking(labelId, row.tracking, "remove");
       return ok({ labelId, refund });
     } catch (error) {
       return toOutcome(asServiceError(error));
@@ -2579,6 +2846,8 @@ export class StoreShipping extends DurableObject<Env> {
       await this.queueShippedEmail(order);
       await this.wakeForEmails();
       await this.wakeForPurchases();
+      await this.wakeForTracking();
+      await this.wakeForLabelPdfs();
       return ok({ orderId: order.orderId, version: order.version, ...tuple(this.env) });
     } catch (error) {
       return toOutcome(error);
@@ -3246,6 +3515,8 @@ export class StoreShipping extends DurableObject<Env> {
       await this.advanceBackfill();
       await this.wakeForEmails();
       await this.wakeForPurchases();
+      await this.wakeForTracking();
+      await this.wakeForLabelPdfs();
       const ready = this.sidecarsReady();
       // Select via origin/main's existing label_events_waiting (acked_at, seq) index —
       // acked_at IS NULL skips all Commerce-acked, retired ('retired'), and held ('held') rows in O(1).

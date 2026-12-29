@@ -2324,7 +2324,7 @@ test("duplicate-recovery finishPurchase never overwrites or re-queues a cancelle
   const recOk = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: lookupBody });
   expect(recOk.status).toBe(201);
   expect(recOk.json.label.labelId).toBe("label_cancelled_dup");
-  expect(pdfGets).toBe(1);
+  expect(pdfGets).toBe(0);
   await runInDurableObject(shipStore(), async (_, state) => {
     const row = state.storage.sql.exec<{ status: string; pdf_len: number }>(
       "SELECT status, length(pdf) AS pdf_len FROM labels WHERE label_id = 'label_cancelled_dup'").one();
@@ -2340,10 +2340,10 @@ test("duplicate-recovery finishPurchase never overwrites or re-queues a cancelle
   const recFail = await call("POST", "/v1/admin/orders/order%3Aabc/labels", { body: lookupBody });
   expect(recFail.status).toBe(201);
   expect(recFail.json.label.labelId).toBe("label_cancelled_dup");
-  expect(pdfGets).toBe(2);
+  expect(pdfGets).toBe(0);
   expect(await pdfWorkRows()).toBe(0);
 
-  // Case B: another page records the bought label WITH a PDF while finishPurchase's PDF download is in flight and fails;
+  // Case B: another page records the bought label WITH a PDF while purchase lookup is in flight and PDF downloads later fail;
   // duplicate recovery must keep that PDF and not queue label_pdf_work.
   await sendOrder({ orderId: "order:kept-pdf", number: 1099 });
   await runInDurableObject(shipStore(), async (_, state) => {
@@ -2351,17 +2351,21 @@ test("duplicate-recovery finishPurchase never overwrites or re-queues a cancelle
       VALUES ('txn_dup_bought_fail', 'order:kept-pdf', 1, 1, 'PM', ?, 28, 'unknown', 'staff@example.test', ?)`,
       box, Date.now());
   });
-  shipmentAnswer = method => method === "GET" ? Response.json({
-    shipmentId: "SANDBOX-SHIPMENT-B", parcelTrackingNumber: "SANDBOX-TRACKING-B",
-    rates: [{ carrier: "USPS", serviceId: "PM", parcelType: "PKG", totalCarrierCharge: 9.35, currencyCode: "USD" }],
-    documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: LABEL_URL_B }],
-  }) : undefined;
   const entered = barrier();
   const gate = barrier();
   pdfFails = false;
-  pdfGateUrl = LABEL_URL_B;
-  pdfGateEntered = entered.resolve;
-  pdfGateWait = gate.promise;
+  shipmentAnswer = method => {
+    if (method !== "GET") return undefined;
+    return (async () => {
+      entered.resolve();
+      await gate.promise;
+      return Response.json({
+        shipmentId: "SANDBOX-SHIPMENT-B", parcelTrackingNumber: "SANDBOX-TRACKING-B",
+        rates: [{ carrier: "USPS", serviceId: "PM", parcelType: "PKG", totalCarrierCharge: 9.35, currencyCode: "USD" }],
+        documents: [{ type: "SHIPPING_LABEL", contentType: "URL", fileFormat: "PDF", size: "DOC_8X11", contents: LABEL_URL_B }],
+      });
+    })();
+  };
   // Simulate a failing download after the other page saves the label with its PDF.
   const recBoughtPromise = call("POST", "/v1/admin/orders/order%3Akept-pdf/labels", { body: lookupBody });
   try {
