@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import plugin from "../dist/plugin.mjs";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
+import { withBridgeBudget } from "./bridge-budget.mjs";
 
 // The Shipping page against stand-ins for DinkusKit.com's store-passes and hosted
 // Ship: what the admin sees, what the plugin sends, and what it never sends.
@@ -122,7 +123,7 @@ function host({ siteId = SITE, key = KEY, ship = {}, passes = () => Response.jso
   const route = input => ({ input, ui: { surface: "admin-page", locale: "en", direction: "ltr" }, user: { id: "u1", email: "staff@example.test", name: "Staff", role, createdAt: "" }, request: { url: requestUrl, method: "POST", headers: {} } });
   // Every answer must be Block Kit the host would render.
   const page = async input => {
-    const response = await admin(route(input), ctx);
+    const response = await withBridgeBudget(ctx, { label: "route:admin" }, meteredCtx => admin(route(input), meteredCtx));
     const checked = validateBlockResponse(response);
     if (!checked.valid) throw new Error(`invalid Block Kit: ${JSON.stringify(checked.errors)}`);
     return response;
@@ -141,8 +142,8 @@ test("lower roles and other surfaces never reach Ship", async () => {
   const h = host({ role: 30 });
   assert.match(text(await h.page(load)), /Editors and Administrators/);
   const r = h.route(load);
-  assert.match(text(await admin({ ...r, ui: { surface: "dashboard-widget" } }, h.ctx)), /Editors and Administrators/);
-  assert.match(text(await admin({ ...r, user: undefined }, h.ctx)), /Editors and Administrators/);
+  assert.match(text(await withBridgeBudget(h.ctx, { label: "route:admin" }, meteredCtx => admin({ ...r, ui: { surface: "dashboard-widget" } }, meteredCtx))), /Editors and Administrators/);
+  assert.match(text(await withBridgeBudget(h.ctx, { label: "route:admin" }, meteredCtx => admin({ ...r, user: undefined }, meteredCtx))), /Editors and Administrators/);
   assert.deepEqual(h.calls, []);
 });
 
@@ -151,7 +152,9 @@ const started = (extra = {}) => ({ protocol_version: 2, site_id: SITE, connectio
   interval: 5, verification_uri: `https://dinkuskit.com/account/connect?connection_id=${CONNECTION}`, ...extra });
 const proof = plugin.routes["store-proof"].handler;
 const proofOf = async (h, input) => {
-  const response = await proof({ input, request: { url: "", method: "GET", headers: {} } }, h.ctx);
+  const response = await withBridgeBudget(h.ctx, { label: "route:store-proof" }, meteredCtx =>
+    proof({ input, request: { url: "", method: "GET", headers: {} } }, meteredCtx),
+  );
   return { status: response.status, body: JSON.parse(response.body.value) };
 };
 
@@ -1353,10 +1356,14 @@ test("the orders list says which business the store is connected to, read with t
 
 test("uninstalling Ship cancels only its own key at DinkusKit.com", async () => {
   const never = host({ siteId: null, key: null });
-  await plugin.hooks["plugin:uninstall"]({ deleteData: false }, never.ctx);
+  await withBridgeBudget(never.ctx, { label: "hook:plugin:uninstall" }, meteredCtx =>
+    plugin.hooks["plugin:uninstall"]({ deleteData: false }, meteredCtx),
+  );
   assert.deepEqual(never.calls, []);
   const h = host();
-  await plugin.hooks["plugin:uninstall"]({ deleteData: true }, h.ctx);
+  await withBridgeBudget(h.ctx, { label: "hook:plugin:uninstall" }, meteredCtx =>
+    plugin.hooks["plugin:uninstall"]({ deleteData: true }, meteredCtx),
+  );
   assert.deepEqual(h.calls, [{ url: "https://dinkuskit.com/api/store-keys/cancel", method: "POST", authorization: `Bearer ${KEY}`, body: { site_id: SITE } }]);
 });
 

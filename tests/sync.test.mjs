@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import plugin from "../dist/plugin.mjs";
+import { SANDBOX_BRIDGE_LIMIT, withBridgeBudget } from "./bridge-budget.mjs";
 
 // The private sync route against stand-ins for DinkusKit.com's store-passes and hosted Ship. The Ship
 // stand-in keeps orders by version and labels by event id, as service/src/store.ts does, so repeated,
@@ -11,7 +12,7 @@ const SITE = "site_demo";
 const KEY = "dk_store_" + "k".repeat(43);
 const PASS_KEY = `cache:pass:${SITE}:orders`;
 /** EmDash's sandbox allows this many settings, KV, network and log calls per invocation. */
-const SANDBOX_CALLS = 30;
+const SANDBOX_CALLS = SANDBOX_BRIDGE_LIMIT;
 const { handler: sync, ...declared } = plugin.routes.sync;
 
 const b64 = value => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -57,22 +58,21 @@ function shipService() {
 
 function host({ connection = { siteId: SITE, storeKey: KEY }, service = shipService(), kv = new Map(), trade = () => Response.json({ access_token: pass() }), ship = null, settings = {}, origin = "https://ship.dinkuskit.com" } = {}) {
   const counted = { calls: 0 }, sent = [], trades = [], logs = [];
-  const count = fn => async (...args) => { counted.calls++; return fn(...args); };
   let revision = 1;
   const revisions = new Map();
   const ctx = {
     plugin: { id: "dinkus-ship", version: "0.4.0" }, site: { url: "https://shop.example.test", name: "Shop", locale: "en" },
-    settings: { get: count(name => settings[name] ?? null), getVersioned: count(name => name === "connection" && connection ? { value: JSON.stringify(connection), revision: "1" } : null) },
+    settings: { get: async name => settings[name] ?? null, getVersioned: async name => name === "connection" && connection ? { value: JSON.stringify(connection), revision: "1" } : null },
     kv: {
-      get: count(name => kv.get(name) ?? null),
-      set: count((name, value) => { kv.set(name, value); revisions.set(name, String(++revision)); }),
-      getVersioned: count(name => kv.has(name) ? { value: kv.get(name), revision: revisions.get(name) ?? "1" } : null),
-      compareAndDelete: count((name, expected) => {
+      get: async name => kv.get(name) ?? null,
+      set: async (name, value) => { kv.set(name, value); revisions.set(name, String(++revision)); },
+      getVersioned: async name => kv.has(name) ? { value: kv.get(name), revision: revisions.get(name) ?? "1" } : null,
+      compareAndDelete: async (name, expected) => {
         if (!kv.has(name) || (revisions.get(name) ?? "1") !== expected) return { applied: false };
         return { applied: kv.delete(name) };
-      }),
+      },
     },
-    http: { fetch: count(async (url, init) => {
+    http: { fetch: async (url, init) => {
       const body = init.body ? JSON.parse(init.body) : undefined;
       if (url === "https://dinkuskit.com/api/store-passes") {
         trades.push({ authorization: init.headers.authorization, body });
@@ -82,12 +82,18 @@ function host({ connection = { siteId: SITE, storeKey: KEY }, service = shipServ
       const call = { method: init.method, path: new URL(url).pathname, query: new URL(url).searchParams, body, headers: init.headers };
       sent.push(call);
       return await ship?.(call) ?? service.answer(call.method, call.path, body, call.query);
-    }) },
-    log: { warn: (message, data) => { counted.calls++; logs.push({ message, data }); }, error() {}, info() {}, debug() {} },
+    } },
+    log: { warn: (message, data) => { logs.push({ message, data }); }, error() {}, info() {}, debug() {} },
   };
-  const call = (input, route = {}) => {
+  const call = async (input, route = {}) => {
     counted.calls = 0;
-    return sync({ input, request: { url: "https://shop.example.test/", method: "POST", headers: {} }, ...route }, ctx);
+    return withBridgeBudget(ctx, { label: "route:sync" }, async (meteredCtx, meter) => {
+      try {
+        return await sync({ input, request: { url: "https://shop.example.test/", method: "POST", headers: {} }, ...route }, meteredCtx);
+      } finally {
+        counted.calls = meter.calls;
+      }
+    });
   };
   return { ctx, call, service, sent, trades, logs, kv, counted };
 }

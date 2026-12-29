@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import plugin from "../dist/plugin.mjs";
 import { validateBlockResponse } from "@emdash-cms/blocks/server";
+import { withBridgeBudget } from "./bridge-budget.mjs";
 
 // The Shipping settings page (ship-settings-in-admin-129) against stand-ins for DinkusKit.com's
 // store-passes and hosted Ship's settings routes: what an Administrator sees, what is sent, and
@@ -88,9 +89,11 @@ function host({ role = 50, connected = true, routes = true, email = "Owner@Examp
     log: { error() {}, info() {}, warn() {}, debug() {} },
   };
   const page = async input => {
-    const response = await admin({ input, ui: { surface: "admin-page", locale: "en", direction: "ltr" },
-      user: { id: "u1", email, name: "Owner", role, createdAt: "" },
-      request: { url: "https://shop.example.test/_emdash/api/plugins/dinkus-ship/admin", method: "POST", headers: {} } }, ctx);
+    const response = await withBridgeBudget(ctx, { label: "route:admin(settings)" }, meteredCtx =>
+      admin({ input, ui: { surface: "admin-page", locale: "en", direction: "ltr" },
+        user: { id: "u1", email, name: "Owner", role, createdAt: "" },
+        request: { url: "https://shop.example.test/_emdash/api/plugins/dinkus-ship/admin", method: "POST", headers: {} } }, meteredCtx),
+    );
     const checked = validateBlockResponse(response);
     if (!checked.valid) throw new Error(`invalid Block Kit: ${JSON.stringify(checked.errors)}`);
     return response;
