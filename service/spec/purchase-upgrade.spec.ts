@@ -22,6 +22,7 @@ afterEach(() => {
 const PB = "https://shipping-api-sandbox.pitneybowes.com";
 const HOUR = 3_600_000;
 const NEW_COLUMNS = { retry_unverified: "NULL", lookup_attempts: "0", next_lookup_at: "NULL" };
+const NEW_LABEL_COLUMNS = { transaction_id: "NULL", tracking_rev: "0" };
 type Row = Record<string, string>;
 
 afterEach(() => vi.restoreAllMocks());
@@ -65,7 +66,11 @@ test("a v0.4.0 store with unconfirmed purchases upgrades in place, and only the 
     // Each start of the store runs this, so it has to be safe to repeat.
     for (let start = 0; start < 2; start++) {
       initializeStoreSchema(sql);
-      expect(dump(sql)).toEqual({ ...before, purchases: before.purchases!.map(row => ({ ...row, ...NEW_COLUMNS })) });
+      expect(dump(sql)).toEqual({
+        ...before,
+        labels: before.labels!.map(row => ({ ...row, ...NEW_LABEL_COLUMNS })),
+        purchases: before.purchases!.map(row => ({ ...row, ...NEW_COLUMNS })),
+      });
       expect(sql.exec("SELECT * FROM replaced_purchases").toArray()).toEqual([]);
     }
     // 0.4.0 lists its columns when it writes a purchase, so going back to it still works on this storage.
