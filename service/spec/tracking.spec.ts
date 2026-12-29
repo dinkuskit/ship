@@ -7,6 +7,7 @@ import {
   checkDeliveries,
   INBOX_BATCH_LIMIT,
   initializeTrackingSchema,
+  RECONCILE_BATCH_LIMIT,
   reconcileStores,
   SCAN_SKEW_MS,
   TRACK_DAYS,
@@ -51,6 +52,7 @@ beforeEach(async () => {
   await runInDurableObject(index(), async (_, state) => {
     const sql = state.storage.sql;
     sql.exec("DELETE FROM tracked");
+    sql.exec("DELETE FROM tracking_meta");
     sql.exec("DELETE FROM tracking_suspensions");
     sql.exec("DELETE FROM tracking_conflicts");
     sql.exec("DELETE FROM webhook_receipts");
@@ -103,7 +105,7 @@ async function soldLabel(
 
 async function labelOf(tracking: string, name = site, orderId = "order:abc") {
   const labels = await runInDurableObject(shipStore(name), async (instance: StoreShipping) =>
-    (instance as unknown as { labelsFor(orderId: string): unknown[] }).labelsFor(orderId)) as { labelId: string; tracking: string; delivery: unknown; status: string; trackingConflict?: string }[];
+    (instance as unknown as { labelsFor(orderId: string): unknown[] }).labelsFor(orderId)) as { labelId: string; tracking: string; delivery: unknown; status: string }[];
   return labels.find(label => label.tracking === tracking)!;
 }
 
@@ -712,15 +714,21 @@ test("StoreShipping finishPurchase atomicity, cancelLabel tracking_rev fence, an
       (instance as unknown as { env: Env }).env = prevEnv;
     }
 
-    // Conflict acknowledgment records trackingConflict on the label and deletes tracking_work without retry storm.
+    // Conflict acknowledgment records the conflict internally in label_tracking_conflicts
+    // (without exposing an unapproved field on public Label API responses) and deletes tracking_work.
     sql.exec(`INSERT INTO labels (label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status, created_by, created_at, price_cents, shipment_id, tracking_rev)
       VALUES ('lbl_conf', 'order:b', 1, 0, 'PM', '{"boxId":"b","name":"S","lengthIn":8,"widthIn":6,"heightIn":4,"weightOz":3}', 16, 'USPS', ?, X'00', 'bought', 'owner', ?, 900, 'SHP-CONF', 1)`,
       tConflict, DEFAULT_CREATED_AT);
     sql.exec("INSERT INTO tracking_work (label_id, tracking, action, attempts, next_at, created_at, tracking_rev) VALUES ('lbl_conf', ?, 'add', 0, 0, 0, 1)", tConflict);
     await (instance as unknown as { syncTracking(): Promise<void> }).syncTracking();
     expect(sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tracking_work WHERE label_id = 'lbl_conf'").one().n).toBe(0);
-    const conflictLabels = (instance as unknown as { labelsFor(id: string): { labelId: string; trackingConflict?: string }[] }).labelsFor("order:b");
-    expect(conflictLabels.find(l => l.labelId === "lbl_conf")?.trackingConflict).toBe("competing_active_claimants");
+    const conflictRow = sql.exec<{ label_id: string; reason: string }>(
+      "SELECT label_id, reason FROM label_tracking_conflicts WHERE label_id = 'lbl_conf'",
+    ).one();
+    expect(conflictRow).toEqual({ label_id: "lbl_conf", reason: "competing_active_claimants" });
+    const conflictLabels = (instance as unknown as { labelsFor(id: string): Record<string, unknown>[] }).labelsFor("order:b");
+    const publicConflictLabel = conflictLabels.find(l => l.labelId === "lbl_conf")!;
+    expect(Object.hasOwn(publicConflictLabel, "trackingConflict")).toBe(false);
   });
 });
 
@@ -768,7 +776,7 @@ test("pre-upgrade legacy SQLite migration and store reconciliation recover false
   });
 
   // Unverified row blocks automatic webhook routing before reconciliation.
-  expect((await update({ trackingEvents: [event(tOrphan, "InTransit")] })).json.responses[0].statusCode).toBe(409);
+  expect((await update({ trackingEvents: [event(tOrphan, "InTransit")] }, { drain: false })).json.responses[0].statusCode).toBe(409);
 
   // Also add an expired undelivered historical label in store A (>60d) to verify non-activating expired history import.
   await soldLabel("9400MIG_EXPIRED000001", { storeSite: siteA, labelId: "lbl_mig_exp", orderId: "order:mig_exp", createdAt: expiredIso, skipIndex: true });
@@ -1111,3 +1119,237 @@ test("load: 1,000-event webhook batch and 500-label daily cron check stay under 
   expect(await index().dueOwned()).toEqual([]);
   expect((await index().metrics()).trackedActive).toBe(0);
 }, 30_000);
+
+test("end-to-end pre-upgrade data-model compatibility: legacy done=0 row automatically promotes via checkDeliveries/alarm and receives polls + webhooks", async () => {
+  const siteCron = `site-e2e-cron-${crypto.randomUUID()}`;
+  const siteAlarm = `site-e2e-alarm-${crypto.randomUUID()}`;
+  const tCron = "9400UPGCRON0000000001";
+  const tAlarm = "9400UPGALRM0000000001";
+  const recentIso = DEFAULT_CREATED_AT;
+
+  const lblCron = await soldLabel(tCron, { storeSite: siteCron, labelId: "lbl_upg_cron", createdAt: recentIso, skipIndex: true });
+  const lblAlarm = await soldLabel(tAlarm, { storeSite: siteAlarm, labelId: "lbl_upg_alarm", createdAt: recentIso, skipIndex: true });
+
+  // Seed legacy pre-upgrade TrackingIndex schema with done=0 rows, then run upgrade schema initializer.
+  await runInDurableObject(index(), async (_, state) => {
+    const sql = state.storage.sql;
+    for (const tbl of ["tracked", "tracking_meta", "tracking_suspensions", "tracking_conflicts", "webhook_receipts", "webhook_inbox"]) {
+      sql.exec(`DROP TABLE IF EXISTS ${tbl}`);
+    }
+    sql.exec(`CREATE TABLE tracked (
+      tracking TEXT PRIMARY KEY, site TEXT NOT NULL, label_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL, checked_at INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0)`);
+    sql.exec("CREATE INDEX tracked_open ON tracked (done, checked_at)");
+    sql.exec("CREATE INDEX tracked_open_site ON tracked (done, site, checked_at, created_at)");
+    sql.exec("INSERT INTO tracked (tracking, site, label_id, created_at, checked_at, done) VALUES (?, ?, ?, ?, 0, 0)", tCron, siteCron, lblCron, Date.parse(recentIso));
+    sql.exec("INSERT INTO tracked (tracking, site, label_id, created_at, checked_at, done) VALUES (?, ?, ?, ?, 0, 0)", tAlarm, siteAlarm, lblAlarm, Date.parse(recentIso));
+    initializeTrackingSchema(sql, fn => state.storage.transactionSync(fn));
+  });
+
+  // Immediately after upgrade, both rows are active-unverified (not yet active).
+  expect((await index().metrics()).trackedUnverified).toBe(2);
+  expect(await index().findOwned(tCron)).toBeNull();
+
+  // Path 1: production checkDeliveries (scoped to siteCron) automatically reconciles siteCron,
+  // promotes tCron to active, and polls Pitney Bowes in the same production lifecycle (no test helpers),
+  // while leaving siteAlarm untouched as active-unverified.
+  trackAnswer = tracking => Response.json({
+    trackingNumber: tracking,
+    status: "InTransit",
+    scanDetailsList: [{ packageStatus: "InTransit", eventDate: DAY_1, eventTime: "10:00:00", scanDescription: "Polled after auto-upgrade" }],
+  });
+  expect(await checkDeliveries(configured({ SHIP_STORE_IDS: siteCron }))).toEqual({ asked: 1, moved: 1, failed: 0 });
+  expect(await index().findOwned(tCron)).toMatchObject({ tracking: tCron, site: siteCron, labelId: lblCron });
+  expect(await index().findOwned(tAlarm)).toBeNull();
+  expect((await labelOf(tCron, siteCron)).delivery).toEqual({
+    state: "in_transit",
+    at: `${DAY_1}T10:00:00.000Z`,
+    note: "Polled after auto-upgrade",
+  });
+
+  // Path 2: siteAlarm is still active-unverified; an incoming webhook returns 409 and arms TrackingIndex.alarm(),
+  // which automatically reconciles siteAlarm and promotes tAlarm to active.
+  await runInDurableObject(index(), async (_, state) => state.storage.deleteAlarm());
+  const preHook = await update({
+    trackingEvents: [event(tAlarm, "InTransit", { eventDate: DAY_1, eventTime: "08:00:00", eventTimeOffset: "+00:00" })],
+  }, { drain: false });
+  expect(preHook.json.responses[0].statusCode).toBe(409);
+  expect(await runInDurableObject(index(), async (_, state) => state.storage.getAlarm())).not.toBeNull();
+  while (await runDurableObjectAlarm(index())) { /* drain auto-reconcile */ }
+  expect(await index().findOwned(tAlarm)).toMatchObject({ tracking: tAlarm, site: siteAlarm, labelId: lblAlarm });
+
+  // Subsequent webhooks for both auto-promoted labels land cleanly via production webhook + alarm lifecycle.
+  const hooks = await update({
+    trackingEvents: [
+      event(tCron, "Delivered", { eventDate: DAY_2, eventTime: "15:00:00", eventTimeOffset: "+00:00", eventDescription: "Delivered after auto-upgrade" }),
+      event(tAlarm, "OutForDelivery", { eventDate: DAY_2, eventTime: "09:00:00", eventTimeOffset: "+00:00", eventDescription: "Out for delivery after alarm promote" }),
+    ],
+  });
+  expect(hooks.status).toBe(200);
+  expect(hooks.json.responses.map((r: { statusCode: number }) => r.statusCode)).toEqual([200, 200]);
+  expect((await labelOf(tCron, siteCron)).delivery).toEqual({
+    state: "delivered",
+    at: `${DAY_2}T15:00:00.000Z`,
+    note: "Delivered after auto-upgrade",
+  });
+  expect((await labelOf(tAlarm, siteAlarm)).delivery).toEqual({
+    state: "out_for_delivery",
+    at: `${DAY_2}T09:00:00.000Z`,
+    note: "Out for delivery after alarm promote",
+  });
+  expect((await index().metrics()).trackedUnverified).toBe(0);
+});
+
+test("addOwned promotes matching active-unverified triple cleanly and multi-batch auto-reconcile stays bounded under 50 subrequests", async () => {
+  // 1. addOwned on matching (tracking, site, label_id) in active-unverified promotes to active without conflict.
+  const tPromote = "9400PROMOTE0000000001";
+  const lblPromote = await soldLabel(tPromote, { labelId: "lbl_promote_unv", skipIndex: true });
+  await runInDurableObject(index(), async (_, state) => {
+    state.storage.sql.exec(
+      "INSERT INTO tracked (tracking, site, label_id, state, created_at, checked_at, done, state_reason) VALUES (?, ?, ?, 'active-unverified', ?, 12345, 0, 'migrated_v1')",
+      tPromote, site, lblPromote, DEFAULT_CREATED_MS,
+    );
+  });
+  expect(await index().addOwned({ tracking: tPromote, site, labelId: lblPromote, createdAt: DEFAULT_CREATED_MS })).toEqual({
+    status: "added",
+    tracking: tPromote,
+    site,
+    labelId: lblPromote,
+    state: "active",
+  });
+  expect(await index().findOwned(tPromote)).toMatchObject({ tracking: tPromote, site, labelId: lblPromote });
+  const preservedCheckedAt = await runInDurableObject(index(), async (_, state) =>
+    state.storage.sql.exec<{ checked_at: number }>("SELECT checked_at FROM tracked WHERE tracking = ? AND label_id = ?", tPromote, lblPromote).one().checked_at,
+  );
+  expect(preservedCheckedAt).toBe(12345);
+
+  // If the tracking number is suspended, addOwned on active-unverified must NOT promote (fails closed to conflict).
+  const tSusp = "9400PROMOTESUSP000001";
+  await runInDurableObject(index(), async (_, state) => {
+    state.storage.sql.exec(
+      "INSERT INTO tracked (tracking, site, label_id, state, created_at, checked_at, done, state_reason) VALUES (?, ?, ?, 'active-unverified', ?, 0, 0, 'migrated_v1')",
+      tSusp, site, "lbl_susp_unv", DEFAULT_CREATED_MS,
+    );
+    state.storage.sql.exec(
+      "INSERT INTO tracking_suspensions (tracking, reason, claimants_json, suspended_at) VALUES (?, 'manual_hold', '[]', ?)",
+      tSusp, Date.now(),
+    );
+  });
+  expect(await index().addOwned({ tracking: tSusp, site, labelId: "lbl_susp_unv", createdAt: DEFAULT_CREATED_MS })).toMatchObject({
+    status: "conflict",
+    state: "conflict",
+    reason: "tracking_suspended",
+  });
+  expect(await index().findOwned(tSusp)).toBeNull();
+
+  // 2. Multi-batch bounded auto-reconcile across > RECONCILE_BATCH_LIMIT sites with cross-batch reuse.
+  const totalSites = RECONCILE_BATCH_LIMIT + 3;
+  const sites = Array.from({ length: totalSites }, (_, i) => `site-batch-${String(i).padStart(2, "0")}-${crypto.randomUUID()}`);
+  const reusedTracking = "9400MULTIREUSE0000001";
+  // Site 00 has a live label reusing `reusedTracking`; Site 17 (last batch!) holds an orphaned active-unverified row on `reusedTracking`.
+  const liveReuseLbl = await soldLabel(reusedTracking, { storeSite: sites[0]!, labelId: "lbl_reuse_live_00", orderId: "order:r0", skipIndex: true });
+  for (let i = 0; i < totalSites; i += 1) {
+    const s = sites[i]!;
+    const t = `9400BATCH000000000${String(i).padStart(3, "0")}`;
+    const lbl = await soldLabel(t, { storeSite: s, labelId: `lbl_b_${i}`, orderId: `order:b_${i}`, skipIndex: true });
+    await runInDurableObject(index(), async (_, state) => {
+      state.storage.sql.exec(
+        "INSERT INTO tracked (tracking, site, label_id, state, created_at, checked_at, done, state_reason) VALUES (?, ?, ?, 'active-unverified', ?, 0, 0, 'migrated_v1')",
+        t, s, lbl, DEFAULT_CREATED_MS,
+      );
+    });
+  }
+  await runInDurableObject(index(), async (_, state) => {
+    state.storage.sql.exec(
+      "INSERT INTO tracked (tracking, site, label_id, state, created_at, checked_at, done, state_reason) VALUES (?, ?, ?, 'active-unverified', ?, 0, 0, 'migrated_v1')",
+      reusedTracking, sites[totalSites - 1]!, "lbl_orphan_last", DEFAULT_CREATED_MS - DAY_MS,
+    );
+  });
+
+  // Trigger production checkDeliveries (reconciles Pass 1 batch 1), then drain alarms until complete.
+  await checkDeliveries(configured({ PB_API_KEY: undefined }));
+  let alarmTicks = 0;
+  while (await runDurableObjectAlarm(index())) {
+    alarmTicks += 1;
+    expect(alarmTicks).toBeLessThan(10);
+  }
+  expect(alarmTicks).toBeGreaterThanOrEqual(2);
+  expect((await index().metrics()).trackedUnverified).toBe(0);
+  // Because Pass 1 finished across ALL batches before Pass 2 ran, site 00's reusedTracking promoted cleanly with zero conflict!
+  expect(await index().findOwned(reusedTracking)).toMatchObject({ tracking: reusedTracking, site: sites[0]!, labelId: liveReuseLbl });
+  expect((await index().metrics()).activeSuspensions).toBe(1); // only tSusp from step 1
+});
+
+test("recovered purchase preserves original purchase start time so scans before recovery are accepted on webhook and poll", async () => {
+  const store = shipStore();
+  const tracking = "9400RECOVERTIME000001";
+  const nowMs = Date.now();
+  // Simulate: purchased at 09:00 (2h ago), scanned at 09:20 (1h40m ago), recovered at 10:00 (1h ago -> now).
+  const purchasedAtMs = nowMs - 60 * 60_000; // 09:00 relative to 10:00 recovery
+  const scanAtMs = purchasedAtMs + 20 * 60_000; // 09:20 (40m before recovery, well before 09:55 skew cutoff!)
+  const staleBeforePurchaseMs = purchasedAtMs - SCAN_SKEW_MS - 10 * 60_000; // 08:45 (predates original 09:00 purchase)
+
+  await runInDurableObject(store, async (instance: StoreShipping, state) => {
+    const sql = state.storage.sql;
+    sql.exec("INSERT INTO orders (order_id, version, record, first_received_at, updated_at) VALUES ('order:abc', 1, ?, ?, ?)",
+      JSON.stringify({ orderId: "order:abc", number: 5001, version: 1, status: "processing", test: false, lines: [], shipTo: { name: "Demo", line1: "1 Way", city: "Test", region: "CA", postalCode: "90000", country: "US" }, email: null, completed: null }),
+      new Date(purchasedAtMs).toISOString(), new Date(purchasedAtMs).toISOString());
+    sql.exec(`INSERT INTO purchases (transaction_id, order_id, version, test, service, box, weight_oz, state, created_by, created_at)
+      VALUES ('shp_rec_time_0000000001', 'order:abc', 1, 0, 'PM', ?, 16, 'unknown', 'owner', ?)`,
+      JSON.stringify({ boxId: "b", name: "Small", lengthIn: 8, widthIn: 6, heightIn: 4, weightOz: 3 }), purchasedAtMs);
+    const pending = sql.exec("SELECT * FROM purchases WHERE transaction_id = 'shp_rec_time_0000000001'").one();
+    await (instance as unknown as { finishPurchase(p: unknown, b: unknown): Promise<unknown> }).finishPurchase(
+      pending,
+      { shipmentId: "SHP-REC-TIME", tracking, priceCents: 935, pdfUrl: null },
+    );
+  });
+
+  // Ownership createdAt in TrackingIndex is anchored to original 09:00 purchase start, not 10:00 recovery.
+  const owned = await index().findOwned(tracking);
+  expect(owned).not.toBeNull();
+  expect(owned!.createdAt).toBe(purchasedAtMs);
+
+  const scanIso = new Date(scanAtMs).toISOString();
+  const scanDate = scanIso.slice(0, 10);
+  const scanTimeStr = scanIso.slice(11, 19);
+
+  // 1. Scan at 09:20 is ACCEPTED on webhook (not rejected as 422 stale by 09:55 cutoff).
+  const hookRes = await update({
+    trackingEvents: [event(tracking, "InTransit", {
+      eventDate: scanDate,
+      eventTime: scanTimeStr,
+      eventTimeOffset: "+00:00",
+      eventDescription: "Accepted 09:20 scan",
+    })],
+  });
+  expect(hookRes.json.responses[0].statusCode).toBe(200);
+  expect((await labelOf(tracking)).delivery).toMatchObject({ state: "in_transit", note: "Accepted 09:20 scan" });
+
+  // 2. Truly stale scan predating original 09:00 purchase (- SCAN_SKEW_MS) is still rejected (422).
+  const staleIso = new Date(staleBeforePurchaseMs).toISOString();
+  const staleRes = await update({
+    trackingEvents: [event(tracking, "InTransit", {
+      eventDate: staleIso.slice(0, 10),
+      eventTime: staleIso.slice(11, 19),
+      eventTimeOffset: "+00:00",
+      eventDescription: "Stale pre-purchase scan",
+    })],
+  });
+  expect(staleRes.json.responses[0].statusCode).toBe(422);
+
+  // 3. Scan at 09:25 (still well before 09:55 recovery cutoff) is ACCEPTED on poll via checkDeliveries!
+  const pollScanIso = new Date(scanAtMs + 5 * 60_000).toISOString();
+  trackAnswer = t => Response.json({
+    trackingNumber: t,
+    status: "OutForDelivery",
+    scanDetailsList: [{
+      packageStatus: "OutForDelivery",
+      eventDate: pollScanIso.slice(0, 10),
+      eventTime: pollScanIso.slice(11, 19),
+      eventTimeOffset: "+00:00",
+      scanDescription: "Polled 09:25 scan",
+    }],
+  });
+  expect(await checkDeliveries(configured())).toEqual({ asked: 1, moved: 1, failed: 0 });
+  expect((await labelOf(tracking)).delivery).toMatchObject({ state: "out_for_delivery", note: "Polled 09:25 scan" });
+});

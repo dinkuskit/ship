@@ -41,8 +41,6 @@ export interface Label {
   refund: string | null;
   /** Where the carrier says a live label is (ship-tracking-001); null until its first scan, and always for sandbox and practice labels. */
   delivery: Delivery | null;
-  /** Set when TrackingIndex quarantined a cross-store tracking number conflict for this label. */
-  trackingConflict?: string | null;
 }
 export interface Settings {
   shipFrom: ShipFrom | null; boxes: Box[]; storeName: string | null; replyTo: string | null;
@@ -189,7 +187,7 @@ function historyCursor(value: string): { createdAt: string; labelId: string } {
 }
 
 /** Columns labels gained with Pitney Bowes postage and tracking ownership fencing; a store made before then gets them added once. */
-const LABEL_COLUMNS = { price_cents: "INTEGER", shipment_id: "TEXT", pdf_url: "TEXT", pdf_expires_at: "INTEGER", refund: "TEXT", delivery_state: "TEXT", delivery_at: "TEXT", delivery_note: "TEXT", pdf_reprint_attempts: "INTEGER", transaction_id: "TEXT", tracking_rev: "INTEGER NOT NULL DEFAULT 0" } as const;
+const LABEL_COLUMNS = { price_cents: "INTEGER", shipment_id: "TEXT", pdf_url: "TEXT", pdf_expires_at: "INTEGER", refund: "TEXT", delivery_state: "TEXT", delivery_at: "TEXT", delivery_note: "TEXT", pdf_reprint_attempts: "INTEGER", transaction_id: "TEXT", tracking_rev: "INTEGER NOT NULL DEFAULT 0", purchased_at: "INTEGER" } as const;
 const TRACKING_WORK_COLUMNS = { tracking_rev: "INTEGER NOT NULL DEFAULT 0" } as const;
 
 /**
@@ -1408,25 +1406,9 @@ export class StoreShipping extends DurableObject<Env> {
     }
   }
 
-  private attachTrackingConflicts(labels: Label[]): Label[] {
-    if (labels.length === 0) return labels;
-    let rows: { label_id: string; reason: string }[];
-    try {
-      rows = this.sql.exec<{ label_id: string; reason: string }>(
-        "SELECT label_id, reason FROM label_tracking_conflicts WHERE label_id IN (SELECT value FROM json_each(?))",
-        JSON.stringify(labels.map(l => l.labelId)),
-      ).toArray();
-    } catch {
-      return labels;
-    }
-    if (rows.length === 0) return labels;
-    const byId = new Map(rows.map(r => [r.label_id, r.reason]));
-    return labels.map(l => byId.has(l.labelId) ? { ...l, trackingConflict: byId.get(l.labelId)! } : l);
-  }
-
   private labelsFor(orderId: string): Label[] {
-    return this.attachTrackingConflicts(this.sql.exec<Record<string, string | number | null>>(
-      `SELECT ${LABEL_FIELDS} FROM labels WHERE order_id = ? ORDER BY created_at`, orderId).toArray().map(labelFromRow));
+    return this.sql.exec<Record<string, string | number | null>>(
+      `SELECT ${LABEL_FIELDS} FROM labels WHERE order_id = ? ORDER BY created_at`, orderId).toArray().map(labelFromRow);
   }
 
   /** `labelsFor` many orders in one query, through the same labels_by_order index and in the same order. */
@@ -1435,9 +1417,6 @@ export class StoreShipping extends DurableObject<Env> {
     const rows = this.sql.exec<Record<string, string | number | null>>(
       `SELECT ${LABEL_FIELDS} FROM labels WHERE order_id IN (SELECT value FROM json_each(?)) ORDER BY order_id, created_at, rowid`, JSON.stringify(orderIds));
     for (const row of rows) byOrder.get(row.order_id as string)!.push(labelFromRow(row));
-    for (const [orderId, list] of byOrder) {
-      if (list.length > 0) byOrder.set(orderId, this.attachTrackingConflicts(list));
-    }
     return byOrder;
   }
 
@@ -1752,16 +1731,23 @@ export class StoreShipping extends DurableObject<Env> {
       status: Label["status"];
       delivery_state: Delivery["state"] | null;
       created_at: string;
+      purchased_at: number | null;
     }>(
-      "SELECT tracking, label_id, status, delivery_state, created_at FROM labels WHERE test = 0 ORDER BY created_at ASC, label_id ASC",
+      "SELECT tracking, label_id, status, delivery_state, created_at, purchased_at FROM labels WHERE test = 0 ORDER BY created_at ASC, label_id ASC",
     ).toArray();
-    return rows.map(row => ({
-      tracking: normalizeTracking(row.tracking),
-      labelId: row.label_id,
-      status: row.status,
-      deliveryState: row.delivery_state,
-      createdAt: Date.parse(row.created_at) || 0,
-    }));
+    return rows.map(row => {
+      const parsedCreated = Date.parse(row.created_at);
+      const candidates = [row.purchased_at, parsedCreated].filter(
+        (t): t is number => typeof t === "number" && Number.isFinite(t) && t > 0,
+      );
+      return {
+        tracking: normalizeTracking(row.tracking),
+        labelId: row.label_id,
+        status: row.status,
+        deliveryState: row.delivery_state,
+        createdAt: candidates.length > 0 ? Math.min(...candidates) : 0,
+      };
+    });
   }
 
   /** True only when completed-order attribution actually needs delivery history (tracking-less or >1 candidate matching tracking <= completed.at). */
@@ -2174,6 +2160,12 @@ export class StoreShipping extends DurableObject<Env> {
     const pdfExpiresAt = purchase.created_at + LABEL_PDF_WINDOW_MS;
     const nowIso = new Date().toISOString();
     const nowMs = Date.now();
+    // Preserve the original purchase start time (bounded <= now) so a delayed recovery
+    // does not push tracking ownership's scan-skew cutoff past carrier scans from the
+    // label's true lifetime.
+    const purchaseStartedAt = typeof purchase.created_at === "number" && Number.isFinite(purchase.created_at) && purchase.created_at > 0
+      ? Math.min(purchase.created_at, nowMs)
+      : nowMs;
     const needTracking = purchase.test !== 1;
     const candidateLabelId = `label_${crypto.randomUUID()}`;
 
@@ -2222,11 +2214,11 @@ export class StoreShipping extends DurableObject<Env> {
       this.sql.exec(
         `INSERT INTO labels (
           label_id, order_id, version, test, service, box, weight_oz, carrier, tracking, pdf, status,
-          created_by, created_at, price_cents, shipment_id, pdf_url, pdf_expires_at, transaction_id, tracking_rev
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bought', ?, ?, ?, ?, ?, ?, ?, ?)`,
+          created_by, created_at, price_cents, shipment_id, pdf_url, pdf_expires_at, transaction_id, tracking_rev, purchased_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bought', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         candidateLabelId, purchase.order_id, purchase.version, purchase.test, purchase.service, boxJson,
         purchase.weight_oz, carrier, tracking, new Uint8Array(), purchase.created_by, nowIso,
-        bought.priceCents, bought.shipmentId, bought.pdfUrl, pdfExpiresAt, purchase.transaction_id, initialRev,
+        bought.priceCents, bought.shipmentId, bought.pdfUrl, pdfExpiresAt, purchase.transaction_id, initialRev, purchaseStartedAt,
       );
 
       const insertedRow = this.sql.exec<Record<string, string | number | null>>(
@@ -2249,7 +2241,7 @@ export class StoreShipping extends DurableObject<Env> {
           `INSERT INTO tracking_work (label_id, tracking, action, attempts, next_at, created_at, tracking_rev)
            VALUES (?, ?, 'add', 0, ?, ?, ?)
            ON CONFLICT (label_id) DO NOTHING`,
-          candidateLabelId, tracking, nowMs, nowMs, initialRev,
+          candidateLabelId, tracking, nowMs, purchaseStartedAt, initialRev,
         );
       }
       // Delete the pending purchase row LAST inside the same synchronous transaction.
@@ -2334,10 +2326,13 @@ export class StoreShipping extends DurableObject<Env> {
         action: string;
         attempts: number;
         tracking_rev: number;
+        work_created_at: number;
         label_status: Label["status"] | null;
         created_at: string | null;
+        purchased_at: number | null;
       }>(
-        `SELECT w.label_id, w.tracking, w.action, w.attempts, w.tracking_rev, l.status AS label_status, l.created_at
+        `SELECT w.label_id, w.tracking, w.action, w.attempts, w.tracking_rev, w.created_at AS work_created_at,
+                l.status AS label_status, l.created_at, l.purchased_at
          FROM tracking_work w
          LEFT JOIN labels l ON l.label_id = w.label_id
          WHERE w.label_id = ?`,
@@ -2364,7 +2359,11 @@ export class StoreShipping extends DurableObject<Env> {
             );
             continue;
           }
-          const createdAtMs = row.created_at ? Date.parse(row.created_at) : NaN;
+          const labelCreatedAtMs = row.created_at ? Date.parse(row.created_at) : NaN;
+          const timeCandidates = [row.purchased_at, row.work_created_at, labelCreatedAtMs].filter(
+            (t): t is number => typeof t === "number" && Number.isFinite(t) && t > 0,
+          );
+          const createdAtMs = timeCandidates.length > 0 ? Math.min(...timeCandidates) : NaN;
           const outcome = await index.addOwned({
             tracking: row.tracking,
             site,

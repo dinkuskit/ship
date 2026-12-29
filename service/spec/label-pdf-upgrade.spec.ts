@@ -163,7 +163,7 @@ function createV031Schema(sql: SqlStorage): void {
 
 const V031_LABEL_COLUMNS = ["label_id", "order_id", "version", "test", "service", "box", "weight_oz", "carrier", "tracking", "pdf", "status", "created_by", "created_at", "cancelled_at", "price_cents", "shipment_id", "pdf_url", "refund", "delivery_state", "delivery_at", "delivery_note"];
 // ALTER TABLE appends, so the upgrade's new columns land after the earlier revision's columns.
-const CURRENT_LABEL_COLUMNS = [...V031_LABEL_COLUMNS, "pdf_expires_at", "pdf_reprint_attempts", "transaction_id", "tracking_rev"];
+const CURRENT_LABEL_COLUMNS = [...V031_LABEL_COLUMNS, "pdf_expires_at", "pdf_reprint_attempts", "transaction_id", "tracking_rev", "purchased_at"];
 const V031_PURCHASE_COLUMNS = ["transaction_id", "order_id", "version", "service", "box", "weight_oz", "state", "created_by", "created_at", "test"];
 const CURRENT_PURCHASE_COLUMNS = [...V031_PURCHASE_COLUMNS, "retry_id", "retry_version", "retry_ship_from", "shipper_id", "carrier_origin", "retry_unverified", "lookup_attempts", "next_lookup_at"];
 const V031_LABEL_EVENT_COLUMNS = ["seq", "event_id", "order_id", "version", "carrier", "tracking", "created_at", "acked_at"];

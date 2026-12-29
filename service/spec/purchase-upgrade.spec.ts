@@ -22,7 +22,7 @@ afterEach(() => {
 const PB = "https://shipping-api-sandbox.pitneybowes.com";
 const HOUR = 3_600_000;
 const NEW_COLUMNS = { retry_unverified: "NULL", lookup_attempts: "0", next_lookup_at: "NULL" };
-const NEW_LABEL_COLUMNS = { transaction_id: "NULL", tracking_rev: "0" };
+const NEW_LABEL_COLUMNS = { transaction_id: "NULL", tracking_rev: "0", purchased_at: "NULL" };
 type Row = Record<string, string>;
 
 afterEach(() => vi.restoreAllMocks());

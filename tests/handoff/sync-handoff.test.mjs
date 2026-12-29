@@ -193,7 +193,7 @@ test("a store saved by Ship 0.4.0 keeps its connection, orders, labels and waiti
   assert.equal(now.schema.filter(labelTxn).length, 1);
   assert.equal(now.schema.filter(labelConflicts).length, 1);
   assert.equal(now.schema.find(purchases), saved.schema.find(purchases).replace(/\)$/, ", retry_unverified INTEGER, lookup_attempts INTEGER NOT NULL DEFAULT 0, next_lookup_at INTEGER)"));
-  assert.equal(now.schema.find(labels), saved.schema.find(labels).replace(/\)$/, ", transaction_id TEXT, tracking_rev INTEGER NOT NULL DEFAULT 0)"));
+  assert.equal(now.schema.find(labels), saved.schema.find(labels).replace(/\)$/, ", transaction_id TEXT, tracking_rev INTEGER NOT NULL DEFAULT 0, purchased_at INTEGER)"));
   assert.equal(now.schema.find(trackingWork), saved.schema.find(trackingWork).replace(/\)$/, ", tracking_rev INTEGER NOT NULL DEFAULT 0)"));
   assert.deepEqual(now.rows.replaced_purchases, []);
   assert.deepEqual(now.rows.label_transactions, []);
@@ -203,7 +203,7 @@ test("a store saved by Ship 0.4.0 keeps its connection, orders, labels and waiti
   delete now.rows.label_tracking_conflicts;
   assert.deepEqual(now.rows.store_meta.filter(row => row.key === "'site_id'"), [{ key: "'site_id'", value: `'${siteId}'` }]);
   now.rows.store_meta = now.rows.store_meta.filter(row => row.key !== "'site_id'");
-  assert.deepEqual(now.rows.labels, saved.rows.labels.map(row => ({ ...row, transaction_id: "NULL", tracking_rev: "0" })));
+  assert.deepEqual(now.rows.labels, saved.rows.labels.map(row => ({ ...row, transaction_id: "NULL", tracking_rev: "0", purchased_at: "NULL" })));
   assert.deepEqual(now.rows.boxes, saved.rows.boxes);
   assert.deepEqual(untouched(now.rows.orders), untouched(saved.rows.orders));
   assert.deepEqual(Object.entries(now.rows).map(([name, rows]) => [name, rows.length]), Object.entries(saved.rows).map(([name, rows]) => [name, rows.length]));
