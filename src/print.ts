@@ -81,16 +81,22 @@ async function labelPdf(ctx: PluginContext, labelId: string): Promise<Pdf> {
   if (row.reprints >= MAX_PDF_REPRINTS) throw EXPIRED;
   // Counted before it is asked for, and only by whoever moved the count: two tabs never spend it twice.
   const askedAt = Date.now();
-  if (!(await labels.updateIf(labelId, { where: { status: "bought", reprints: row.reprints }, set: { reprints: row.reprints + 1 } })).applied) throw NOT_READY;
+  const reserved = row.reprints + 1;
+  if (!(await labels.updateIf(labelId, { where: { status: "bought", reprints: row.reprints }, set: { reprints: reserved } })).applied) throw NOT_READY;
+  let reprinted = false;
   try {
     const found = await api.reprint(row.shipmentId!);
+    reprinted = true;
     if ("bytes" in found) return await keep(found.bytes);
     // The new link is saved first, so a failed download tries it again instead of spending another reprint.
     await labels.updateIf(labelId, { where: { status: "bought" }, set: { pdfUrl: found.url, pdfExpiresAt: askedAt + LABEL_PDF_WINDOW_MS } });
     return await keep(await downloadPdf(ctx, mode, found.url));
   } catch (error) {
     if (!(error instanceof PitneyError)) throw error;
-    if (error.kind === "refused") {
+    if (!reprinted && error.kind === "not_started") {
+      // Pitney Bowes rejected our token (401) or OAuth failed before processing the reprint: restore the attempt.
+      await labels.updateIf(labelId, { where: { status: "bought", reprints: reserved }, set: { reprints: row.reprints } }).catch(() => null);
+    } else if (!reprinted && error.kind === "refused") {
       await labels.updateIf(labelId, { where: { status: "bought" }, set: { reprints: MAX_PDF_REPRINTS } });
       throw EXPIRED;
     }

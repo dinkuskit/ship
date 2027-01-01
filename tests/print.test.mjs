@@ -81,6 +81,26 @@ test("a reprint that carries the PDF itself is served and kept; a refused one st
   assert.equal(h.pb.of("reprint").length, 1);
 });
 
+test("a reprint rejected with 401 restores the reserved attempt so recovery succeeds", async t => {
+  const { h, tick, fresh } = await bought(t);
+  tick(2 * DAY);
+  // Burn 2 real reprint attempts with 500s so only the 3rd attempt remains.
+  h.pb.on.reprint = () => new Response(null, { status: 500 });
+  assert.equal((await h.print(await fresh())).status, 503);
+  assert.equal((await h.print(await fresh())).status, 503);
+  assert.equal((await h.label()).reprints, 2);
+  // Now Pitney Bowes rejects our cached OAuth token with 401: not_started must restore the attempt.
+  h.pb.on.reprint = () => new Response(null, { status: 401 });
+  assert.equal((await h.print(await fresh())).status, 503);
+  assert.equal((await h.label()).reprints, 2, "reprint 401 must not consume the last attempt");
+  // Once auth recovers, the 3rd attempt succeeds and returns the PDF instead of 410.
+  delete h.pb.on.reprint;
+  const recovered = await h.print(await fresh());
+  assert.equal(recovered.status, 200);
+  assert.match(recovered.body, /^%PDF-/);
+  assert.equal((await h.label()).reprints, 3);
+});
+
 test("a refused reprint is final", async t => {
   const { h, tick, fresh } = await bought(t);
   tick(2 * DAY);
