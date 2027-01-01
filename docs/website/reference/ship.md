@@ -106,7 +106,7 @@ A cancelled label, or one whose cancellation is unconfirmed, does not print, eve
 
 ## Optional MCP tools
 
-Enable Ship's tools in EmDash only for clients you trust with delivery addresses. An Editor or Administrator can use `ship_shipments_list` and `ship_shipment_show` for saved shipment and tracking status, and `ship_quote_rates` for TEST package prices. Those reads omit shopper details, tracking numbers and print links.
+Enable Ship's tools in EmDash only for clients you trust with delivery addresses. An Editor or Administrator can use `ship_shipments_list` and `ship_shipment_show` for saved shipment and tracking status, and `ship_quote_rates` for TEST package prices. Those reads omit shopper details, tracking numbers and print links. If rates are unavailable, Ship distinguishes a real order (`LIVE_POSTAGE`) from a missing return address (`NO_SHIP_FROM`) or a missing Pitney Bowes connection (`NOT_CONNECTED`). For the latter two, ask an Administrator to finish **Shipping settings**.
 
 `ship_prepare_label_preview` shows the **recipient's name and full address** alongside the package, USPS service and sandbox price for human review. It neither saves an approval nor buys a label.
 

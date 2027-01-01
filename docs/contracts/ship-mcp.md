@@ -7,6 +7,10 @@ EmDash controls tool consent for the plugin as a group. Enable it only for trust
 - `ship_prepare_label_preview` adds `service` to that input. It returns `approved: false`, a `proposal`, normalized `destination`, `originHash` and box dimensions. Nothing is staged in storage. Editors and Administrators can use these four tools. Quotes and previews send addresses and package details to the sandbox rates API, not its purchase endpoint.
 - `ship_buy_label` is destructive and Administrator only. No practice, replacement of an unconfirmed purchase, print, cancel or live mode. Use Shipments for recovery.
 
+## Refusals
+
+Use the code at the start of a refusal, not just its HTTP status. EmDash can wrap a sandbox refusal as `ROUTE_ERROR`. `LIVE_POSTAGE` means the order is real: use a TEST order or manual shipment instead. `NO_SHIP_FROM` and `NOT_CONNECTED` require an Administrator to finish setup in Shipping settings. `ADDRESS_PROBLEM`, `INPUT` and `ALREADY_COMPLETED` require checking the destination, package or order status, respectively. Do not retry these unchanged. `UNAVAILABLE` omits carrier and storage details; after a purchase attempt, check the label in Shipments before retrying.
+
 ## Independent approval
 
 Ship includes no signer. Keep `label_approval_key` empty to disable purchases through MCP. To enable, set it in the plugin's settings to the dedicated signer's P-256 **public** key (uncompressed SEC1, `04` followed by the two 32-byte coordinates, lowercase hex). Use a different key pair per installation. Keep the private key outside EmDash and away from agents. Removing or changing the public key disables outstanding approvals under the old key.

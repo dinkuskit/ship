@@ -26,6 +26,34 @@ function invalid(): never { throw new Refusal("INVALID_INPUT", 400, "Invalid shi
 function conflict(): never { throw new Refusal("COMMAND_CONFLICT", 409, "Check the shipment and review a new preview before approving."); }
 const expired = () => deny("Approval expired; review and reapprove.");
 
+// Allowlist codes, never error.message: even a ShipError can contain carrier text or customer data.
+// PITNEY_BOWES, NO_ANSWER and unknown failures fall through to the sanitized 503 below.
+function refuseKnown(code: string): void {
+  switch (code) {
+    case "EXPIRED": return expired();
+    case "ORDER_CHANGED":
+    case "BUSY": return conflict();
+    case "NOT_FOUND": throw new Refusal(code, 404, "Shipment not found.");
+    case "LIVE_POSTAGE": throw new Refusal(code, 422, "Live postage is unavailable. Use a TEST order or a manual shipment for sandbox rates and labels.");
+    case "NO_SHIP_FROM": throw new Refusal(code, 409, "Ask an Administrator to save a valid U.S. ship-from address in Shipping settings.");
+    case "NOT_CONNECTED": throw new Refusal(code, 409, "Ask an Administrator to connect Pitney Bowes in Shipping settings.");
+    case "ACCOUNT_CHANGED": throw new Refusal(code, 409, "Ask an Administrator to reconnect the original Pitney Bowes account in Shipping settings.");
+    case "INPUT": throw new Refusal(code, 422, "Choose an available box from ship_shipment_show and check the package details.");
+    case "ADDRESS_PROBLEM": throw new Refusal(code, 422, "Check the destination in Shipments. A supported U.S. address is required.");
+    case "INVALID_ORDER": throw new Refusal(code, 422, "Check the order details in Commerce before sending the order to Ship.");
+    case "ALREADY_COMPLETED": throw new Refusal(code, 409, "This order is already completed. Choose a processing shipment.");
+    case "ALREADY_LABELED": throw new Refusal(code, 409, "This shipment already has a label. Review it in Shipments.");
+    case "LABEL_IN_PROGRESS": throw new Refusal(code, 409, "A purchase is in progress. Check the label in Shipments in a minute.");
+    case "ATTEMPT_CHANGED": throw new Refusal(code, 409, "The purchase changed. Check the latest label in Shipments.");
+    case "CANCEL_UNCERTAIN": throw new Refusal(code, 409, "Use Check cancellation in Shipments before mailing or buying another label.");
+    case "CHECK_PITNEY_BOWES":
+    case "LAST_LABEL_UNVERIFIED": throw new Refusal(code, 409, "Verify the last purchase in Pitney Bowes transactions before considering a replacement.");
+    case "IN_USE": throw new Refusal(code, 409, "Only manual shipments that never had a label can be deleted.");
+    case "LABEL_IN_USE": throw new Refusal(code, 409, "USPS has scanned the label. Check tracking in Shipments instead of cancelling.");
+    case "SLOW": throw new Refusal(code, 503, "The carrier is responding slowly. Check Shipments before retrying in a minute.");
+  }
+}
+
 // The private JSON routes can also be reached directly. Check host-attested roles and validate the
 // entire request here, not just in MCP discovery. Never forward carrier, storage or validation text.
 function route(run: (input: Fields, budget: Budget, actor: string) => Promise<unknown>, admin = false): RouteEntry {
@@ -43,11 +71,7 @@ function route(run: (input: Fields, budget: Budget, actor: string) => Promise<un
           if (admin && error.status === 400) deny();
           throw error;
         }
-        if (error instanceof ShipError) {
-          if (error.code === "EXPIRED") expired();
-          if (error.code === "NOT_FOUND") throw new Refusal("NOT_FOUND", 404, "Shipment not found.");
-          if (error.code === "ORDER_CHANGED" || error.code === "BUSY") conflict();
-        }
+        if (error instanceof ShipError) refuseKnown(error.code);
         throw new Refusal("UNAVAILABLE", 503, admin ? "Check label status in Shipments before retrying." : "Check shipment and shipping settings.");
       }
     } };

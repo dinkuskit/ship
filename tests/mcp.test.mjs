@@ -102,8 +102,64 @@ test("every handler denies unbound and lower roles, unknown input and attempted 
   }
   for (const weightOz of [-1, 0, 1.01, 1121, "1"]) await assert.rejects(h.call(rates, { ...h.parcel, weightOz }), { status: 400 });
   await assert.rejects(h.call(preview, { ...h.parcel, service: "constructor" }), { status: 400 });
+  assert.equal(h.pb.calls.length, 0);
+});
+
+test("real orders explain the sandbox restriction before looking up a box or contacting the carrier", async t => {
+  const h = await fixture(t);
   await h.sync({ orders: [order(1, { test: false, version: 2 })] });
-  await assert.rejects(h.call(rates, { ...h.parcel, version: 2 }), { status: 503 });
+  await assert.rejects(h.call(rates, { orderId, version: 2, boxId: "parcel", weightOz: 28 }, editor), {
+    status: 422, code: "LIVE_POSTAGE", message: "LIVE_POSTAGE: Live postage is unavailable. Use a TEST order or a manual shipment for sandbox rates and labels.",
+  });
+  assert.equal(h.pb.calls.length, 0);
+});
+
+test("a missing ship-from address directs users to Shipping settings", async t => {
+  const h = await fixture(t);
+  const config = await h.storage.config.get("shipping");
+  await h.storage.config.put("shipping", { ...config, shipFrom: null });
+  const problem = { status: 409, code: "NO_SHIP_FROM", message: "NO_SHIP_FROM: Ask an Administrator to save a valid U.S. ship-from address in Shipping settings." };
+  await assert.rejects(h.call(rates, h.parcel, editor), problem);
+  await assert.rejects(h.prepare(), problem);
+  assert.equal(h.pb.calls.length, 0);
+});
+
+test("missing or invalid carrier settings give the same connection remedy without exposing keys", async t => {
+  const h = await fixture(t);
+  await h.provision();
+  const input = h.approve((await h.prepare()).proposal);
+  h.pb.calls.length = 0;
+  await h.settings.delete("pitney_keys");
+  const problem = { status: 409, code: "NOT_CONNECTED", message: "NOT_CONNECTED: Ask an Administrator to connect Pitney Bowes in Shipping settings." };
+  await assert.rejects(h.call(rates, h.parcel, editor), problem);
+  await assert.rejects(h.call(buy, input), problem);
+  await h.settings.set("pitney_keys", text(KEYS));
+  await assert.rejects(h.prepare(), problem);
+  assert.equal(h.pb.calls.length, 0);
+  assert.deepEqual(await h.rows("labels"), []);
+});
+
+test("package, address and completed-order refusals are distinct and omit customer details", async t => {
+  const h = await fixture(t);
+  await assert.rejects(h.call(rates, { ...h.parcel, boxId: "missing" }), { status: 422, code: "INPUT", message: /available box/ });
+  await h.sync({ orders: [order(1, { shipTo: { ...order(1).shipTo, postalCode: "invalid" } })] });
+  await assert.rejects(h.prepare(), { status: 422, code: "ADDRESS_PROBLEM", message: "ADDRESS_PROBLEM: Check the destination in Shipments. A supported U.S. address is required." });
+  await h.sync({ orders: [order(1, { status: "completed" })] });
+  await assert.rejects(h.prepare(), { status: 409, code: "ALREADY_COMPLETED", message: /processing shipment/ });
+  assert.equal(h.pb.calls.length, 0);
+});
+
+test("unexpected carrier and storage exceptions stay sanitized even if they claim a known domain code", async t => {
+  const h = await fixture(t);
+  const fail = () => { throw Object.assign(new Error(`internal failure: ${text(KEYS)}`), { name: "ShipError", code: "LIVE_POSTAGE" }); };
+  const unavailable = { status: 503, code: "UNAVAILABLE", message: "UNAVAILABLE: Check shipment and shipping settings." };
+  h.pb.on.rates = fail;
+  await assert.rejects(h.call(rates, h.parcel), unavailable);
+  assert.equal(h.pb.of("rates").length, 3);
+  h.pb.calls.length = 0;
+  t.mock.method(h.storage.orders, "getVersioned", fail);
+  await assert.rejects(h.prepare(), unavailable);
+  assert.deepEqual(h.logs, []);
   assert.equal(h.pb.calls.length, 0);
 });
 
