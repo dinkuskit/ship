@@ -89,6 +89,9 @@ export async function shipHost(t, { ready = true, role = 50, siteUrl = SITE } = 
   const db = new Kysely({ dialect: createDialect({ url: "file::memory:" }) });
   t.after(() => db.destroy());
   await sql`create table _plugin_storage (plugin_id text, collection text, id text, data text, created_at text, updated_at text, revision text, primary key (plugin_id, collection, id))`.execute(db);
+  // EmDash migration 077 advances the revision even for updateIf (including same-version sync corrections).
+  await sql`create trigger advance_revision after update on _plugin_storage when new.revision = old.revision
+    begin update _plugin_storage set revision = lower(hex(randomblob(16))) where rowid = new.rowid; end`.execute(db);
   const pb = pitneyBowes(), settings = versioned(), kv = versioned(), logs = [];
   const storage = Object.fromEntries(Object.entries(manifest.storage).map(([name, { indexes }]) => [name, new PluginStorageRepository(db, manifest.id, name, indexes)]));
   const log = level => async (message, data) => { logs.push({ level, message, data }); };

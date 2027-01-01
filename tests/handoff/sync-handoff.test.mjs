@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { button, buyAction, form, KEYS, pitneyBowes, SHIP_FROM, BOX } from "../ship-host.mjs";
+import { signer } from "../mcp-approval.mjs";
 import { emdashStore, order, PLUGIN, SHOPPER, trace } from "./harness.mjs";
 
 // The built plugin inside EmDash's own dispatch, sandbox, storage and encrypted settings, end to end (harness.mjs says
@@ -151,4 +152,37 @@ test("labels settle by exact version, and late and repeated handoffs change noth
   for (let times = 0; times < 3; times++) assert.deepEqual(await store.sync({ orders: [shop.order], done: settled.done }), { status: "ok", taken: [at("order:1", 3)], labels: [], done: settled.done });
   assert.ok(button(await click(editor, "open", "order:1"), "Print label"), "a completed order still prints its label");
   trace("4 versions", "v1 label completes nothing after a correction; v2 label completes v2 once; 3 replays give 3 identical answers");
+});
+
+test("EmDash discovers and dispatches native MCP in workerd; Editor HTTP purchase is forbidden", async t => {
+  const { store, pitney, admin, editor } = await newStore(t);
+  await store.sync({ orders: [order(1)] });
+  assert.deepEqual(await store.runtime.getEnabledPluginMcpTools(), [], "off without MCP consent");
+  const consent = who => store.http("PUT", `/admin/plugins/${PLUGIN}/mcp`, { enabled: true }, who);
+  assert.equal((await consent(editor)).status, 403);
+  assert.equal((await consent(admin)).status, 200);
+  const tools = await store.runtime.getEnabledPluginMcpTools();
+  assert.equal(tools.length, 5);
+  const actor = { id: "owner", email: "owner@example.test", role: 50, name: "Demo", createdAt: new Date().toISOString() };
+  const invoke = async (name, input) => {
+    const tool = tools.find(entry => entry.name === name);
+    const answer = await store.runtime.handlePluginMcpTool(PLUGIN, name, tool.route, tool.inputSchema.parse(input), actor.id,
+      new Request("https://shop.example.test/_emdash/api/mcp", { headers: { "Content-Type": "application/json" } }), actor);
+    assert.equal(answer.success, true, JSON.stringify(answer));
+    return tool.outputSchema.parse(answer.data);
+  };
+  const { shipments: [{ orderId, version }] } = await invoke("ship_shipments_list", {});
+  const { boxes: [{ boxId }] } = await invoke("ship_shipment_show", { orderId });
+  const parcel = { orderId, version, boxId, weightOz: 28 };
+  assert.equal((await invoke("ship_quote_rates", parcel)).rates.length, 3);
+  const { proposal } = await invoke("ship_prepare_label_preview", { ...parcel, service: "PM" });
+  const human = signer(), input = human.approve(proposal, actor.id);
+  assert.equal((await store.saveSettings(admin, { label_approval_key: human.key })).status, 200);
+  const denied = await store.http("POST", `/plugins/${PLUGIN}/buy-label`, input, editor);
+  assert.deepEqual([denied.status, denied.body.error.code], [403, "FORBIDDEN"]);
+  assert.equal(pitney.of("buy").length, 0);
+  const bought = await invoke("ship_buy_label", input);
+  assert.equal(bought.priceCents, 935);
+  assert.deepEqual(await invoke("ship_buy_label", input), bought);
+  assert.equal(pitney.of("buy").length, 1);
 });

@@ -27,6 +27,8 @@ import { LABEL_PDF_WINDOW_MS, newTransactionId, pitney, PitneyError, PURCHASE_LO
 export type LabelStatus = "buying" | "unknown" | "failed" | "replaced" | "bought" | "cancel_pending" | "cancelled";
 
 export interface LabelRow {
+  /** Durable command receipt on the purchase itself, retained even after cancellation. */
+  commandDigest?: string;
   labelId: string; orderId: string; number: number | null; version: number; test: boolean; practice: boolean; status: LabelStatus;
   service: ServiceCode; box: Box; weightOz: number; createdBy: string; createdAt: string;
   /** The Pitney Bowes account it was sent to; null for a practice label. */
@@ -47,7 +49,7 @@ export interface LabelRow {
   approvalId: string | null; approvalFor: string | null;
 }
 
-interface OrderRow {
+export interface OrderRow {
   orderId: string; version: number; status: ShipOrderRecord["status"]; address: "ok" | "problem";
   record: ShipOrderRecord;
   /** The newest label, whatever became of it. */
@@ -104,6 +106,21 @@ export interface LabelRequest {
   approvalId?: string;
 }
 
+/** Already authenticated outside the store. No replacement or practice purchase is permitted. */
+export interface ApprovedPurchase {
+  expectedRevision: string; priceCents: number; shipmentHash: string; expires: number;
+  labelId: string; commandDigest: string;
+}
+
+/** The signer can independently hash exactly what it displays, without receiving the return address. */
+export async function reviewShipment({ from, to, lengthIn, widthIn, heightIn }: PbShipment) {
+  const address = (a: PbShipment["to"]) => [a.name, a.company ?? null, a.lines, a.city, a.state, a.zip, "US"];
+  const originHash = await sha256Hex(JSON.stringify(address(from)));
+  const shipmentHash = await sha256Hex(JSON.stringify([originHash, address(to), lengthIn, widthIn, heightIn]));
+  return { originHash, shipmentHash, lengthIn, widthIn, heightIn,
+    destination: { name: to.name, company: to.company ?? null, lines: to.lines, city: to.city, state: to.state, zip: to.zip, country: "US" } };
+}
+
 const iso = (time = Date.now()) => new Date(time).toISOString();
 const randomDigits = (count: number) => Array.from(crypto.getRandomValues(new Uint8Array(count)), byte => byte % 10).join("");
 const accountOf = (keys: PitneyKeys) => `${keys.mode}:${keys.shipperId}`;
@@ -133,20 +150,22 @@ export function shipStore({ ctx, room }: Budget) {
     shipFrom: config.shipFrom !== null, boxes: [...(parcel ? [parcel] : []), ...config.boxes], sandbox: (await readPitneyKeys(ctx.settings)).state === "saved",
   });
 
-  async function client(account: string | null = null) {
+  async function client(account: string | null = null, cache = true) {
     const saved = await readPitneyKeys(ctx.settings);
     if (saved.state !== "saved") throw new ShipError("NOT_CONNECTED", "Pitney Bowes is not connected. An Administrator adds the store's API keys in Shipping settings.");
     if (account && account !== accountOf(saved.keys)) {
       throw new ShipError("ACCOUNT_CHANGED", "This label was bought with a different Pitney Bowes account. Save that account's keys in Shipping settings again to check or cancel it.");
     }
-    return { api: pitney(ctx, saved.keys), account: accountOf(saved.keys) };
+    return { api: pitney(ctx, saved.keys, cache), account: accountOf(saved.keys) };
   }
 
-  async function findOrder(orderId: string): Promise<OrderRow> {
-    const row = await orders.get(orderId);
+  async function versionedOrder(orderId: string) {
+    const row = await orders.getVersioned(orderId);
     if (!row) throw new ShipError("NOT_FOUND", "Ship does not have this order.");
     return row;
   }
+
+  const findOrder = async (id: string) => (await versionedOrder(id)).value;
 
   /** The label is settled, so the order counts as unlabelled again. Safe to lose: `labelId` decides, and opening the order repeats this. */
   const release = (row: Pick<LabelRow, "orderId" | "labelId">) =>
@@ -214,9 +233,9 @@ export function shipStore({ ctx, room }: Budget) {
   }
 
   async function opened(orderId: string) {
-    const [order, config] = await Promise.all([findOrder(orderId), readConfig()]);
+    const [{ value: order, revision }, config] = await Promise.all([versionedOrder(orderId), readConfig()]);
     const latest = order.labelId ? await labels.get(order.labelId) : null;
-    return { order, config, latest };
+    return { order, config, latest, revision };
   }
 
   /** Saves where a label is. A late or older scan never moves it back. */
@@ -325,11 +344,12 @@ export function shipStore({ ctx, room }: Budget) {
     },
 
     /** What each USPS service costs for this package. Prices for an order that changed meanwhile are thrown away. */
-    async prices(orderId: string, request: LabelRequest): Promise<Quote> {
-      const [order, config] = await Promise.all([findOrder(orderId), readConfig()]);
+    async prices(orderId: string, request: LabelRequest, readOnly = false) {
+      const [{ value: order, revision }, config] = await Promise.all([versionedOrder(orderId), readConfig()]);
+      if (readOnly && order.openLabel === "yes") throw new ShipError("ORDER_CHANGED", ORDER_CHANGED);
       if (!order.record.test) throw new ShipError("LIVE_POSTAGE", "Live postage is not available yet, so Ship cannot price a real order.");
       const { shipment, fingerprint } = await packed(order, config, request);
-      const { api } = await client();
+      const { api } = await client(null, !readOnly);
       // One sign-in, shared by the three.
       await api.signIn();
       const services: ServiceCode[] = ["GA", "PM", "EM"];
@@ -339,9 +359,11 @@ export function shipStore({ ctx, room }: Budget) {
         if (result.status === "rejected" && !(result.reason instanceof PitneyError && result.reason.kind === "refused")) throw result.reason;
         prices[services[index]!] = result.status === "fulfilled" ? result.value : null;
       });
-      const [orderNow, configNow] = await Promise.all([findOrder(orderId), readConfig()]);
-      if ((await packed(orderNow, configNow, request)).fingerprint !== fingerprint) throw new ShipError("ORDER_CHANGED", ORDER_CHANGED);
-      return { version: request.version, prices, fingerprint };
+      const [current, configNow] = await Promise.all([versionedOrder(orderId), readConfig()]);
+      if ((readOnly && current.revision !== revision) || (await packed(current.value, configNow, request)).fingerprint !== fingerprint) {
+        throw new ShipError("ORDER_CHANGED", ORDER_CHANGED);
+      }
+      return { version: request.version, prices, fingerprint, revision, shipment };
     },
 
     /** Looks for a purchase nobody confirmed. It never buys anything. */
@@ -356,8 +378,10 @@ export function shipStore({ ctx, room }: Budget) {
      * transaction ID saved before Pitney Bowes is asked, so neither a retry nor two presses at once
      * can buy a second label.
      */
-    async buy(orderId: string, request: LabelRequest): Promise<Label> {
-      const { order, config, latest } = await opened(orderId);
+    async buy(orderId: string, request: LabelRequest, approved?: ApprovedPurchase): Promise<Label> {
+      const { order, config, latest, revision } = await opened(orderId);
+      if (approved && (approved.expectedRevision !== revision || request.practice || request.approvalId || order.openLabel === "yes" ||
+          (order.labelId && !latest) || (latest && UNSETTLED.includes(latest.status)))) throw new ShipError("ORDER_CHANGED", ORDER_CHANGED);
       if (!order.record.test) throw new ShipError("LIVE_POSTAGE", "Live postage is not available yet, and a sandbox label cannot be mailed, so Ship makes no label for a real order.");
       if (latest?.status === "cancel_pending") throw new ShipError("CANCEL_UNCERTAIN", "This order has a label whose cancellation is not confirmed. Press Check cancellation before buying another.");
       if (latest?.status === "bought") throw new ShipError("ALREADY_LABELED", "This order already has a label. Cancel it first to buy another.");
@@ -370,17 +394,23 @@ export function shipStore({ ctx, room }: Budget) {
       }
       const { from, to, box, shipment, fingerprint } = await packed(order, config, request);
       // A confirmed replacement was approved for the order, address and boxes as they are; prices bind a first purchase.
-      if (!request.practice && !earlier && request.fingerprint !== fingerprint) throw new ShipError("ORDER_CHANGED", ORDER_CHANGED);
+      if (!approved && !request.practice && !earlier && request.fingerprint !== fingerprint) throw new ShipError("ORDER_CHANGED", ORDER_CHANGED);
       const service = request.service;
       if (!service) throw new ShipError("INPUT", "Pick a USPS service.");
       const pb = request.practice ? null : await client();
-      await pb?.api.signIn();
+      if (approved) {
+        const parcel = shipment(service);
+        if (!pb || (await reviewShipment(parcel)).shipmentHash !== approved.shipmentHash ||
+            await pb.api.quote(parcel) !== approved.priceCents) throw new ShipError("ORDER_CHANGED", ORDER_CHANGED);
+        if (Date.now() >= approved.expires * 1000) throw new ShipError("EXPIRED", "Approval expired");
+      } else await pb?.api.signIn();
       // Enough left to claim, buy and record it. Stopping here costs nothing.
       if (!room(12)) throw new ShipError("SLOW", "Pitney Bowes is answering slowly. No label was bought. Try again in a minute.");
 
-      const now = Date.now(), labelId = newTransactionId(), { number, version, test } = order.record;
+      const now = Date.now(), labelId = approved?.labelId ?? newTransactionId(), { number, version, test } = order.record;
       const tracking = `TEST${randomDigits(18)}`;
       const row: LabelRow = {
+        ...(approved ? { commandDigest: approved.commandDigest } : {}),
         labelId, orderId, number, version, test, practice: request.practice, status: "buying", service, box, weightOz: request.weightOz,
         createdBy: request.by, createdAt: iso(now), account: pb?.account ?? null, boughtAt: null, tracking: pb ? null : tracking, priceCents: null, shipmentId: null,
         pdfUrl: null, pdfExpiresAt: now + LABEL_PDF_WINDOW_MS, reprints: 0,
@@ -396,11 +426,18 @@ export function shipStore({ ctx, room }: Budget) {
         throw new ShipError("ATTEMPT_CHANGED", "This confirmation no longer applies. Check the last label again.");
       }
       if (!(await labels.compareAndSet(labelId, null, row)).applied) throw new ShipError("BUSY", "The purchase was not saved, so nothing was bought. Try again.");
-      const claimed = await orders.updateIf(orderId, { where: { version, updatedAt: order.updatedAt, labelId: order.labelId }, set: { labelId, openLabel: "yes" } });
+      const claimed = approved
+        ? await orders.compareAndSet(orderId, approved.expectedRevision, { ...order, labelId, openLabel: "yes" })
+        : await orders.updateIf(orderId, { where: { version, updatedAt: order.updatedAt, labelId: order.labelId }, set: { labelId, openLabel: "yes" } });
       if (!claimed.applied) {
         // Never sent: without the claim nothing may be.
         await labels.delete(labelId);
         throw new ShipError("ORDER_CHANGED", "The order changed, or someone else started a label for it, so nothing was bought here. Check the latest details and try again.");
+      }
+      if (approved && Date.now() >= approved.expires * 1000) {
+        await labels.updateIf(labelId, { where: { status: "buying" }, set: { status: "failed", dueAt: null } });
+        await release(row);
+        throw new ShipError("EXPIRED", "Approval expired");
       }
       if (!pb) return finish(row, { tracking });
       let bought: PbLabel;

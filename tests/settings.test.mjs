@@ -18,7 +18,7 @@ test("the manifest reaches only Pitney Bowes's sandbox and keeps its keys as sec
   ]);
   assert.deepEqual(manifest.capabilities, ["network:request"]);
   assert.deepEqual(manifest.allowedHosts, ["shipping-api-sandbox.pitneybowes.com", "stg-labels-cls.gcs.pitneybowes.com"]);
-  assert.deepEqual(Object.entries(manifest.admin.settingsSchema).map(([name, { type }]) => [name, type]), [["pitney_keys", "secret"], ["print_signing_key", "secret"]]);
+  assert.deepEqual(Object.entries(manifest.admin.settingsSchema).map(([name, { type }]) => [name, type]), [["pitney_keys", "secret"], ["label_approval_key", "secret"], ["print_signing_key", "secret"]]);
   assert.doesNotMatch(source, /dinkuskit\.com/);
 });
 

@@ -887,6 +887,11 @@ test("prepare-emdash-release.mjs builds official emdash-plugin release prepare t
     );
 
     const betaTarballPath = join(betaDir, "dinkus-ship-beta-0.1.1-beta.1.tar.gz");
+    const packaged = JSON.parse(execFileSync("tar", ["-xOf", betaTarballPath, "manifest.json"], { encoding: "utf8" }));
+    assert.deepEqual(packaged.mcp, JSON.parse(await readFile(join(repositoryRoot, "dist/manifest.json"), "utf8")).mcp);
+    const backend = execFileSync("tar", ["-xOf", betaTarballPath, "backend.js"]);
+    assert.ok(backend.byteLength < 120 * 1024);
+    assert.ok(!backend.includes("ship_prepare_label_preview"), "build-only tool metadata stays out of the worker");
     const betaTarStat = await stat(betaTarballPath);
     assert.ok(betaTarStat.isFile() && betaTarStat.size > 0);
     const preparedManifest = JSON.parse(await readFile(join(betaDir, "emdash-plugin.jsonc"), "utf8"));

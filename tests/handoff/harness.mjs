@@ -56,6 +56,7 @@ const { exportJWK, generateKeyPair, SignJWT } = await import("jose");
 const { Miniflare, convertV4MiniflareOptions } = createRequire(new URL("service/package.json", root))("miniflare");
 const ROUTES = [
   [/^\/_emdash\/api\/plugins\/(?<pluginId>[^/]+)\/(?<path>.+)$/, await import("emdash/internal/routes/api/plugins/_pluginId_/_...path_")],
+  [/^\/_emdash\/api\/admin\/plugins\/(?<id>[^/]+)\/mcp$/, await import("emdash/internal/routes/api/admin/plugins/_id_/mcp")],
   [/^\/_emdash\/api\/admin\/plugins\/(?<id>[^/]+)\/settings$/, await import("emdash/internal/routes/api/admin/plugins/_id_/settings")],
   [/^\/_emdash\/api\/admin\/api-tokens$/, await import("emdash/internal/routes/api/admin/api-tokens/index")],
 ];
@@ -259,7 +260,7 @@ export async function emdashStore({ pitney, issuer, ship, dir, build = new URL("
     sandboxEnabled: true, createSandboxRunner: options => new WorkerdSandboxRunner({ ...options, httpFetch: (...args) => sandboxHttp.current(...args) }),
     sandboxedPluginEntries: [{
       id: plugin, version: manifest.version, code: readFileSync(new URL("plugin.mjs", build), "utf8"), capabilities: manifest.capabilities, allowedHosts: manifest.allowedHosts,
-      storage: manifest.storage, hooks: manifest.hooks, routes: manifest.routes, adminPages: manifest.admin.pages, settingsSchema: manifest.admin.settingsSchema,
+      storage: manifest.storage, mcp: manifest.mcp, hooks: manifest.hooks, routes: manifest.routes, adminPages: manifest.admin.pages, settingsSchema: manifest.admin.settingsSchema,
     }],
   }).catch(error => { sandboxHttp.current = previousSandboxHttp; globalThis.fetch = realFetch; throw error; });
   const users = createKyselyAdapter(runtime.db), sessions = new Map();

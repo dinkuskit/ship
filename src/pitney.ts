@@ -465,7 +465,7 @@ const UNREACHABLE = "Ship could not reach Pitney Bowes. Try again in a minute.";
 const isRefusal = (status: number) => status >= 400 && status < 500 && status !== 408 && status !== 429;
 
 /** Pitney Bowes with this store's keys, for one request. Every method signs in first, and a failure there is always `not_started`. */
-export function pitney(ctx: PluginContext, keys: PitneyKeys) {
+export function pitney(ctx: PluginContext, keys: PitneyKeys, cache = true) {
   const { api } = HOSTS[keys.mode];
   let pass: Promise<string> | undefined;
 
@@ -485,6 +485,7 @@ export function pitney(ctx: PluginContext, keys: PitneyKeys) {
     const body = await readJson(response) as Record<string, unknown> | undefined;
     const token = body?.access_token, lasts = Number(body?.expiresIn ?? body?.expires_in);
     if (!response.ok || typeof token !== "string" || !token || !Number.isFinite(lasts) || lasts <= 0) throw new PitneyError("not_started", SIGN_IN_REJECTED);
+    if (!cache) return token;
     try {
       const iv = crypto.getRandomValues(new Uint8Array(12));
       const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await sealingKey(keys), new TextEncoder().encode(token)));
@@ -503,7 +504,7 @@ export function pitney(ctx: PluginContext, keys: PitneyKeys) {
     return newToken();
   }
 
-  const signIn = () => pass ??= keptToken();
+  const signIn = () => pass ??= cache ? keptToken() : newToken();
 
   /** Only `fetch` can fail after the sign-in, so a PitneyError from here always means the request never left the store. */
   async function call(method: string, path: string, options: { body?: unknown; transactionId?: string } = {}): Promise<Response> {
@@ -523,7 +524,7 @@ export function pitney(ctx: PluginContext, keys: PitneyKeys) {
       throw error;
     }
     // PB rejected this pass: forget it, so the next request signs in again instead of reusing a dead one.
-    if (response.status === 401) await ctx.kv.delete(await tokenKey(keys)).catch(() => false);
+    if (cache && response.status === 401) await ctx.kv.delete(await tokenKey(keys)).catch(() => false);
     return response;
   }
 

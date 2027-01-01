@@ -44,6 +44,11 @@
         "label": "Pitney Bowes keys",
         "description": "Encrypted Pitney Bowes sandbox keys. Set them on the Shipping settings page; don't change them here."
       },
+      "label_approval_key": {
+        "type": "secret",
+        "label": "MCP label approval verification key",
+        "description": "Public P-256 key of your independent human signer (uncompressed hex). Leave empty to disable MCP purchases. Never enter a private key."
+      },
       "print_signing_key": {
         "type": "secret",
         "label": "Print link key",
