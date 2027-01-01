@@ -1,5 +1,8 @@
 # Ship plugin in the store admin
 
+> **Only for plugin 0.5.0 and older.** Since then the plugin calls Pitney Bowes itself
+> with the store's own keys and never calls hosted Ship ([guide](../guide.md)). Points 2 and 5 below, and the store key rules, describe those versions.
+
 GrillTrack: `ship-registry-plugin-001`, locked 19 Oct 2026 on Ronald's approval. Build waits until after go-live.
 
 Ronald answered the design questions on 19 Oct 2026.

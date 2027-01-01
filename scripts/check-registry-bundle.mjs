@@ -17,8 +17,11 @@ execFileSync("tar", ["-xf", artifact.tarballPath, "-C", extracted]);
 const backend = await readFile(resolve(extracted, "backend.js"));
 const manifest = JSON.parse(await readFile(resolve(extracted, "manifest.json"), "utf8"));
 if (manifest.id !== "dinkus-ship") throw new Error(`unexpected plugin id ${manifest.id}`);
-// The one public route is the store-proof receipt DinkusKit.com reads during Connect.
-if (manifest.routes.some(route => route.public && route.name !== "store-proof")) throw new Error("the Ship plugin's only public route is store-proof");
+// The one public route opens a single label's PDF, for whoever holds its signed five-minute link.
+if (manifest.routes.some(route => route.public && route.name !== "label")) throw new Error("the Ship plugin's only public route is label");
+if (/dinkuskit\.com/.test(`${backend} ${manifest.allowedHosts}`)) throw new Error("the Ship plugin must not know any dinkuskit.com address");
+// Room for the next fix: the backend stays 8 KiB under the cap.
+if (backend.byteLength > REGISTRY_FILE_LIMIT_BYTES - 8 * 1024) throw new Error(`backend.js is ${backend.byteLength} bytes, over the 120 KiB Ship allows itself`);
 console.log([
   "registry_bundle=pass",
   `backend_bytes=${backend.byteLength}`,

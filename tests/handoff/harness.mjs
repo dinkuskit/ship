@@ -1,15 +1,14 @@
 /**
- * One store and hosted Ship, run for real and joined by their own HTTP calls:
+ * Two things run for real here:
  *
- * - The store is EmDash itself (its runtime on Node's SQLite) with the built Ship plugin (dist/) loaded by
- *   EmDash's workerd sandbox runner. Outside requests are real HTTP: a loopback server runs EmDash's own auth
- *   middleware and route modules, so sessions, API tokens, CSRF and roles are EmDash's to decide.
- * - Hosted Ship is its deployment bundle (service/dist/entry.js) in the Workers runtime with its real Durable
- *   Objects, kept on disk so a later Ship can start on the same data.
+ * - A store: EmDash itself (its runtime on Node's SQLite) with a built Ship plugin loaded by EmDash's workerd sandbox
+ *   runner. Outside requests are real HTTP: a loopback server runs EmDash's own auth middleware and route modules, so
+ *   sessions, API tokens, CSRF and roles are EmDash's to decide. Pitney Bowes is a stand-in (tests/ship-host.mjs).
+ * - Hosted Ship, which stores on plugin 0.5.0 and older still use: its deployment bundle (service/dist/entry.js) in the
+ *   Workers runtime with its real Durable Objects, kept on disk so a later Ship can start on the same data.
  *
- * Stand-ins, and only these: DinkusKit.com (signs ES256 store passes for the store keys it knows and publishes
- * its key set), the transport (https://ship.dinkuskit.com is answered by the bundle), public DNS, Astro's session
- * storage, and the mailbox behind Ship's EMAIL binding. Any other address fails the call. Every value is synthetic.
+ * For hosted Ship, DinkusKit.com, public DNS and the mailbox behind its EMAIL binding are stand-ins too. Any other
+ * address fails the call. Every value is synthetic.
  */
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -109,14 +108,9 @@ export default { fetch: () => new Response(null, { status: 404 }) };`;
 export async function hostedShip({ issuer, dir, vars = { ACCOUNT_ISSUER: ISSUER, ACCOUNT_AUDIENCE: "dinkus-ship", ACCOUNT_JWKS_URL: JWKS, SHIP_EMAIL_FROM: "orders@dinkuskit.com", PB_ENVIRONMENT: "sandbox", SHIP_STORE_IDS: "*" }, bundle = fileURLToPath(new URL("service/dist/entry.js", root)) }) {
   const worker = { modules: true, compatibilityDate: "2026-09-29" };
   let activeVars = vars;
-  const ship = { calls: [], mail: [], pdfGets: 0, pdfStatus: 200, mailbox: "up", refused: 0, pdfBody: "%PDF-1.4 recovered label" };
+  const ship = { calls: [], mail: [], mailbox: "up", refused: 0 };
   const outboundService = async request => {
     if (request.url === JWKS) return issuer.jwks();
-    if (request.url.startsWith("https://stg-labels-cls.gcs.pitneybowes.com/")) {
-      ship.pdfGets++;
-      if (ship.pdfStatus !== 200) return new Response(null, { status: ship.pdfStatus });
-      return new Response(ship.pdfBody, { status: 200, headers: { "content-type": "application/pdf" } });
-    }
     if (request.url !== "https://mailbox.example.test/") throw new Error(`hosted Ship reached ${request.url}`);
     if (ship.mailbox === "down") { ship.refused++; return new Response(null, { status: 503 }); }
     ship.mail.push(await request.json());
@@ -211,26 +205,6 @@ export function emailsDue(dir) {
   try { db.exec("UPDATE shipped_emails SET next_at = 1 WHERE state = 'pending'"); } finally { db.close(); }
 }
 
-/** Queues a due label_pdf_work row on a stopped Ship's label with no cached PDF bytes yet. */
-export function queueDueLabelPdf(dir, labelId, pdfUrl) {
-  const db = new DatabaseSync(storeFile(dir));
-  try {
-    const expiresAt = Date.now() + 3_600_000;
-    db.prepare("UPDATE labels SET pdf = x'', pdf_url = ?, pdf_expires_at = ? WHERE label_id = ?").run(pdfUrl, expiresAt, labelId);
-    db.prepare("INSERT OR REPLACE INTO label_pdf_work (label_id, attempts, next_at, expires_at, created_at) VALUES (?, 0, 1, ?, ?)").run(labelId, expiresAt, Date.now());
-  } finally { db.close(); }
-}
-
-/** Reads the queued label_pdf_work count/attempts and cached PDF byte length on a stopped Ship. */
-export function readLabelPdfState(dir, labelId) {
-  const db = new DatabaseSync(storeFile(dir));
-  try {
-    const work = db.prepare("SELECT COUNT(*) AS rows, COALESCE(MAX(attempts), 0) AS attempts FROM label_pdf_work WHERE label_id = ?").get(labelId);
-    const label = db.prepare("SELECT length(pdf) AS pdfBytes FROM labels WHERE label_id = ?").get(labelId);
-    return { rows: Number(work.rows), attempts: Number(work.attempts), pdfBytes: Number(label?.pdfBytes ?? 0) };
-  } finally { db.close(); }
-}
-
 /**
  * EmDash 1.8+ routes a sandboxed plugin's outbound fetch through the runner's
  * `httpFetch` option (default: a direct SSRF-safe fetch that bypasses globalThis.fetch,
@@ -240,22 +214,23 @@ export function readLabelPdfState(dir, labelId) {
 const sandboxHttp = { current: undefined };
 
 /**
- * One EmDash store with the built plugin in the sandbox, and people who sign in to it. `mount` is what a store that
- * mounts the package itself changes in its descriptor (id, allowedHosts, settingsSchema); `shipAt` is where its Ship answers.
+ * One EmDash store with a built plugin in the sandbox, and people who sign in to it. This version's plugin reaches
+ * `pitney`; an older build (make-v0.4.0-store.mjs) reaches `ship` and `issuer`.
  */
-export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", root), mount = {}, shipAt = SHIP }) {
+export async function emdashStore({ pitney, issuer, ship, dir, build = new URL("dist/", root) }) {
   const manifest = JSON.parse(readFileSync(new URL("manifest.json", build), "utf8")), url = `file:${join(dir, "store.db")}`;
-  const plugin = mount.id ?? manifest.id, realFetch = globalThis.fetch, outside = [];
+  const plugin = manifest.id, realFetch = globalThis.fetch, outside = [];
   const previousSandboxHttp = sandboxHttp.current;
   globalThis.fetch = async (input, init) => {
     const address = new URL(input instanceof Request ? input.url : String(input));
     if (address.hostname === "127.0.0.1") return realFetch(input, init);
     outside.push(address.origin);
-    if (address.origin === shipAt) return ship.fetch(address.href, init);
-    if (address.href === "https://dinkuskit.com/api/store-passes") return issuer.passes(init);
+    if (pitney && address.hostname.endsWith(".pitneybowes.com")) return pitney.fetch(address.href, init);
+    if (ship && address.origin === SHIP) return ship.fetch(address.href, init);
+    if (issuer && address.href === "https://dinkuskit.com/api/store-passes") return issuer.passes(init);
     // EmDash checks that the plugin's hosts are public before each call; the rest of DinkusKit.com has nothing to say here.
     if (address.hostname === "cloudflare-dns.com") return Response.json({ Status: 0, Answer: address.searchParams.get("type") === "A" ? [{ type: 1, data: "104.16.0.1" }] : [] });
-    if (address.origin === "https://dinkuskit.com") return await issuer.connect?.(address.pathname, init) ?? Response.json({ error: "not_found" }, { status: 404 });
+    if (issuer && address.origin === "https://dinkuskit.com") return await issuer.connect?.(address.pathname, init) ?? Response.json({ error: "not_found" }, { status: 404 });
     throw new Error(`the store reached ${address.href}`);
   };
   sandboxHttp.current = globalThis.fetch;
@@ -264,8 +239,8 @@ export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", 
     siteInfo: { name: "Demo Shop", url: ORIGIN }, plugins: [], createDialect: () => createDialect({ url }), createStorage: null, createScheduler: null,
     sandboxEnabled: true, createSandboxRunner: options => new WorkerdSandboxRunner({ ...options, httpFetch: (...args) => sandboxHttp.current(...args) }),
     sandboxedPluginEntries: [{
-      id: plugin, version: manifest.version, code: readFileSync(new URL("plugin.mjs", build), "utf8"), capabilities: manifest.capabilities, allowedHosts: mount.allowedHosts ?? manifest.allowedHosts,
-      storage: manifest.storage, hooks: manifest.hooks, routes: manifest.routes, adminPages: manifest.admin.pages, settingsSchema: mount.settingsSchema ?? manifest.admin.settingsSchema,
+      id: plugin, version: manifest.version, code: readFileSync(new URL("plugin.mjs", build), "utf8"), capabilities: manifest.capabilities, allowedHosts: manifest.allowedHosts,
+      storage: manifest.storage, hooks: manifest.hooks, routes: manifest.routes, adminPages: manifest.admin.pages, settingsSchema: manifest.admin.settingsSchema,
     }],
   }).catch(error => { sandboxHttp.current = previousSandboxHttp; globalThis.fetch = realFetch; throw error; });
   const users = createKyselyAdapter(runtime.db), sessions = new Map();
@@ -316,7 +291,9 @@ export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", 
       if (!answer.success) throw new Error(JSON.stringify(answer.error));
       return answer.data;
     },
-    /** A press on the plugin's Shipments page. */
+    /** What a browser gets from a link, signed in to nothing. */
+    visit: link => realFetch(link.replace(ORIGIN, base.replace("/_emdash/api", ""))),
+    /** A press on one of the plugin's pages. */
     press: (who, input) => store.http("POST", `/plugins/${plugin}/admin`, { page: "/shipping", ...input }, who),
     async stop() {
       server.closeAllConnections();
@@ -329,28 +306,6 @@ export async function emdashStore({ issuer, ship, dir, build = new URL("dist/", 
     },
   };
   return store;
-}
-
-/** What a finished Connect saves. */
-export const connection = (siteId, storeKey) => JSON.stringify({ siteId, storeKey });
-
-/** A store connected to hosted Ship, with an Administrator signed in: a new one with a box to pack in, or a saved one. */
-export async function connectedStore(t, saved = null) {
-  const siteId = saved?.siteId ?? `site_handoff_${randomBytes(4).toString("hex")}`;
-  const dir = mkdtempSync(join(tmpdir(), "ship-handoff-")), data = join(dir, "ship"), issuer = await dinkusKit();
-  const undo = [() => rmSync(dir, { recursive: true, force: true })];
-  t.after(async () => { for (const step of undo.reverse()) await step(); });
-  if (saved) await restoreStore(data, issuer, saved);
-  const ship = await hostedShip({ issuer, dir: data });
-  undo.push(() => ship.stop());
-  const store = await emdashStore({ issuer, ship, dir });
-  undo.push(() => store.stop());
-  const admin = await store.signIn("owner@example.test", 50), key = newStoreKey();
-  issuer.keys.set(key, siteId);
-  await store.connect(admin, saved ? saved.connection.replace("{store key}", key) : connection(siteId, key));
-  const at = { issuer, ship, store, admin, key, siteId, data, kept: orderId => kept(ship, siteId, orderId) };
-  if (!saved) await setUpShipping(at);
-  return at;
 }
 
 /** Ship-from, reply-to and one box, saved through Ship's own admin routes. */
@@ -373,7 +328,7 @@ export const order = (n, extra = {}) => ({
 });
 
 /** What Ship holds for an order, read from its Durable Object: the record, and the state of its shipping email. */
-async function kept(ship, siteId, orderId) {
+export async function kept(ship, siteId, orderId) {
   const object = await ship.store(siteId), record = await object.getOrder(orderId);
   return record && { version: record.version, line1: record.shipTo.line1, status: record.status, email: record.email, mail: (await object.shippedEmailState(orderId))?.state ?? null };
 }

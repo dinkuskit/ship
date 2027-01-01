@@ -26,8 +26,6 @@ preparation does not mean the registry is updated. See `docs/RELEASING.md`.
 crops icons to a square. The artwork pixels are unchanged (lossless WebP,
 37,382 bytes, SHA-256 `a6079e76b12e7ccccdfa91a0c046214d8ccacc43324193e6bbb04a2dddba21ad`).
 
-`assets/listing/connect-ship.jpg` is a real capture of the initial Connect
-screen in EmDash 1.4.0, using the built Ship 0.3.0 sandbox bundle and a local
-synthetic administrator. It illustrates initial setup, not a connected store
-or a successful label purchase. Capture provenance is recorded in
-`proof/registry-growth-20261030/PROOF.md`.
+The listing has no screenshot: the one it had showed the Connect screen that
+0.5.0 and older used. Add a real capture of this version before or after its
+release; never one with real keys, addresses or labels.

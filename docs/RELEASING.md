@@ -11,7 +11,7 @@ publication. The model is OpenClaw's release process: betas and stable releases 
 `release/X.Y.Z` branch, so `main` never waits for a beta.
 
 Only the plugin at the repository root is released this way. The hosted
-service under `service/` is deployed to ship.dinkuskit.com from Ronald's Mac on
+service under `service/`, which stores on 0.5.0 and older use, is deployed to ship.dinkuskit.com from Ronald's Mac on
 his typed go, never by a workflow.
 
 ## Release Identity

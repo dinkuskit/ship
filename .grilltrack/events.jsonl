@@ -126,3 +126,4 @@
 {"action": "decision_superseded", "at": "2026-11-01T04:28:00+00:00", "data": {"affected": [], "decision_id": "ship-order-sandbox-quotes-001", "replacement_id": "ship-registry-plugin-001"}, "event_id": "2ad8b3fb-e8eb-4a20-ada7-b98d822c2de7"}
 {"action": "decision_proposed", "at": "2026-12-24T15:19:56+00:00", "data": {"decision_id": "ship-self-host-config-001"}, "event_id": "20469d0c-96d7-4416-a147-4ea2624ba793"}
 {"action": "decision_locked", "at": "2026-12-24T15:19:56+00:00", "data": {"decision_id": "ship-self-host-config-001"}, "event_id": "df6aca71-c370-4fcc-b157-888ad94c36a4"}
+{"action": "decision_proposed", "at": "2027-01-01T04:00:24+00:00", "data": {"decision_id": "ship-direct-pitney-001"}, "event_id": "efe9ec45-5bf8-45bb-a345-4030ac875235"}

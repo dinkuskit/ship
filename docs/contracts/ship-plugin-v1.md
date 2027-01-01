@@ -1,5 +1,8 @@
 # What the Ship plugin calls (v1)
 
+> **Only for plugin 0.5.0 and older.** Since then the plugin calls Pitney Bowes itself
+> with the store's own keys and never calls hosted Ship ([guide](../guide.md)). This stays as the contract hosted Ship keeps for those stores.
+
 GrillTrack `ship-registry-plugin-001` (locked 19 Oct 2026, [the decision](../decisions/ship-registry-plugin.md)).
 This is the wire contract between the Registry plugin `dinkus-ship` (built from
 this repository's root) and the hosted Ship service at `https://ship.dinkuskit.com`

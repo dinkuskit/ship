@@ -837,7 +837,7 @@ test("prepareRegistryWorkspace stages isolated beta and stable manifests without
     assert.equal(betaManifest.name, BETA_PLUGIN_NAME);
     assert.equal(betaManifest.version, "0.1.1-beta.1");
     assert.equal(betaManifest.name, "DinkusKit Ship (Beta)");
-    assert.equal(betaManifest.author.url, "https://dinkuskit.com");
+    assert.equal(betaManifest.author.url, "https://github.com/dinkuskit");
     for (const section of Object.values(betaManifest.sections)) {
       assert.ok((await readFile(join(betaDir, section.file), "utf8")).length > 0);
     }

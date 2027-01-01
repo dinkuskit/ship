@@ -2824,6 +2824,34 @@
       "superseded_by": null,
       "updated_at": "2026-12-24T15:19:56+00:00",
       "verification_ref": null
+    },
+    {
+      "baseline_ref": null,
+      "candidate_refs": [],
+      "choice": "The plugin keeps orders, labels, PDFs and settings in EmDash plugin storage and calls only Pitney Bowes's sandbox with the merchant's own encrypted keys. Connect, store passes, the store-proof route, the uninstall key cancel and the serviceOrigin setting leave the plugin. Added surface: Pitney Bowes keys, box editing, Create manual shipment, Check last label, Check tracking, and the public signed label route. sync keeps its request and answer. Real orders get no label while postage is sandbox only.",
+      "context_ref": "docs/CHARTER.md",
+      "created_at": "2027-01-01T04:00:24+00:00",
+      "deferred_reason": null,
+      "delivery_ref": null,
+      "dependencies": [
+        "ship-plugin-contract-001"
+      ],
+      "domain": "Ship Registry plugin in the store admin",
+      "history": [],
+      "id": "ship-direct-pitney-001",
+      "implementation_ref": null,
+      "question": "Should the Ship Registry plugin call Pitney Bowes itself with the store's own keys, without DinkusKit.com or hosted Ship?",
+      "rationale": "Assigned as a work order; recorded as proposed because locking it, and superseding ship-registry-plugin-001, ship-pass-reuse-001 and the serviceOrigin half of ship-self-host-config-001, is the maintainer's to do on the pull request.",
+      "repair_required": false,
+      "review_classifications": [],
+      "review_history": [],
+      "review_ref": null,
+      "review_result": null,
+      "review_source_identity": null,
+      "status": "proposed",
+      "superseded_by": null,
+      "updated_at": "2027-01-01T04:00:24+00:00",
+      "verification_ref": null
     }
   ],
   "last_activation": {
@@ -2851,5 +2879,5 @@
   "status": "active",
   "title": "Ship PR4 reconciliation",
   "track_id": "gt-join-ace25278ce8c819c1b7bafd74119b3b0",
-  "updated_at": "2026-12-24T15:19:56+00:00"
+  "updated_at": "2027-01-01T04:00:24+00:00"
 }

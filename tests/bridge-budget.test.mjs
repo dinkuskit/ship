@@ -1,58 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import plugin from "../dist/plugin.mjs";
+import { budgeted } from "../src/budget.ts";
 import { meterBridge, SANDBOX_BRIDGE_LIMIT, withBridgeBudget } from "./bridge-budget.mjs";
-
-const SITE = "site_demo";
-const KEY = "dk_store_" + "k".repeat(43);
-const b64 = value => Buffer.from(JSON.stringify(value)).toString("base64url");
-const pass = (scope = "ship:admin") => `${b64({ alg: "ES256" })}.${b64({
-  iss: "https://dinkuskit.com/account",
-  aud: "dinkus-ship",
-  sub: "biz",
-  site_id: SITE,
-  scope,
-  iat: Math.floor(Date.now() / 1000),
-  exp: Math.floor(Date.now() / 1000) + 300,
-})}.${b64("sig")}`;
+import { buyAction, order, shipHost } from "./ship-host.mjs";
 
 function mockContext() {
   const kv = new Map();
-  const stored = new Map([["connection", { value: JSON.stringify({ siteId: SITE, storeKey: KEY }), revision: "1" }]]);
   return {
-    plugin: { id: "dinkus-ship", version: "0.5.0" },
-    site: { url: "https://shop.example.test", name: "Shop", locale: "en" },
-    settings: {
-      get: async name => stored.get(name)?.value ?? null,
-      getVersioned: async name => stored.get(name) ?? null,
-      compareAndSet: async () => ({ applied: true }),
-      delete: async name => stored.delete(name),
-    },
-    kv: {
-      get: async name => kv.get(name) ?? null,
-      getVersioned: async name => kv.has(name) ? { value: kv.get(name), revision: "1" } : null,
-      set: async (name, value) => { kv.set(name, value); },
-      compareAndDelete: async name => ({ applied: kv.delete(name) }),
-      delete: async name => kv.delete(name),
-    },
-    http: {
-      fetch: async (url) => {
-        if (url === "https://dinkuskit.com/api/store-passes") return Response.json({ access_token: pass("ship:admin"), token_type: "Bearer", expires_in: 300 });
-        if (url === "https://dinkuskit.com/api/store-connections/lookup") return Response.json({ finish_setup: false });
-        if (url === "https://dinkuskit.com/api/store-keys/cancel") return Response.json({ cancelled: true });
-        if (url.endsWith("/v1/admin/orders")) return Response.json({ orders: [], settings: { shipFrom: true, boxes: [], postageConnected: true, testSandbox: true } });
-        if (url.endsWith("/v1/admin/settings")) {
-          return Response.json({
-            settings: {
-              shipFrom: null, boxes: [], replyTo: null, storeName: "Shop",
-              postageConnected: false, testSandbox: true, postageAccount: null, signupUrl: null,
-            },
-          });
-        }
-        throw new Error(`unexpected fetch: ${url}`);
-      },
-    },
-    log: { error() {}, info() {}, warn() {}, debug() {} },
+    settings: { get: async () => null }, storage: {}, log: { warn: async () => {} },
+    kv: { get: async name => kv.get(name) ?? null, set: async (name, value) => { kv.set(name, value); } },
+    http: { fetch: async () => new Response("{}") },
   };
 }
 
@@ -62,18 +19,18 @@ test("bridge budget meter rejects the 31st bridge call in one invocation and res
 
   const first = meterBridge(ctx, { label: "first-invocation" });
   for (let i = 0; i < 15; i += 1) {
-    await first.ctx.settings.get("connection");
-    await first.ctx.kv.get("cache:pass:site_demo");
+    await first.ctx.settings.get("pitney_keys");
+    await first.ctx.kv.get("cache:demo");
   }
   assert.equal(first.calls, 30);
   await assert.rejects(
-    async () => first.ctx.http.fetch("https://ship.dinkuskit.com/v1/admin/orders"),
+    async () => first.ctx.http.fetch("https://shipping-api-sandbox.pitneybowes.com/oauth/token"),
     /first-invocation: sandbox bridge call 31 exceeded 30 \(http\.fetch\)/,
   );
 
   const second = meterBridge(ctx, { label: "second-invocation" });
   for (let i = 0; i < 30; i += 1) {
-    await second.ctx.kv.get("cache:pass:site_demo");
+    await second.ctx.kv.get("cache:demo");
   }
   assert.equal(second.calls, 30);
 });
@@ -91,7 +48,7 @@ test("post-invocation assertion rejects even when a handler catches the 31st-cal
   await assert.rejects(
     () => withBridgeBudget(ctx, { label: "swallowed-overflow" }, async meteredCtx => {
       for (let i = 0; i < 30; i += 1) {
-        await meteredCtx.kv.get("cache:pass:site_demo");
+        await meteredCtx.kv.get("cache:demo");
       }
       try {
         await meteredCtx.kv.set("should-not-write", "value");
@@ -99,7 +56,7 @@ test("post-invocation assertion rejects even when a handler catches the 31st-cal
         swallowed = true;
       }
       try {
-        await meteredCtx.http.fetch("https://ship.dinkuskit.com/v1/admin/orders");
+        await meteredCtx.http.fetch("https://shipping-api-sandbox.pitneybowes.com/oauth/token");
       } catch {
         // Also swallowed; first overflow error must still be preserved.
       }
@@ -115,10 +72,10 @@ test("post-invocation assertion rejects even when a handler catches the 31st-cal
   await assert.rejects(
     () => withBridgeBudget(ctx, { label: "overflow-then-throw" }, async meteredCtx => {
       for (let i = 0; i < 30; i += 1) {
-        await meteredCtx.kv.get("cache:pass:site_demo");
+        await meteredCtx.kv.get("cache:demo");
       }
       try {
-        await meteredCtx.http.fetch("https://ship.dinkuskit.com/v1/admin/orders");
+        await meteredCtx.http.fetch("https://shipping-api-sandbox.pitneybowes.com/oauth/token");
       } catch {
         throw new Error("unrelated handler failure");
       }
@@ -128,39 +85,53 @@ test("post-invocation assertion rejects even when a handler catches the 31st-cal
   assert.equal(fetchCalls, 0, "rejected 31st call must have zero side effects");
 });
 
-test("key sandboxed Ship handlers stay within the 30-call bridge budget", async () => {
-  const ctx = mockContext();
-  const track = async (label, fn) => {
-    let calls = 0;
-    await withBridgeBudget(ctx, { label }, async (meteredCtx, meter) => {
-      try {
-        return await fn(meteredCtx);
-      } finally {
-        calls = meter.calls;
-      }
-    });
-    assert.ok(calls <= SANDBOX_BRIDGE_LIMIT, `${label} made ${calls} bridge calls`);
-    return calls;
-  };
+test("Ship's own budget refuses the 31st call before it is made, and drops a log line rather than fail", async () => {
+  const meter = meterBridge(mockContext()), { ctx, room } = budgeted(meter.ctx);
+  for (let i = 0; i < 29; i += 1) await ctx.kv.get("x");
+  assert.deepEqual([room(1), room(2)], [true, false]);
+  await ctx.http.fetch("https://shipping-api-sandbox.pitneybowes.com/oauth/token");
+  await assert.rejects(ctx.kv.get("x"), /budget_spent/);
+  await assert.rejects(ctx.http.fetch("https://shipping-api-sandbox.pitneybowes.com/oauth/token"), /budget_spent/);
+  await ctx.log.warn("one too many");
+  assert.equal(meter.calls, 30);
+});
 
-  await track("route:admin(/shipping)", c => plugin.routes.admin.handler({
-    input: { type: "page_load", page: "/shipping" },
-    ui: { surface: "admin-page", locale: "en", direction: "ltr" },
-    user: { id: "u1", email: "staff@example.test", name: "Staff", role: 50, createdAt: "" },
-    request: { url: "https://shop.example.test/_emdash/api/plugins/dinkus-ship/admin", method: "POST", headers: {} },
-  }, c));
+test("nothing new begins after 12 seconds and no answer is waited for past 24", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const host = mockContext();
+  host.http.fetch = () => new Promise(() => {});
+  const { ctx, room } = budgeted(host);
+  t.mock.timers.tick(11_000);
+  assert.equal(room(1), true);
+  t.mock.timers.tick(2000);
+  assert.equal(room(1), false);
+  const waiting = assert.rejects(ctx.http.fetch("https://shipping-api-sandbox.pitneybowes.com/oauth/token"), /no answer in time/);
+  t.mock.timers.tick(11_000);
+  await waiting;
+  await assert.rejects(ctx.http.fetch("https://shipping-api-sandbox.pitneybowes.com/oauth/token"), /budget_spent/);
+});
 
-  await track("route:admin(/shipping-settings)", c => plugin.routes.admin.handler({
-    input: { type: "page_load", page: "/shipping-settings" },
-    ui: { surface: "admin-page", locale: "en", direction: "ltr" },
-    user: { id: "u1", email: "staff@example.test", name: "Staff", role: 50, createdAt: "" },
-    request: { url: "https://shop.example.test/_emdash/api/plugins/dinkus-ship/admin", method: "POST", headers: {} },
-  }, c));
-
-  await track("route:store-proof", c => plugin.routes["store-proof"].handler({
-    input: { connection_id: "missing" },
-    request: { url: "https://shop.example.test/_emdash/api/plugins/dinkus-ship/store-proof", method: "GET", headers: {} },
-  }, c));
-
-  await track("hook:plugin:uninstall", c => plugin.hooks["plugin:uninstall"]({}, c));
+test("the longest presses stay within the 30-call bridge budget", async t => {
+  const h = await shipHost(t);
+  const used = {}, track = (name, limit = SANDBOX_BRIDGE_LIMIT) => { used[name] = h.calls; assert.ok(h.calls > 0 && h.calls <= limit, `${name} made ${h.calls} bridge calls`); };
+  await h.sync({ orders: [order(1)] });
+  await h.press("list"); track("list");
+  await h.setting("settings"); track("settings");
+  // Every press below also has to sign in again.
+  const signedOut = () => h.kv.rows.clear();
+  signedOut();
+  const { page } = await h.quote("order:1"); track("prices");
+  h.pb.on.buy = () => { throw new Error("lost"); };
+  signedOut();
+  await h.submit(buyAction(page), { service: "PM" }); track("buy without an answer");
+  delete h.pb.on.buy;
+  const asked = await h.press("check:order%3A1"); track("check");
+  signedOut();
+  // The longest: look the lost purchase up, replace it, buy, and draw the order with a new print link.
+  const { box } = await h.label();
+  await h.submit(buyAction(asked), { boxId: box.boxId, weightOz: "28", service: "PM", buyAgain: true }); track("replacement", 28);
+  assert.equal(h.pb.of("buy").length, 2);
+  signedOut();
+  await h.press("cancel:order%3A1", (await h.label()).labelId); track("cancel");
+  t.diagnostic(JSON.stringify(used));
 });

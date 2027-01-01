@@ -3,7 +3,7 @@
   "slug": "dinkus-ship",
   "publisher": "did:plc:ekk4pjmkh3k3ql2kfoex3qt4",
   "name": "DinkusKit Ship",
-  "description": "Compare USPS rates and practise buying, printing and cancelling labels in EmDash. Sandbox labels only; not valid postage.",
+  "description": "Compare USPS rates and practise buying, printing and cancelling labels with your own Pitney Bowes sandbox keys. Not valid postage.",
   "keywords": ["shipping", "USPS", "shipping labels", "fulfillment", "ecommerce"],
   "sections": {
     "description": { "file": "./docs/registry-listing/description.md" },
@@ -12,14 +12,13 @@
   },
   "release": {
     "artifacts": {
-      "icon": { "file": "./assets/listing/icon.webp" },
-      "screenshots": [{ "file": "./assets/listing/connect-ship.jpg", "lang": "en" }]
+      "icon": { "file": "./assets/listing/icon.webp" }
     }
   },
   "license": "MIT",
   "author": {
     "name": "DinkusKit",
-    "url": "https://dinkuskit.com"
+    "url": "https://github.com/dinkuskit"
   },
   "security": {
     "url": "https://github.com/dinkuskit/ship/security"
@@ -29,16 +28,26 @@
     "network:request"
   ],
   "allowedHosts": [
-    "dinkuskit.com",
-    "ship.dinkuskit.com"
+    "shipping-api-sandbox.pitneybowes.com",
+    "stg-labels-cls.gcs.pitneybowes.com"
   ],
-  "storage": {},
+  "storage": {
+    "orders": { "indexes": [["status", "updatedAt"], ["status", "openLabel", "address"]] },
+    "labels": { "indexes": [["orderId", "createdAt"], ["status", "ackedAt", "boughtAt"], ["status", "deliveryState"], "boughtAt", "dueAt"] },
+    "pdfs": { "indexes": [] },
+    "config": { "indexes": [] }
+  },
   "admin": {
     "settingsSchema": {
-      "connection": {
+      "pitney_keys": {
         "type": "secret",
-        "label": "DinkusKit connection",
-        "description": "Encrypted Store ID and this plugin's own DinkusKit store key. Managed by Connect on the Shipping page; don't change it here."
+        "label": "Pitney Bowes keys",
+        "description": "Encrypted Pitney Bowes sandbox keys. Set them on the Shipping settings page; don't change them here."
+      },
+      "print_signing_key": {
+        "type": "secret",
+        "label": "Print link key",
+        "description": "Encrypted key that signs five-minute print links. Ship makes it; don't change it here."
       }
     },
     "pages": [

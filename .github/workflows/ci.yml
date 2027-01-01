@@ -58,7 +58,7 @@ jobs:
       - run: npm run build:sandbox
       - run: npm run build:self-host
       - run: npm run verify:entry
-      # The order handoff: the plugin inside EmDash's own dispatch and sandbox, against the service bundle.
+      # The built plugin inside EmDash's own dispatch and sandbox, and the service bundle on a store an older version saved.
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: .
       - run: npm run test:handoff

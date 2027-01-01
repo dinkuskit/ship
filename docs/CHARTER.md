@@ -75,6 +75,21 @@ Do not connect a provider, create an account, or start live postage work from th
 slice. Ship stores one merchant-managed U.S. ship-from address per store;
 structural saving does not imply provider readiness.
 
+## Direct Pitney Bowes plugin
+
+After 0.5.0 the Registry plugin is complete by itself: the merchant pastes their own
+Pitney Bowes developer keys, and the plugin prices, buys, prints, tracks and cancels
+with them from EmDash's own storage, without DinkusKit.com, hosted Ship or Commerce
+(a manual shipment). This replaces "do not connect a provider" above for the plugin.
+Everything else holds:
+
+- **Sandbox only.** The manifest's hosts, the saved `mode` and the label host are the
+  sandbox's. Live postage needs its own approval, its hosts in the manifest and a second
+  `mode`.
+- Until then a real order gets no label. A sandbox label has a tracking number, and
+  handing it to Commerce would complete a real order that was never mailed.
+- The merchant still reviews the price and presses Buy label. Nothing buys by itself.
+
 ## Narrow local exception
 
 The package-private PB sandbox interface experiment is permitted only as a
