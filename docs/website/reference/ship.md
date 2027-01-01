@@ -58,7 +58,7 @@ A manual shipment is a TEST shipment, and Commerce never hears about it. **Delet
 1. Open **Store > Shipments**. Counts at the top show how many are **To ship**, need you to **Fix address**, and are **On the way**. Each row shows the order number (press it to open the order), who it goes to and a status: yellow **Needs label**; red **Fix address**, **Label cancelled**, **Purchase unconfirmed**, **Cancellation unconfirmed** or **Delivery problem**; blue **Label bought**, **In transit** or **Out for delivery**; green **Delivered**; white **Completed**.
 2. The order page shows **Ship to** beside **Package**, then the items with their options and weights. A very large order shows its first 50 items.
 3. Under **Buy a label**, check the box and the package weight in ounces (items plus box), then press **See prices**. Ground Advantage is selected when it has a price, otherwise the first service that does. **Edit package** goes back with your box and weight kept. If no service has a price, there is no **Buy label**.
-4. Press **Buy label**. Nothing is bought without this press.
+4. Press **Buy label**. The page buys nothing without this press.
 5. Press **Print label**. The PDF opens in a new tab through a link that works for five minutes and only for that label. Open the order again for a fresh link.
 
 If any item has no weight in Commerce, its weight shows as **Not set** and Ship asks you to weigh the whole package.
@@ -103,6 +103,14 @@ A cancelled label, or one whose cancellation is unconfirmed, does not print, eve
 **Check tracking** asks Pitney Bowes where the parcel is now. A store that hands orders to Ship also has each label checked about every 6 hours, until it is delivered or for 45 days. Sandbox labels usually have no scans.
 
 **Label history** lists every label, newest first and 50 at a time: when it was bought, the order, the service and price, the tracking number, and where it is or that it was cancelled. Press an order number to open it, then **Back to Label history** to return to the same page.
+
+## Optional MCP tools
+
+Enable Ship's tools in EmDash only for clients you trust with delivery addresses. An Editor or Administrator can use `ship_shipments_list` and `ship_shipment_show` for saved shipment and tracking status, and `ship_quote_rates` for TEST package prices. Those reads omit shopper details, tracking numbers and print links. If rates are unavailable, Ship distinguishes a real order (`LIVE_POSTAGE`) from a missing return address (`NO_SHIP_FROM`) or a missing Pitney Bowes connection (`NOT_CONNECTED`). For the latter two, ask an Administrator to finish **Shipping settings**.
+
+`ship_prepare_label_preview` shows the **recipient's name and full address** alongside the package, USPS service and sandbox price for human review. It neither saves an approval nor buys a label.
+
+`ship_buy_label` is disabled without an independent signer. An Administrator must provision the signer's **public** verification key in Ship's plugin settings and obtain a separate human signature for each exact proposal. Never give the private key to Ship or an MCP client. Check payment as above before approving. Approval lasts at most five minutes. If the order or quote changes, review a fresh preview. For an uncertain answer, check the shipment rather than approving a second purchase. See the [signer and retry contract](https://github.com/dinkuskit/ship/blob/v{{version}}/docs/contracts/ship-mcp.md).
 
 ## Integration boundary
 

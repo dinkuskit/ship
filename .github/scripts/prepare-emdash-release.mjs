@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { appendFile, copyFile, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, cp, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -133,10 +133,17 @@ const stagedPackageJson = {
   repository: rootPackage.repository,
 };
 
-const tempDir = await mkdtemp(join(tmpdir(), "ship-release-"));
+// The runtime transform matches the entry by absolute path, including through temp-directory symlinks.
+const tempDir = await mkdtemp(join(await realpath(tmpdir()), "ship-release-"));
 try {
   await mkdir(join(tempDir, "src"), { recursive: true });
-  await copyFile(builtPluginPath, join(tempDir, "src/plugin.ts"));
+  // The CLI strips MCP declarations from the built worker. Restore just the build-time
+  // metadata from its companion manifest for the isolated release probe (beta and stable).
+  const tools = Object.fromEntries(builtManifest.mcp.tools.map(({ name, description, route, destructive, inputSchema, outputSchema }) =>
+    [name, { description, route, destructive, input: inputSchema, output: outputSchema }]));
+  await copyFile(builtPluginPath, join(tempDir, "src/backend.mjs"));
+  await writeFile(join(tempDir, "src/plugin.ts"),
+    `import backend from "./backend.mjs";\nexport default { ...backend, mcp: ${JSON.stringify({ tools })} };\n`);
 
   // The manifest's listing references must survive the isolated release build.
   for (const directory of ["docs/registry-listing", "assets/listing"]) {
