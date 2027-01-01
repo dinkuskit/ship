@@ -168,6 +168,9 @@ jobs:
           bundle-file: ${{ steps.prepare.outputs.bundle-file }}
           provenance-file: ${{ steps.attest.outputs.bundle-path }}
           plugin-directory: ${{ steps.media.outputs.plugin-directory }}
+          # A release that asks for new access waits for the owner's approval at
+          # releases.emdashcms.com; keep polling through it (up to the action's 30 minutes).
+          wait-for-approval: "true"
 
       - name: Verify release is indexed in EmDash Registry
         id: verify
