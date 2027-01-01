@@ -231,19 +231,60 @@ function readTarString(buffer, start, length) {
   return slice.subarray(0, zero === -1 ? slice.length : zero).toString("utf8");
 }
 
-function parsePaxPath(data) {
-  const text = data.toString("utf8");
+const BENIGN_LOCAL_PAX_KEYS = new Set([
+  "path",
+  "mtime",
+  "atime",
+  "ctime",
+  "uid",
+  "gid",
+  "uname",
+  "gname",
+  "LIBARCHIVE.creationtime",
+]);
+
+const BENIGN_GLOBAL_PAX_KEYS = new Set([
+  "mtime",
+  "atime",
+  "ctime",
+  "uid",
+  "gid",
+  "uname",
+  "gname",
+  "comment",
+]);
+
+function parsePaxHeader(data, headerType) {
+  const allowedKeys = headerType === "g" ? BENIGN_GLOBAL_PAX_KEYS : BENIGN_LOCAL_PAX_KEYS;
   let offset = 0;
-  while (offset < text.length) {
-    const space = text.indexOf(" ", offset);
-    if (space === -1) break;
-    const len = Number.parseInt(text.slice(offset, space), 10);
-    if (!Number.isFinite(len) || len <= 0) break;
-    const record = text.slice(space + 1, offset + len).replace(/\n$/u, "");
-    if (record.startsWith("path=")) return record.slice("path=".length);
-    offset += len;
+  let path = null;
+  while (offset < data.byteLength) {
+    const space = data.indexOf(0x20, offset);
+    if (space === -1) throw new Error(`malformed PAX ${headerType} header: missing length delimiter`);
+    const lenText = data.subarray(offset, space).toString("ascii");
+    if (!/^[1-9]\d*$/u.test(lenText)) {
+      throw new Error(`malformed PAX ${headerType} header: invalid length ${JSON.stringify(lenText)}`);
+    }
+    const byteLen = Number.parseInt(lenText, 10);
+    const recordEnd = offset + byteLen;
+    if (byteLen <= space - offset + 1 || recordEnd > data.byteLength || data[recordEnd - 1] !== 0x0a) {
+      throw new Error(`malformed PAX ${headerType} header: invalid record length ${byteLen}`);
+    }
+    const record = data.subarray(space + 1, recordEnd - 1).toString("utf8");
+    const eq = record.indexOf("=");
+    if (eq <= 0) throw new Error(`malformed PAX ${headerType} header: missing key=value separator`);
+    const key = record.slice(0, eq);
+    const value = record.slice(eq + 1);
+    if (!allowedKeys.has(key)) {
+      throw new Error(`unsupported PAX ${headerType} header field: ${key}`);
+    }
+    if (key === "path") {
+      if (path !== null) throw new Error(`duplicate PAX ${headerType} path override`);
+      path = value;
+    }
+    offset = recordEnd;
   }
-  return null;
+  return { path };
 }
 
 export function extractTarEntries(gzipBytes) {
@@ -255,9 +296,11 @@ export function extractTarEntries(gzipBytes) {
   while (offset + 512 <= tar.byteLength) {
     const header = tar.subarray(offset, offset + 512);
     if (header.every((byte) => byte === 0)) break;
+    if ((header[124] & 0x80) !== 0) throw new Error("unsupported base-256 tar entry size");
     const rawSize = readTarString(header, 124, 12).trim();
+    if (rawSize && !/^[0-7]+$/u.test(rawSize)) throw new Error(`invalid tar entry size: ${rawSize}`);
     const size = rawSize ? Number.parseInt(rawSize, 8) : 0;
-    if (!Number.isFinite(size) || size < 0) throw new Error(`invalid tar entry size: ${rawSize}`);
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error(`invalid tar entry size: ${rawSize}`);
     const typeflag = String.fromCharCode(header[156]);
     const name = readTarString(header, 0, 100);
     const prefix = readTarString(header, 345, 155);
@@ -268,13 +311,19 @@ export function extractTarEntries(gzipBytes) {
     offset = dataStart + Math.ceil(size / 512) * 512;
 
     if (typeflag === "x") {
-      nextPathOverride = parsePaxPath(payload);
+      const parsed = parsePaxHeader(payload, "x");
+      if (parsed.path !== null) {
+        if (nextPathOverride !== null) throw new Error("stacked extended path override in tar archive");
+        nextPathOverride = parsed.path;
+      }
       continue;
     }
     if (typeflag === "g") {
+      parsePaxHeader(payload, "g");
       continue;
     }
     if (typeflag === "L") {
+      if (nextPathOverride !== null) throw new Error("stacked extended path override in tar archive");
       nextPathOverride = payload.toString("utf8").replace(/\0+$/u, "");
       continue;
     }
@@ -291,6 +340,7 @@ export function extractTarEntries(gzipBytes) {
     if (entries.has(normalized)) throw new Error(`duplicate tar entry: ${normalized}`);
     entries.set(normalized, createHash("sha256").update(payload).digest("hex"));
   }
+  if (nextPathOverride !== null) throw new Error("dangling extended path header at end of tar archive");
   return entries;
 }
 
