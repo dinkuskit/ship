@@ -1,0 +1,17 @@
+{
+ "madeBy": "tests/handoff/make-v0.5.0-plugin-store.mjs, by running the Ship v0.5.0 plugin",
+ "siteId": "site_v050_store",
+ "settings": {
+  "connection": "{\"siteId\":\"site_v050_store\",\"storeKey\":\"{store key}\"}"
+ },
+ "kv": {
+  "cache:pass:site_v050_store": {
+   "token": "{pass}",
+   "key": "{store key sha256}"
+  },
+  "cache:pass:site_v050_store:orders": {
+   "token": "{pass}",
+   "key": "{store key sha256}"
+  }
+ }
+}

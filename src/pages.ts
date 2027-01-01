@@ -148,7 +148,7 @@ export function listPage(list: OrderList, older: boolean, toast?: Toast): BlockR
 }
 
 export const field = (action_id: string, label: string, initial_value?: string | number | null, placeholder?: string): FormField =>
-  ({ type: "text_input", action_id, label, ...(initial_value ?? "" ? { initial_value: String(initial_value) } : {}), ...(placeholder ? { placeholder } : {}) });
+  ({ type: "text_input", action_id, label, ...(initial_value !== undefined && initial_value !== null && initial_value !== "" ? { initial_value: String(initial_value) } : {}), ...(placeholder ? { placeholder } : {}) });
 export type Typed = Partial<Record<string, string | number>>;
 export const addressFields = (typed: Typed): FormField[] => [
   field("name", "Name", typed.name), field("company", "Company (optional)", typed.company),

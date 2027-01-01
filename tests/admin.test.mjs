@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { blocks, button, buyAction, form, order, refusal, shipHost, text } from "./ship-host.mjs";
+import { blocks, BOX, button, buyAction, form, order, refusal, shipHost, text } from "./ship-host.mjs";
 
 // The Shipments page: what staff see and what each press does. Buying and cancelling rules are in labels.test.mjs.
 
@@ -184,4 +184,22 @@ test("an order that is gone, or storage that fails, is a plain page and never an
   assert.match(page, /Something went wrong/);
   assert.doesNotMatch(page, /secret detail/);
   assert.match(text(h.logs), /secret detail/);
+});
+
+test("a box whose empty weight is 0 shows that 0 in Shipping settings, and saves it as it stands", async t => {
+  const h = await shipHost(t, { ready: false });
+  /** The box form as a browser sends it back: each field's drawn value, with what was typed over it. */
+  const filled = (found, typed = {}) => ({ ...Object.fromEntries(found.fields.map(entry => [entry.action_id, entry.initial_value ?? ""])), ...typed });
+  const added = form(await h.setting("settings"), "save:boxes");
+  assert.equal(field(added, "weightOz").initial_value, "0", "a new box starts at 0, not blank");
+  assert.ok(!("initial_value" in field(added, "name")), "an empty field stays empty");
+  const { weightOz: _weight, ...typed } = BOX;
+  const saved = await h.setting(added.submit.action_id, filled(added, typed));
+  assert.equal(saved.toast?.message, "Box size added.");
+  const [{ boxes: [box] }] = await h.rows("config");
+  assert.equal(box.weightOz, 0);
+  const edit = form(await h.setting("edit_box", box.boxId), "save:boxes:");
+  assert.equal(field(edit, "weightOz").initial_value, "0");
+  assert.equal((await h.setting(edit.submit.action_id, filled(edit, { name: "Renamed" }))).toast?.message, "Box size saved.");
+  assert.deepEqual((await h.rows("config"))[0].boxes, [{ ...box, name: "Renamed" }]);
 });

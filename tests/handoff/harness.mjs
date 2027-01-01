@@ -48,6 +48,7 @@ process.env.EMDASH_ENCRYPTION_KEY = `emdash_enc_v1_${randomBytes(32).toString("b
 
 const { EmDashRuntime } = await import("emdash/internal/plugin-test-runtime");
 const { createDialect } = await import("emdash/db/sqlite");
+const { createSettingsAccess, OptionsRepository } = await import("emdash");
 const { onRequest: auth } = await import("emdash/internal/middleware/auth");
 const { WorkerdSandboxRunner } = await import("@emdash-cms/sandbox-workerd/sandbox");
 const { createKyselyAdapter } = await import("@emdash-cms/auth/adapters/kysely");
@@ -213,18 +214,36 @@ export function emailsDue(dir) {
  */
 const sandboxHttp = { current: undefined };
 
+/** A plugin's settings as EmDash keeps them, secrets encrypted; `schema` is the one the version that saved them declared. */
+export const pluginSettings = (db, schema) => createSettingsAccess(new OptionsRepository(db), PLUGIN, schema);
+
+/** EmDash's SQLite dialect, telling `seen` the values bound to every statement: a setting is read by its name. */
+function watched(dialect, seen) {
+  const createDriver = dialect.createDriver.bind(dialect);
+  dialect.createDriver = () => {
+    const driver = createDriver(), acquire = driver.acquireConnection.bind(driver);
+    driver.acquireConnection = async () => {
+      const connection = await acquire();
+      return { executeQuery: query => { seen(query.parameters); return connection.executeQuery(query); }, streamQuery: (query, size) => { seen(query.parameters); return connection.streamQuery(query, size); } };
+    };
+    return driver;
+  };
+  return dialect;
+}
+
 /**
  * One EmDash store with a built plugin in the sandbox, and people who sign in to it. This version's plugin reaches
  * `pitney`; an older build (make-v0.4.0-store.mjs) reaches `ship` and `issuer`.
  */
 export async function emdashStore({ pitney, issuer, ship, dir, build = new URL("dist/", root) }) {
   const manifest = JSON.parse(readFileSync(new URL("manifest.json", build), "utf8")), url = `file:${join(dir, "store.db")}`;
-  const plugin = manifest.id, realFetch = globalThis.fetch, outside = [];
+  const plugin = manifest.id, realFetch = globalThis.fetch, outside = [], sent = [], bound = [];
   const previousSandboxHttp = sandboxHttp.current;
   globalThis.fetch = async (input, init) => {
     const address = new URL(input instanceof Request ? input.url : String(input));
     if (address.hostname === "127.0.0.1") return realFetch(input, init);
     outside.push(address.origin);
+    sent.push(JSON.stringify([address.href, [...new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))], init?.body ? await new Response(init.body).text() : null]));
     if (pitney && address.hostname.endsWith(".pitneybowes.com")) return pitney.fetch(address.href, init);
     if (ship && address.origin === SHIP) return ship.fetch(address.href, init);
     if (issuer && address.href === "https://dinkuskit.com/api/store-passes") return issuer.passes(init);
@@ -236,7 +255,7 @@ export async function emdashStore({ pitney, issuer, ship, dir, build = new URL("
   sandboxHttp.current = globalThis.fetch;
   const runtime = await EmDashRuntime.create({
     config: { database: { entrypoint: `handoff-${randomBytes(4).toString("hex")}`, type: "sqlite", config: { url } } },
-    siteInfo: { name: "Demo Shop", url: ORIGIN }, plugins: [], createDialect: () => createDialect({ url }), createStorage: null, createScheduler: null,
+    siteInfo: { name: "Demo Shop", url: ORIGIN }, plugins: [], createDialect: () => watched(createDialect({ url }), values => bound.push(...values)), createStorage: null, createScheduler: null,
     sandboxEnabled: true, createSandboxRunner: options => new WorkerdSandboxRunner({ ...options, httpFetch: (...args) => sandboxHttp.current(...args) }),
     sandboxedPluginEntries: [{
       id: plugin, version: manifest.version, code: readFileSync(new URL("plugin.mjs", build), "utf8"), capabilities: manifest.capabilities, allowedHosts: manifest.allowedHosts,
@@ -260,6 +279,10 @@ export async function emdashStore({ pitney, issuer, ship, dir, build = new URL("
     runtime,
     /** The origin of every address the store called, allowed or not. */
     outside,
+    /** Each of those requests as text: address, headers and body. */
+    sent,
+    /** Every value bound to a database statement, so the name of each setting or KV entry that was asked for. */
+    bound,
     /** An HTTP request to the store: `who` is a signIn() or apiToken() answer, or nothing for an anonymous one. */
     async http(method, path, body, who = {}, headers = { "X-EmDash-Request": "1" }) {
       const answer = await realFetch(`${base}${path}`, { method, headers: { "Content-Type": "application/json", ...headers, ...who }, body: JSON.stringify(body) });

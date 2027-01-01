@@ -2608,6 +2608,20 @@
           "review_source_identity": null,
           "to": "locked",
           "verification_ref": null
+        },
+        {
+          "at": "2027-01-01T04:20:32+00:00",
+          "choice": "Yes, after go-live. A Registry plugin (dinkus-ship, plus dinkus-ship-beta) built from the Ship repo root, replacing the old sandbox test plugin there, listed next to Commerce. It is a Block Kit mirror of hosted Ship: it keeps no label data and reads, quotes, buys and cancels through ship.dinkuskit.com on every click, so the two never disagree; Pitney Bowes keys stay Ship secrets. Sign-in: the owner pastes the same store key Commerce uses into the plugin settings; the plugin trades it only at dinkuskit.com/api/store-passes for a 5-minute Ship pass; the key never reaches Ship. Who: EmDash Administrators and Editors; lower roles do not see Shipping. The DinkusKit.com tick Print shipping labels in Ship governs only Ship's own page. Screens: a Shipping menu item listing paid orders waiting for a label, each with rates, Buy label, Print label and Cancel label, and the label state (No label; Label bought, with its tracking number linked to USPS; Label cancelled). Print label opens the label PDF in a new tab through a new Ship link that opens only that label for 5 minutes, reusable within that window. Refund questions, Settings, label history and connecting the owner's Pitney Bowes postage account stay on ship.dinkuskit.com, which remains the full version and fallback. Commerce is unchanged: its Create shipping label address stays Ship's, and once the plugin journey passes on the beta store, Ship forwards that address to the store admin's Shipping page for stores whose plugin has signed in. TEST orders get sandbox labels and a TEST banner as on Ship's page. Release: a new journey, Buy a label in the store admin, must pass on the beta store before the final release. Follow-up Ship change after the plugin: live tracking from the Pitney Bowes tracking webhook on DinkusKit's developer account plus a daily Track a Parcel check for undelivered labels, adding In transit and Delivered (live labels only; Pitney Bowes does not track sandbox labels).",
+          "from": "locked",
+          "implementation_ref": null,
+          "note": "Owner approved on 31 Dec 2026 for dinkuskit/ship#156: the plugin calls Pitney Bowes itself and keeps its own orders and labels instead of mirroring hosted Ship.",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "superseded",
+          "verification_ref": null
         }
       ],
       "id": "ship-registry-plugin-001",
@@ -2620,9 +2634,9 @@
       "review_ref": null,
       "review_result": null,
       "review_source_identity": null,
-      "status": "locked",
-      "superseded_by": null,
-      "updated_at": "2026-10-19T19:20:19+00:00",
+      "status": "superseded",
+      "superseded_by": "ship-direct-pitney-001",
+      "updated_at": "2027-01-01T04:20:32+00:00",
       "verification_ref": null
     },
     {
@@ -2667,6 +2681,20 @@
           "review_source_identity": null,
           "to": "implemented",
           "verification_ref": null
+        },
+        {
+          "at": "2027-01-01T04:20:32+00:00",
+          "choice": "A new store-pass scope ship:admin (audience dinkus-ship), issued by dinkuskit.com/api/store-passes under the store's existing Ship grant exactly like ship:orders; Commerce's ship:orders routes refuse it and it refuses theirs. The plugin's settings are the Store ID (siteId) and the store key, both from the Set up Commerce box, because store-passes needs the site_id in the body. Hosted Ship routes for the plugin: GET /v1/admin/orders, GET /v1/admin/orders/{id}, POST /v1/admin/orders/{id}/prices, POST /v1/admin/orders/{id}/labels (with by, the admin's email, kept as createdBy admin:<email>), POST /v1/admin/labels/{id}/cancel, POST /v1/admin/labels/{id}/print-link. The print link is GET /print/{token}: the session secret's HMAC seal over kind print, site, labelId and a five-minute exp, opening one label's PDF with no sign-in; a session cookie's payload can never open a label. The plugin's route is content:edit_any (Editors and Administrators), checked again in the handler. Nothing about the owner's Pitney Bowes account crosses to the plugin. Full table: docs/contracts/ship-plugin-v1.md.",
+          "from": "implemented",
+          "implementation_ref": "3a5fdd7",
+          "note": "dependency ship-registry-plugin-001 changed: Owner approved on 31 Dec 2026 for dinkuskit/ship#156: the plugin calls Pitney Bowes itself and keeps its own orders and labels instead of mirroring hosted Ship.",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "needs_reverification",
+          "verification_ref": null
         }
       ],
       "id": "ship-plugin-contract-001",
@@ -2679,9 +2707,9 @@
       "review_ref": null,
       "review_result": null,
       "review_source_identity": null,
-      "status": "implemented",
+      "status": "needs_reverification",
       "superseded_by": null,
-      "updated_at": "2026-10-19T23:47:54+00:00",
+      "updated_at": "2027-01-01T04:20:32+00:00",
       "verification_ref": null
     },
     {
@@ -2765,6 +2793,20 @@
           "review_source_identity": null,
           "to": "locked",
           "verification_ref": null
+        },
+        {
+          "at": "2027-01-01T04:20:32+00:00",
+          "choice": "The plugin keeps the 5-minute pass in its own KV beside a SHA-256 fingerprint of the store key and reuses it for later clicks only while the pass is under a minute old, has 30 seconds left and the same key is in the settings; a kept pass Ship answers 401 to is dropped and the call retried once. So a burst of clicks shares one trade, a newly pasted key takes effect at once, and a key replaced or a Ship turned off at DinkusKit.com stops clicks within a minute instead of at the next click. Hosted Ship is unchanged.",
+          "from": "locked",
+          "implementation_ref": null,
+          "note": "Owner approved on 31 Dec 2026 for dinkuskit/ship#156: the plugin no longer signs in to hosted Ship, so it keeps no pass.",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "superseded",
+          "verification_ref": null
         }
       ],
       "id": "ship-pass-reuse-001",
@@ -2777,9 +2819,9 @@
       "review_ref": null,
       "review_result": null,
       "review_source_identity": null,
-      "status": "locked",
-      "superseded_by": null,
-      "updated_at": "2026-10-21T01:12:38+00:00",
+      "status": "superseded",
+      "superseded_by": "ship-direct-pitney-001",
+      "updated_at": "2027-01-01T04:20:32+00:00",
       "verification_ref": null
     },
     {
@@ -2808,6 +2850,20 @@
           "review_source_identity": "fdb043129ed069579792738bc24012ecc0368c77",
           "to": "locked",
           "verification_ref": null
+        },
+        {
+          "at": "2027-01-01T04:20:32+00:00",
+          "choice": "Admit two optional integrator-only settings for self-hosted Cloudflare deployments (issue #74): the plugin setting serviceOrigin (optional; unset uses https://ship.dinkuskit.com; plain https:// only, never falls back) and the Worker allowlist env var SHIP_STORE_IDS (optional; unset preserves hosted Ship; empty in service/wrangler.self-host.jsonc serves no store; enforced on HTTP requests, alarm(), syncLabelPdfs(), immediately before downloadPdf(), and checkIsolation()). emdash-plugin.jsonc and the merchant-facing Registry listing are unchanged.",
+          "from": "locked",
+          "implementation_ref": "fdb043129ed069579792738bc24012ecc0368c77",
+          "note": "Owner approved on 31 Dec 2026 for dinkuskit/ship#156: only the serviceOrigin plugin setting is dropped, for new plugin versions. SHIP_STORE_IDS on the Worker under service/ stays admitted and is carried forward by ship-direct-pitney-001.",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "superseded",
+          "verification_ref": null
         }
       ],
       "id": "ship-self-host-config-001",
@@ -2820,15 +2876,15 @@
       "review_ref": null,
       "review_result": null,
       "review_source_identity": null,
-      "status": "locked",
-      "superseded_by": null,
-      "updated_at": "2026-12-24T15:19:56+00:00",
+      "status": "superseded",
+      "superseded_by": "ship-direct-pitney-001",
+      "updated_at": "2027-01-01T04:20:32+00:00",
       "verification_ref": null
     },
     {
       "baseline_ref": null,
       "candidate_refs": [],
-      "choice": "The plugin keeps orders, labels, PDFs and settings in EmDash plugin storage and calls only Pitney Bowes's sandbox with the merchant's own encrypted keys. Connect, store passes, the store-proof route, the uninstall key cancel and the serviceOrigin setting leave the plugin. Added surface: Pitney Bowes keys, box editing, Create manual shipment, Check last label, Check tracking, and the public signed label route. sync keeps its request and answer. Real orders get no label while postage is sandbox only.",
+      "choice": "The plugin keeps orders, labels, PDFs and settings in EmDash plugin storage and calls only Pitney Bowes's sandbox with the merchant's own encrypted keys. Connect, store passes, the store-proof route, the uninstall key cancel and the serviceOrigin setting leave the plugin. Added surface: Pitney Bowes keys, box editing, Create manual shipment, Check last label, Check tracking, and the public signed label route. sync keeps its request and answer. Real orders get no label while postage is sandbox only. Nothing migrates from 0.5.0 or older; the reference article says what to finish before updating. SHIP_STORE_IDS, the store allowlist of the Worker under service/, stays admitted for stores on 0.5.0 and older (carried forward from ship-self-host-config-001).",
       "context_ref": "docs/CHARTER.md",
       "created_at": "2027-01-01T04:00:24+00:00",
       "deferred_reason": null,
@@ -2837,20 +2893,48 @@
         "ship-plugin-contract-001"
       ],
       "domain": "Ship Registry plugin in the store admin",
-      "history": [],
+      "gate_evaluation": {
+        "confidence": 0.85,
+        "decision_type": "durable",
+        "declared_scope": "durable",
+        "model": "local-rubric-v1",
+        "overlock_risk": "clean",
+        "passed": true,
+        "provider": "heuristic",
+        "reason": "Gatekeeper (heuristic:local-rubric-v1) verified scope=durable (type=durable, risk=clean).",
+        "recommended_scope": "durable",
+        "scope_faithful_probability": 0.95
+      },
+      "history": [
+        {
+          "at": "2027-01-01T04:20:32+00:00",
+          "choice": "The plugin keeps orders, labels, PDFs and settings in EmDash plugin storage and calls only Pitney Bowes's sandbox with the merchant's own encrypted keys. Connect, store passes, the store-proof route, the uninstall key cancel and the serviceOrigin setting leave the plugin. Added surface: Pitney Bowes keys, box editing, Create manual shipment, Check last label, Check tracking, and the public signed label route. sync keeps its request and answer. Real orders get no label while postage is sandbox only.",
+          "from": "proposed",
+          "implementation_ref": null,
+          "note": "user accepted the scoped decision",
+          "repair_required": false,
+          "review_classifications": [],
+          "review_ref": null,
+          "review_result": null,
+          "review_source_identity": null,
+          "to": "locked",
+          "verification_ref": null
+        }
+      ],
       "id": "ship-direct-pitney-001",
       "implementation_ref": null,
       "question": "Should the Ship Registry plugin call Pitney Bowes itself with the store's own keys, without DinkusKit.com or hosted Ship?",
-      "rationale": "Assigned as a work order; recorded as proposed because locking it, and superseding ship-registry-plugin-001, ship-pass-reuse-001 and the serviceOrigin half of ship-self-host-config-001, is the maintainer's to do on the pull request.",
+      "rationale": "Owner acceptance, 31 Dec 2026, for dinkuskit/ship#156: (1) real (non-TEST) orders are blocked in sandbox mode, so sandbox and practice labels stay on TEST orders and manual shipments; (2) no automatic migration from 0.5.0, because no production store uses it; (3) the serviceOrigin self-host setting is dropped for new plugin versions; (4) this decision is accepted and supersedes ship-registry-plugin-001, ship-pass-reuse-001 and the serviceOrigin part of ship-self-host-config-001.",
       "repair_required": false,
       "review_classifications": [],
       "review_history": [],
       "review_ref": null,
       "review_result": null,
       "review_source_identity": null,
-      "status": "proposed",
+      "scope": "durable",
+      "status": "locked",
       "superseded_by": null,
-      "updated_at": "2027-01-01T04:00:24+00:00",
+      "updated_at": "2027-01-01T04:20:32+00:00",
       "verification_ref": null
     }
   ],
@@ -2879,5 +2963,5 @@
   "status": "active",
   "title": "Ship PR4 reconciliation",
   "track_id": "gt-join-ace25278ce8c819c1b7bafd74119b3b0",
-  "updated_at": "2027-01-01T04:00:24+00:00"
+  "updated_at": "2027-01-01T04:20:32+00:00"
 }
