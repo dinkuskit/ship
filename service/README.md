@@ -2,6 +2,8 @@
 
 The hosted Ship service for ship.dinkuskit.com. It runs as a Cloudflare Worker with one SQLite Durable Object per store, like the Payments and Coupons services. GrillTrack decisions: `ship-hosted-service-001`, `ship-order-intake-001` `ship-test-sandbox-labels-001` and `ship-owner-pb-account-001` (approved by Ronald; their ledger records land in a follow-up PR).
 
+**The Ship plugin stopped calling this service after 0.5.0** and uses the store's own Pitney Bowes keys instead. The service stays for stores on older versions; "the Ship plugin" below means those.
+
 Status: order intake, the owner's label page, Pitney Bowes sandbox labels (prices, buy, cancel for a refund, for real orders and TEST orders alike), owners connecting their own PB postage accounts, and the shipped email are built. Not built yet:
 
 - live Pitney Bowes postage: Ship talks only to PB's sandbox, and its sign-up link opens PB's sandbox Merchant Portal. Going live switches both to production.

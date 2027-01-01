@@ -1,10 +1,10 @@
 # The order handoff: the Ship plugin's private `sync` route (v1)
 
 The store's own code (its host Worker, on a timer) carries paid orders from
-Commerce to Ship and bought labels back. Only the Ship plugin talks to
-`ship.dinkuskit.com` (or [the store's own Ship](../self-hosting.md)), with Ship's own store key, so Commerce needs no connection
-and no network access, and checkout never waits for Ship. When Ship is down,
-sales continue and labels wait.
+Commerce to Ship and bought labels back. Ship keeps both in the store's own
+EmDash storage and talks only to Pitney Bowes, so Commerce needs no network
+access and checkout never waits for Ship. The request and the answer are the
+same as in 0.4.0 and 0.5.0, where the plugin passed them on to hosted Ship.
 
 ```text
 Commerce  fulfillment { op: "pending" }  -> orders Ship has not taken (at most 8)
@@ -40,30 +40,32 @@ the message, not at its start.
 
 | Field | Meaning |
 | --- | --- |
-| `orders` | At most 8 order versions. Each needs `orderId` and `version`; the rest is the `dinkuskit.commerce.ship-order/v1` record ([service/README.md](../../service/README.md)): `number`, `status`, `test`, `shipTo`, `completed`, `storeName` and `lines[]` with `catalogItemId`, `name`, `quantity`, `weightOz`, `options`, `unitPrice` and `fulfillment` (`"physical"` or `"digital"`). |
+| `orders` | At most 8 order versions. Each needs `orderId` and `version`; the rest is the `dinkuskit.commerce.ship-order/v1` record: `number`, `status`, `test`, `shipTo`, `completed`, `storeName` and `lines[]` with `catalogItemId`, `name`, `quantity`, `weightOz`, `options`, `unitPrice` and `fulfillment` (`"physical"` or `"digital"`). |
 | `done` | At most 8 label `eventId`s that Commerce has settled. |
-| `poll` | `true` reads bought labels when there is no order to send. |
+| `poll` | `true` reads bought labels when there is no order to send, and lets Ship ask Pitney Bowes about labels that are due. |
 
-With no orders, no `done` and no `poll`, Ship is not called at all: `{}` and
+With no orders, no `done` and no `poll`, nothing is read: `{}` and
 `{ orders: [] }` cost nothing. **The caller sends `poll: true` on its own idle
 cadence (every 5 minutes); without it, a label bought while no order is pending is
-never read.**
+never read**, a purchase whose answer was lost is not looked up by itself, and
+nobody asks where a parcel is.
 
-The plugin sends Ship only the fields named above. It drops `digital` lines, takes
-an order with no other lines without calling Ship, and always sends
-`email: null`, whatever it was given: Store emails sends the one shipping email, and
-Ship records `no_recipient`.
+Ship keeps only the order's number, version, status, TEST mark, ship-to address and
+its lines' name, quantity, weight and options. It drops `digital` lines, takes
+an order with no other lines without keeping it, and never keeps the shopper's
+email, prices or payment details, whatever it was given: Store emails sends the one
+shipping email.
 
 ## Answer
 
 | Field | Meaning |
 | --- | --- |
-| `status` | `ok`; `not_connected` or `reconnect` (an Administrator presses Connect on the Shipments page); `unavailable` (Ship or DinkusKit.com could not finish). |
+| `status` | `ok`, or `unavailable` when Ship could not finish. `not_connected` and `reconnect`, which 0.5.0 and older also gave, are no longer used: a store without Pitney Bowes keys still takes orders. |
 | `taken` | `{ orderId, version }` for each version sent that Commerce need not offer again: Ship has that version or a newer one, or has said it can never label it (not a US address, for example). |
 | `labels` | At most 8 labels, oldest first: `{ eventId, orderId, version, carrier, tracking }`. `version` is the exact order version the label was bought for. |
-| `done` | The event ids Ship confirmed as acknowledged. |
+| `done` | The event ids Ship counts as acknowledged. |
 
-An outage, a missing connection or a refused key is an answer, never an error, and
+A storage failure is an answer, never an error, Pitney Bowes being down does not change `status`, and
 `taken`, `labels` and `done` always hold what did go through. **Use them whatever
 `status` says.** Everything else is simply sent again.
 
@@ -85,30 +87,26 @@ An outage, a missing connection or a refused key is an answer, never an error, a
 
 ## Repeats, late calls and order
 
-Nothing is kept in the plugin. Hosted Ship decides:
+Orders are kept by version and labels by event id:
 
 - the same order version again changes nothing that matters, and an older version
   arriving late never replaces a newer one;
 - a label is listed with the same `eventId` until it is acknowledged, and an
   acknowledgment repeated, late or for an unknown id is still a success;
-- no call to `sync` ever buys, changes or cancels a label.
-
-One caller per order: a store must not run an older Commerce that still pushes orders
-to Ship itself beside this handoff, since that one sends the shopper's email address.
+- a label whose cancellation is unconfirmed is held back until that is settled, and a
+  cancelled one is never listed;
+- a label for a manual shipment is never listed: Commerce has no such order;
+- no call to `sync` ever buys or cancels a label. `poll` may record one Pitney Bowes
+  sold earlier, and it is listed from the next call on.
 
 ## Limits
 
 EmDash's sandbox allows 30 calls and 30 seconds per invocation. A full request (8
-orders, 8 acknowledgments, the label list) takes at most 28 calls, including a kept
-pass that Ship refuses twice. Hosted Ship gets 20 seconds in all, then the answer is
-`unavailable`. Work goes in this order: acknowledgments, labels, orders. The first
-failure stops the call, except that an order Ship alone fails on (`INTERNAL`) or
-refuses for good does not hold up the others.
+orders, 8 acknowledgments, the label list) takes at most 27. Work goes in this order:
+acknowledgments, labels, orders, and then, with `poll: true`, Pitney Bowes: the labels
+due longest come first, each one begins only while at least 6 calls are left and under 12
+seconds have passed, and the rest wait for the next poll.
 
-## The pass
-
-The plugin trades its store key at `https://dinkuskit.com/api/store-passes` for a
-5-minute pass with `scope: "ship:orders"`, `audience: "dinkus-ship"`, and keeps it for
-a minute in its KV, apart from the Shipping page's `ship:admin` pass. DinkusKit.com
-must allow `ship:orders` for Ship's key; until it does it answers `scope_not_allowed`
-and `sync` answers `unavailable`.
+Ship asks where a label is every 6 hours until it is delivered, for at most 45 days. It
+looks a lost purchase up after a minute and then less and less often, until Pitney Bowes
+can no longer tell, 24 hours later. None of that ever buys a label.

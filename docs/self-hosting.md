@@ -1,5 +1,8 @@
 # Run Ship on your own Cloudflare account
 
+> **Only for plugin 0.5.0 and older.** Since then the plugin calls Pitney Bowes itself
+> with the store's own keys and never calls hosted Ship ([guide](guide.md)). A newer plugin does not read `serviceOrigin`: mount `@dinkuskit/ship@0.5.0` to follow these steps.
+
 Every store uses hosted Ship at `ship.dinkuskit.com` unless its developer does the
 steps below. They put the same service (`service/`) on your Cloudflare account and
 point your store's Ship plugin at it. Your orders, addresses and labels then live in
