@@ -1,5 +1,29 @@
 # @dinkuskit/ship
 
+## 0.6.0
+
+### Minor Changes
+
+- [#156](https://github.com/dinkuskit/ship/pull/156) [`efe3a47`](https://github.com/dinkuskit/ship/commit/efe3a47883d672dd8804aae9d409bd6ccde302cd) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Ship now works with your own Pitney Bowes sandbox keys and contacts nobody else. Paste the API key, API secret and Shipper ID in **Shipping settings**; your orders, labels and settings stay in your store's database. There is no Connect, no DinkusKit.com account and no separate Ship service.
+  
+  - **Create manual shipment** prices, buys, prints, tracks and cancels a sandbox label without Commerce.
+  - Box sizes can be edited, and **Check last label** and **Check tracking** are on the order page.
+  - Real (non-TEST) orders get no sandbox label, because it could not be mailed. Live postage is not available yet.
+  
+  **Before you update from 0.5.0 or older:** orders, labels, box sizes and the ship-from address at hosted Ship are not moved. Buy, print and cancel what you still need there, wait until Commerce shows those orders Completed, then update and enter your settings again. The old connection setting is left alone and unused. The `serviceOrigin` setting for a self-hosted Ship is no longer read.
+
+- [#157](https://github.com/dinkuskit/ship/pull/157) [`527dd9e`](https://github.com/dinkuskit/ship/commit/527dd9e620bd192f1d950d3bf19dc2cef8069ddb) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Add optional MCP shipment status, USPS sandbox rates and label previews. Buying through MCP requires an Administrator and a separate signed human approval for the reviewed shipment and price.
+
+### Patch Changes
+
+- [#148](https://github.com/dinkuskit/ship/pull/148) [`7e0155f`](https://github.com/dinkuskit/ship/commit/7e0155f6f3b6a375f431b58f11c3ed043166027e) Thanks [@saarius](https://github.com/saarius)! - If the order changes while you're checking USPS prices, Ship keeps your package details and asks you to check prices again instead of showing rates for the previous address.
+
+- [#152](https://github.com/dinkuskit/ship/pull/152) [`72ad8f9`](https://github.com/dinkuskit/ship/commit/72ad8f992b95bd43c0877a4b6d2191fb767f7e1e) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Fail closed when `SHIP_STORE_IDS` is unset or empty, requiring explicit `SHIP_STORE_IDS="*"` opt-in for hosted multi-tenant mode or an explicit store ID list.
+
+- [#155](https://github.com/dinkuskit/ship/pull/155) [`26343dd`](https://github.com/dinkuskit/ship/commit/26343ddab7bb5b782c896ab416ff633564e66df5) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Enforce composite `(tracking, site, label_id)` ownership with conflict quarantine in `TrackingIndex`, make `StoreShipping` purchase/cancel `tracking_work` staging atomic and `tracking_rev`-fenced, fence `recordDelivery`, and admit tracking webhooks through a durable inbox with pre-dispatch re-verification.
+
+- [#146](https://github.com/dinkuskit/ship/pull/146) [`d1fad99`](https://github.com/dinkuskit/ship/commit/d1fad990ed408703e90c415525251308408eaa9c) Thanks [@saariuslystoned](https://github.com/saariuslystoned)! - Expose TypeScript declarations for `@dinkuskit/ship/sandbox` and document Registry and npm installation.
+
 ## 0.5.0
 
 ### Minor Changes
